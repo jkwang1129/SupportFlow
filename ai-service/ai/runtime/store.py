@@ -654,6 +654,29 @@ class RuntimeStore:
                 WHERE tenant_code=%s AND run_id=%s AND step_key=%s RETURNING *""",
                                       (state, Jsonb(result_ref), lease.tenant, lease.run_id, step_key)).fetchone()
 
+    def release_unused_reservation(self, tenant: str, run_id: object, step_no: int, reason: str) -> bool:
+        """Release an unsettled model token/cost reservation before dispatch or via explicit operator reconciliation."""
+        tenant_code(tenant)
+        if type(step_no) is not int or step_no < 1:
+            raise ValueError('Invalid step number')
+        reason_text = (reason or '').strip()[:64]
+        if not reason_text:
+            raise ValueError('Release reason is required')
+        with self._scope(tenant) as connection:
+            self._lock_model_budget(connection, tenant)
+            reservation = connection.execute(
+                'SELECT 1 FROM agent_model_token_reservation WHERE tenant_code=%s AND run_id=%s AND step_no=%s',
+                (tenant, UUID(str(run_id)), step_no),
+            ).fetchone()
+            if reservation is None:
+                return False
+            inserted = connection.execute(
+                """INSERT INTO agent_model_reservation_release(tenant_code,run_id,step_no,reason)
+                   VALUES(%s,%s,%s,%s) ON CONFLICT (tenant_code,run_id,step_no) DO NOTHING""",
+                (tenant, UUID(str(run_id)), step_no, reason_text),
+            )
+            return inserted.rowcount == 1
+
     def finish(self, lease: Lease, result_ref):
         result_ref = reference(result_ref)
         with self._scope(lease.tenant) as connection:

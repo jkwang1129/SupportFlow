@@ -7,6 +7,7 @@
         "supportflow_agent_due_tenants(p_limit integer)": "CREATE OR REPLACE FUNCTION public.supportflow_agent_due_tenants(p_limit integer)\n RETURNS TABLE(tenant_code character varying)\n LANGUAGE sql\n STABLE SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\n WITH due AS (\n   SELECT r.tenant_code,r.created_at FROM public.agent_run r\n   WHERE ((r.state IN ('PENDING','RETRY_WAIT') AND r.ready_at<=clock_timestamp())\n      OR (r.state='RUNNING' AND (r.lease_until<=clock_timestamp() OR r.deadline_at<=clock_timestamp())))\n   AND NOT EXISTS(SELECT 1 FROM public.agent_run earlier WHERE earlier.tenant_code=r.tenant_code AND earlier.session_no=r.session_no\n      AND earlier.run_id<>r.run_id AND (earlier.state='RUNNING' OR\n         (earlier.event_seq<r.event_seq AND (earlier.state NOT IN ('SUCCEEDED','FAILED','CANCELLED') OR earlier.error_code='SIDE_EFFECT_UNKNOWN'))))\n   UNION ALL\n   SELECT r.tenant_code,r.created_at FROM public.agent_approval a\n   JOIN public.agent_run r ON r.tenant_code=a.tenant_code AND r.run_id=a.run_id\n   WHERE a.status IN ('PENDING','APPROVED') AND a.expires_at<=clock_timestamp()\n     AND r.state IN ('WAITING_APPROVAL','PENDING','RETRY_WAIT','RUNNING')\n     AND NOT EXISTS(SELECT 1 FROM public.agent_step s WHERE s.tenant_code=r.tenant_code AND s.run_id=r.run_id\n       AND s.effect='WRITE' AND s.state IN ('RESERVED','UNKNOWN'))\n )\n SELECT due.tenant_code FROM due GROUP BY due.tenant_code\n ORDER BY min(due.created_at),due.tenant_code\n LIMIT greatest(1,least(coalesce(p_limit,32),100))\n$function$\n",
         "supportflow_append_run_event()": "CREATE OR REPLACE FUNCTION public.supportflow_append_run_event()\n RETURNS trigger\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'pg_temp'\n SET row_security TO 'off'\nAS $function$\nDECLARE\n event_kind text;\n event_step integer;\n event_outcome text;\nBEGIN\n IF TG_RELID = 'public.agent_run'::regclass AND TG_OP = 'UPDATE' THEN\n   IF OLD.state = NEW.state THEN RETURN NULL; END IF;\n   event_kind := CASE\n     WHEN NEW.state = 'RUNNING' AND OLD.attempt = 0 AND NEW.attempt > 0 THEN 'run_started'\n     WHEN NEW.state = 'WAITING_APPROVAL' THEN 'approval_required'\n     WHEN NEW.state = 'SUCCEEDED' THEN 'run_completed'\n     WHEN NEW.state = 'FAILED' THEN 'run_failed'\n     WHEN NEW.state = 'CANCELLED' THEN 'run_cancelled'\n   END;\n ELSIF TG_RELID = 'public.agent_step'::regclass THEN\n   event_step := NEW.step_no;\n   IF TG_OP = 'INSERT' AND NEW.state = 'RESERVED' THEN\n     event_kind := CASE WHEN NEW.kind = 'TOOL' THEN 'tool_started' ELSE 'step_started' END;\n   ELSIF TG_OP = 'UPDATE' AND OLD.state = 'RESERVED' AND NEW.state <> 'RESERVED' THEN\n     event_kind := CASE WHEN NEW.kind = 'TOOL' THEN 'tool_completed' ELSE 'step_completed' END;\n     event_outcome := NEW.state;\n   END IF;\n ELSE\n   RAISE EXCEPTION 'Unexpected run event trigger relation';\n END IF;\n IF event_kind IS NULL THEN RETURN NULL; END IF;\n\n -- Serialize allocation per Run. The store already locks the Run before mutating steps.\n PERFORM 1 FROM public.agent_run WHERE tenant_code=NEW.tenant_code AND run_id=NEW.run_id FOR NO KEY UPDATE;\n INSERT INTO public.agent_run_event(tenant_code,run_id,seq,event_type,step_no,outcome)\n SELECT NEW.tenant_code,NEW.run_id,coalesce(max(seq),0)+1,event_kind,event_step,event_outcome\n FROM public.agent_run_event WHERE tenant_code=NEW.tenant_code AND run_id=NEW.run_id;\n RETURN NULL;\nEND $function$\n",
         "supportflow_expired_payload_batch(p_tenant text, p_limit integer, p_apply boolean)": "CREATE OR REPLACE FUNCTION public.supportflow_expired_payload_batch(p_tenant text, p_limit integer, p_apply boolean)\n RETURNS bigint\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'pg_temp'\n SET row_security TO 'off'\nAS $function$\nDECLARE\n affected bigint;\n cutoff timestamptz := statement_timestamp();\nBEGIN\n IF p_tenant IS NULL OR p_tenant !~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$' OR upper(p_tenant)='PLATFORM'\n    OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 500 OR p_apply IS NULL THEN\n   RAISE EXCEPTION 'Invalid payload maintenance scope' USING ERRCODE='22023';\n END IF;\n\n IF NOT p_apply THEN\n   SELECT count(*) INTO affected FROM (\n     SELECT 1 FROM public.agent_payload p JOIN public.agent_run r USING (tenant_code,run_id)\n      WHERE p.tenant_code=p_tenant AND p.expires_at<=cutoff\n        AND r.state IN ('SUCCEEDED','FAILED','CANCELLED') AND r.finished_at<=cutoff\n        AND r.error_code IS DISTINCT FROM 'SIDE_EFFECT_UNKNOWN'\n      ORDER BY p.expires_at,p.payload_id LIMIT p_limit\n   ) AS preview;\n   RETURN affected;\n END IF;\n\n WITH eligible AS MATERIALIZED (\n   SELECT p.tenant_code,p.payload_id FROM public.agent_payload p JOIN public.agent_run r USING (tenant_code,run_id)\n    WHERE p.tenant_code=p_tenant AND p.expires_at<=cutoff\n      AND r.state IN ('SUCCEEDED','FAILED','CANCELLED') AND r.finished_at<=cutoff\n      AND r.error_code IS DISTINCT FROM 'SIDE_EFFECT_UNKNOWN'\n    ORDER BY p.expires_at,p.payload_id LIMIT p_limit FOR UPDATE OF r,p SKIP LOCKED\n )\n DELETE FROM public.agent_payload p USING eligible e\n  WHERE p.tenant_code=e.tenant_code AND p.payload_id=e.payload_id;\n GET DIAGNOSTICS affected = ROW_COUNT;\n RETURN affected;\nEND $function$\n",
+        "supportflow_model_reservation_release()": "CREATE OR REPLACE FUNCTION public.supportflow_model_reservation_release()\n RETURNS trigger\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'pg_temp'\n SET row_security TO 'off'\nAS $function$\nDECLARE\n  reservation public.agent_model_token_reservation%ROWTYPE;\nBEGIN\n  IF EXISTS (\n    SELECT 1 FROM public.agent_model_usage\n     WHERE tenant_code = NEW.tenant_code AND run_id = NEW.run_id AND step_no = NEW.step_no\n  ) THEN\n    RAISE EXCEPTION 'Cannot release already-settled model reservation';\n  END IF;\n\n  SELECT * INTO reservation\n    FROM public.agent_model_token_reservation\n   WHERE tenant_code = NEW.tenant_code AND run_id = NEW.run_id AND step_no = NEW.step_no;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'Missing model Token reservation to release';\n  END IF;\n\n  UPDATE public.agent_model_token_day\n     SET charged_tokens = GREATEST(0, charged_tokens - reservation.reserved_tokens)\n   WHERE tenant_code = NEW.tenant_code AND budget_day = reservation.budget_day;\n  IF NOT FOUND THEN\n    RAISE EXCEPTION 'Missing model Token day for released reservation';\n  END IF;\n\n  IF reservation.currency IS NOT NULL THEN\n    UPDATE public.agent_model_cost_day\n       SET charged_picos = GREATEST(0, charged_picos - reservation.reserved_cost_picos)\n     WHERE tenant_code = NEW.tenant_code\n       AND budget_day = reservation.budget_day\n       AND currency = reservation.currency;\n    IF NOT FOUND THEN\n      RAISE EXCEPTION 'Missing model cost day for released reservation';\n    END IF;\n  END IF;\n  RETURN NULL;\nEND $function$\n",
         "supportflow_model_token_day_insert()": "CREATE OR REPLACE FUNCTION public.supportflow_model_token_day_insert()\n RETURNS trigger\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'pg_temp'\n SET row_security TO 'off'\nAS $function$\nDECLARE\n reservation public.agent_model_token_reservation%ROWTYPE;\n input_count bigint;\n output_count bigint;\nBEGIN\n IF TG_RELID = 'public.agent_model_token_reservation'::regclass THEN\n   SELECT input_tokens,chat_output_tokens INTO input_count,output_count\n   FROM public.agent_model_usage\n   WHERE tenant_code=NEW.tenant_code AND run_id=NEW.run_id AND step_no=NEW.step_no;\n   INSERT INTO public.agent_model_token_day AS d(tenant_code,budget_day,charged_tokens)\n   VALUES(NEW.tenant_code,NEW.budget_day,coalesce(input_count::numeric + coalesce(output_count,0),NEW.reserved_tokens))\n   ON CONFLICT(tenant_code,budget_day) DO UPDATE\n   SET charged_tokens=d.charged_tokens+EXCLUDED.charged_tokens;\n   IF NEW.currency IS NOT NULL THEN\n     INSERT INTO public.agent_model_cost_day AS d(tenant_code,budget_day,currency,charged_picos)\n     VALUES(NEW.tenant_code,NEW.budget_day,NEW.currency,\n       coalesce(input_count::numeric * NEW.input_rate + coalesce(output_count,0)::numeric * coalesce(NEW.output_rate,0),\n         NEW.reserved_cost_picos))\n     ON CONFLICT(tenant_code,budget_day,currency) DO UPDATE\n     SET charged_picos=d.charged_picos+EXCLUDED.charged_picos;\n   END IF;\n ELSIF TG_RELID = 'public.agent_model_usage'::regclass THEN\n   SELECT * INTO reservation FROM public.agent_model_token_reservation\n   WHERE tenant_code=NEW.tenant_code AND run_id=NEW.run_id AND step_no=NEW.step_no;\n   IF FOUND THEN\n     UPDATE public.agent_model_token_day\n     SET charged_tokens=charged_tokens-reservation.reserved_tokens+NEW.input_tokens::numeric+coalesce(NEW.chat_output_tokens,0)\n     WHERE tenant_code=NEW.tenant_code AND budget_day=reservation.budget_day;\n     IF NOT FOUND THEN\n       RAISE EXCEPTION 'Missing model Token day for reservation';\n     END IF;\n     IF reservation.currency IS NOT NULL THEN\n       UPDATE public.agent_model_cost_day\n       SET charged_picos=charged_picos-reservation.reserved_cost_picos+NEW.input_tokens::numeric * reservation.input_rate\n          +coalesce(NEW.chat_output_tokens,0)::numeric * coalesce(reservation.output_rate,0)\n       WHERE tenant_code=NEW.tenant_code AND budget_day=reservation.budget_day AND currency=reservation.currency;\n       IF NOT FOUND THEN\n         RAISE EXCEPTION 'Missing model cost day for reservation';\n       END IF;\n     END IF;\n   END IF;\n ELSE\n   RAISE EXCEPTION 'Unexpected model Token day trigger relation';\n END IF;\n RETURN NULL;\nEND $function$\n"
       },
       "tables": {
@@ -324,6 +325,13 @@
               "not_null": false,
               "type": "text"
             },
+            "rpm_limit": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "integer"
+            },
             "tenant_code": {
               "default": null,
               "generated": "",
@@ -332,6 +340,13 @@
               "type": "character varying(16)"
             },
             "tokens_per_attempt": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "integer"
+            },
+            "tpm_limit": {
               "default": null,
               "generated": "",
               "identity": "",
@@ -346,7 +361,9 @@
             "agent_model_quota_monthly_cost_limit_picos_check": "CHECK ((monthly_cost_limit_picos >= 0))",
             "agent_model_quota_pkey": "PRIMARY KEY (tenant_code)",
             "agent_model_quota_price_book_check": "CHECK (((octet_length(price_book) >= 1) AND (octet_length(price_book) <= 32768)))",
-            "agent_model_quota_tenant_code_check": "CHECK ((((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text) AND (upper((tenant_code)::text) <> 'PLATFORM'::text)))"
+            "agent_model_quota_rpm_limit_check": "CHECK (((rpm_limit IS NULL) OR ((rpm_limit >= 1) AND (rpm_limit <= 1000000))))",
+            "agent_model_quota_tenant_code_check": "CHECK ((((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text) AND (upper((tenant_code)::text) <> 'PLATFORM'::text)))",
+            "agent_model_quota_tpm_limit_check": "CHECK (((tpm_limit IS NULL) OR ((tpm_limit >= 1) AND (tpm_limit <= 1000000000))))"
           },
           "indexes": {
             "agent_model_quota_pkey": {
@@ -370,6 +387,154 @@
               "agent_model_quota_tenant": {
                 "check": null,
                 "command": "r",
+                "permissive": true,
+                "roles": [
+                  "supportflow_agent_runtime"
+                ],
+                "using": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))"
+              }
+            }
+          }
+        },
+        "agent_model_rate_window": {
+          "columns": {
+            "request_count": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "integer"
+            },
+            "tenant_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            },
+            "token_count": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
+            "updated_at": {
+              "default": "clock_timestamp()",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "window_minute": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            }
+          },
+          "constraints": {
+            "agent_model_rate_window_pkey": "PRIMARY KEY (tenant_code, window_minute)",
+            "agent_model_rate_window_request_count_check": "CHECK ((request_count >= 0))",
+            "agent_model_rate_window_token_count_check": "CHECK ((token_count >= 0))"
+          },
+          "indexes": {
+            "agent_model_rate_window_pkey": {
+              "definition": "CREATE UNIQUE INDEX agent_model_rate_window_pkey ON public.agent_model_rate_window USING btree (tenant_code, window_minute)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": true,
+            "forced": true,
+            "policies": {
+              "agent_model_rate_window_guard": {
+                "check": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))",
+                "command": "*",
+                "permissive": false,
+                "roles": [
+                  "supportflow_agent_runtime"
+                ],
+                "using": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))"
+              },
+              "agent_model_rate_window_tenant": {
+                "check": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))",
+                "command": "*",
+                "permissive": true,
+                "roles": [
+                  "supportflow_agent_runtime"
+                ],
+                "using": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))"
+              }
+            }
+          }
+        },
+        "agent_model_reservation_release": {
+          "columns": {
+            "reason": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(64)"
+            },
+            "released_at": {
+              "default": "clock_timestamp()",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "run_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "uuid"
+            },
+            "step_no": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "integer"
+            },
+            "tenant_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            }
+          },
+          "constraints": {
+            "agent_model_reservation_release_pkey": "PRIMARY KEY (tenant_code, run_id, step_no)",
+            "agent_model_reservation_release_reason_check": "CHECK (((char_length((reason)::text) >= 1) AND (char_length((reason)::text) <= 64)))",
+            "agent_model_reservation_release_tenant_code_run_id_step_no_fkey": "FOREIGN KEY (tenant_code, run_id, step_no) REFERENCES agent_model_token_reservation(tenant_code, run_id, step_no)"
+          },
+          "indexes": {
+            "agent_model_reservation_release_pkey": {
+              "definition": "CREATE UNIQUE INDEX agent_model_reservation_release_pkey ON public.agent_model_reservation_release USING btree (tenant_code, run_id, step_no)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": true,
+            "forced": true,
+            "policies": {
+              "agent_model_reservation_release_guard": {
+                "check": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))",
+                "command": "*",
+                "permissive": false,
+                "roles": [
+                  "supportflow_agent_runtime"
+                ],
+                "using": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))"
+              },
+              "agent_model_reservation_release_tenant": {
+                "check": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))",
+                "command": "*",
                 "permissive": true,
                 "roles": [
                   "supportflow_agent_runtime"
@@ -15050,6 +15215,10 @@
       {
         "checksum": "a574fe5b8c7271fab77f8c52ee4c016c0bc242c2f19d819f013143df93161e35",
         "version": "016"
+      },
+      {
+        "checksum": "cefa570553e3ab6b69cecdfc4f106c80ccd18e0f62270f609b4300eed1c07bfe",
+        "version": "017"
       }
     ],
     "billing_db": [

@@ -148,7 +148,8 @@ class RuntimeChatClient:
         def execute():
             try:
                 data = asyncio.run(call_chat(self.profile.chosen(), payload, self.profile.timeout_seconds,
-                                             scene='Agent Runtime', tenant_code=context.lease.tenant, meter_usage=False, _transport=self._transport))
+                                             scene='Agent Runtime', tenant_code=context.lease.tenant,
+                                             meter_usage=False, allow_retry=False, _transport=self._transport))
             except ModelCallFailure as error:
                 failure = TransientFailure if error.retryable else PermanentFailure
                 raise failure(error.code) from None

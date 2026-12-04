@@ -36,11 +36,23 @@ from urllib.parse import quote
 import httpx
 
 from ..config import get_settings
+from .circuit_breaker import CircuitBreakerOpenError
+from .llm_gateway import gateway
+from .model_governance import ModelRateLimitError
 
 logger = logging.getLogger(__name__)
 
 # NLS 网关的固定成功码
 NLS_OK = 20000000
+
+
+class _SpeechTransientError(RuntimeError):
+    """Wraps transient speech provider faults so CircuitBreaker classifies them reliably."""
+
+    def __init__(self, message: str, *, code: str = "SPEECH_UNAVAILABLE") -> None:
+        super().__init__(message)
+        self.code = code
+        self.retryable = True
 
 
 def percent_encode(value: str) -> str:
@@ -114,12 +126,27 @@ class NlsTokenCache:
         url = (f"{settings.speech_meta_base.rstrip('/')}/?"
                f"{canonicalized}&Signature={percent_encode(signature)}")
         started = time.perf_counter()
-        async with httpx.AsyncClient(timeout=settings.speech_timeout) as client:
-            response = await client.post(url)
-        if response.status_code >= 400:
-            logger.error("NLS CreateToken 失败 status=%d bodyChars=%d",
-                         response.status_code, len(response.text or ""))
-            raise RuntimeError(f"阿里云语音换 token 失败：HTTP {response.status_code}")
+
+        async def _call_meta():
+            try:
+                async with httpx.AsyncClient(timeout=settings.speech_timeout) as client:
+                    response = await client.post(url)
+            except (httpx.TimeoutException, httpx.RequestError) as exc:
+                raise _SpeechTransientError(f"阿里云语音换 token 网络异常：{type(exc).__name__}") from None
+            if response.status_code in (408, 425, 429) or response.status_code >= 500:
+                logger.error("NLS CreateToken 失败 status=%d bodyChars=%d",
+                             response.status_code, len(response.text or ""))
+                raise _SpeechTransientError(f"阿里云语音换 token 失败：HTTP {response.status_code}")
+            if response.status_code >= 400:
+                logger.error("NLS CreateToken 失败 status=%d bodyChars=%d",
+                             response.status_code, len(response.text or ""))
+                raise RuntimeError(f"阿里云语音换 token 失败：HTTP {response.status_code}")
+            return response
+
+        try:
+            response = await gateway.protect_async("aliyun_nls", _call_meta)
+        except (CircuitBreakerOpenError, ModelRateLimitError) as exc:
+            raise RuntimeError(f"阿里云语音换 token 暂不可用：{exc.code}") from None
         body = response.json()
         token = ((body or {}).get("Token") or {}).get("Id")
         expire_at = ((body or {}).get("Token") or {}).get("ExpireTime")
@@ -172,17 +199,33 @@ async def recognize(audio: bytes, *, audio_format: str = "wav", sample_rate: int
            f"&format={percent_encode(fmt)}&sample_rate={rate}"
            "&enable_punctuation_prediction=true&enable_inverse_text_normalization=true")
     started = time.perf_counter()
-    async with httpx.AsyncClient(timeout=settings.speech_timeout) as client:
-        response = await client.post(
-            url,
-            headers={"X-NLS-Token": await _tokens.token(),
-                     "Content-Type": "application/octet-stream"},
-            content=audio)
+    nls_token = await _tokens.token()
+
+    async def _call_asr():
+        try:
+            async with httpx.AsyncClient(timeout=settings.speech_timeout) as client:
+                response = await client.post(
+                    url,
+                    headers={"X-NLS-Token": nls_token,
+                             "Content-Type": "application/octet-stream"},
+                    content=audio)
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            raise _SpeechTransientError(f"语音识别网络异常：{type(exc).__name__}") from None
+        if response.status_code in (408, 425, 429) or response.status_code >= 500:
+            logger.error("NLS ASR 失败 tenant=%s status=%d bytes=%d bodyChars=%d",
+                         tenant_code or "-", response.status_code, len(audio), len(response.text or ""))
+            raise _SpeechTransientError(f"语音识别失败：HTTP {response.status_code}")
+        if response.status_code >= 400:
+            logger.error("NLS ASR 失败 tenant=%s status=%d bytes=%d bodyChars=%d",
+                         tenant_code or "-", response.status_code, len(audio), len(response.text or ""))
+            raise RuntimeError(f"语音识别失败：HTTP {response.status_code}")
+        return response
+
+    try:
+        response = await gateway.protect_async("aliyun_nls", _call_asr, tenant_code=tenant_code)
+    except (CircuitBreakerOpenError, ModelRateLimitError) as exc:
+        raise RuntimeError(f"语音识别服务暂不可用：{exc.code}") from None
     cost_ms = int((time.perf_counter() - started) * 1000)
-    if response.status_code >= 400:
-        logger.error("NLS ASR 失败 tenant=%s status=%d bytes=%d bodyChars=%d",
-                     tenant_code or "-", response.status_code, len(audio), len(response.text or ""))
-        raise RuntimeError(f"语音识别失败：HTTP {response.status_code}")
     body = response.json()
     status = int((body or {}).get("status") or 0)
     if status != NLS_OK:
@@ -223,12 +266,33 @@ async def synthesize(text: str, *, voice: str = "", audio_format: str = "",
         "pitch": int(settings.speech_tts_pitch or 0),
     }
     started = time.perf_counter()
-    async with httpx.AsyncClient(timeout=settings.speech_timeout) as client:
-        response = await client.post(
-            f"{settings.speech_gateway_base.rstrip('/')}/stream/v1/tts",
-            headers={"X-NLS-Token": await _tokens.token(),
-                     "Content-Type": "application/json"},
-            content=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    nls_token = await _tokens.token()
+
+    async def _call_tts():
+        try:
+            async with httpx.AsyncClient(timeout=settings.speech_timeout) as client:
+                response = await client.post(
+                    f"{settings.speech_gateway_base.rstrip('/')}/stream/v1/tts",
+                    headers={"X-NLS-Token": nls_token,
+                             "Content-Type": "application/json"},
+                    content=json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            raise _SpeechTransientError(f"语音合成网络异常：{type(exc).__name__}") from None
+        if response.status_code in (408, 425, 429) or response.status_code >= 500:
+            logger.error("NLS TTS 失败 tenant=%s status=%d bodyChars=%d",
+                         tenant_code or "-", response.status_code, len(response.text or ""))
+            raise _SpeechTransientError(f"语音合成失败：HTTP {response.status_code}")
+        return response
+
+    try:
+        response = await gateway.protect_async(
+            "aliyun_nls",
+            _call_tts,
+            tenant_code=tenant_code,
+            estimated_tokens=len(plain),
+        )
+    except (CircuitBreakerOpenError, ModelRateLimitError) as exc:
+        raise RuntimeError(f"语音合成服务暂不可用：{exc.code}") from None
     cost_ms = int((time.perf_counter() - started) * 1000)
     content_type = (response.headers.get("Content-Type") or "").lower()
     # 成功返回音频字节；失败返回 JSON（status != 20000000）——靠 Content-Type + 首字节判断，

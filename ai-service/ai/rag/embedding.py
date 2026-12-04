@@ -23,7 +23,8 @@ import re
 import time
 
 from ..config import get_settings
-from ..core.chat_transport import ModelCallFailure, _configuration, _model_client, _send_embedding_json
+from ..core.chat_transport import ModelCallFailure, _configuration, _model_client
+from ..core.llm_gateway import gateway
 from ..core.trace import get_trace_id
 
 logger = logging.getLogger(__name__)
@@ -58,8 +59,12 @@ def embed_texts(texts: list[str], *, tenant_code: str = "", trace_id: str = "") 
 
 
 def _embed_remote(texts: list[str], settings, *, tenant_code: str, trace_id: str) -> list[list[float]]:
-    chosen = {"base_url": settings.embedding_base_url, "api_key": settings.embedding_key(),
-              "model": settings.embedding_model}
+    chosen = {
+        "provider": getattr(settings, "embedding_provider", "qwen") or "qwen",
+        "base_url": settings.embedding_base_url,
+        "api_key": settings.embedding_key(),
+        "model": settings.embedding_model,
+    }
     timeout = settings.embedding_timeout
     _configuration(chosen, timeout)
     return asyncio.run(_embed_batches(texts, chosen, timeout, tenant_code=tenant_code, trace_id=trace_id))
@@ -74,7 +79,14 @@ async def _embed_batches(texts, chosen, timeout, *, tenant_code: str, trace_id: 
             started = time.perf_counter()
             logger.info("向量化请求 trace=%s tenant=%s model=%s texts=%d",
                         trace_id or "-", tenant_code or "-", chosen["model"], len(batch))
-            payload = await _send_embedding_json(chosen, body, timeout, client=client)
+            payload = await gateway.call_embedding(
+                chosen,
+                body,
+                timeout,
+                tenant_code=tenant_code,
+                client=client,
+                allow_retry=False,
+            )
             vectors.extend(_batch_vectors(payload, len(batch)))
             logger.info("向量化完成 trace=%s tenant=%s batchCount=%d totalCount=%d latencyMs=%d",
                         trace_id or "-", tenant_code or "-", len(batch), len(vectors),

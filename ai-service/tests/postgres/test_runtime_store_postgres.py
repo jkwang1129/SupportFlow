@@ -24,6 +24,7 @@ def admin():
 def store():
     with admin() as connection:
         connection.execute('''TRUNCATE public.agent_approval,public.agent_ticket_reconciliation,public.agent_reply_reconciliation,
+            public.agent_model_reservation_release,public.agent_model_rate_window,
             public.agent_model_token_reservation,public.agent_model_usage,public.agent_model_quota,public.agent_model_token_day,
             public.agent_model_cost_day,
             public.agent_run_event,public.agent_payload,public.agent_step,public.agent_run''')

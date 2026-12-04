@@ -35,9 +35,10 @@ import time
 from typing import Any
 
 from ..config import get_settings
-from .chat_transport import MAX_VISION_REQUEST_BYTES, ModelCallFailure, _send_vision_json
+from .chat_transport import MAX_VISION_REQUEST_BYTES, ModelCallFailure
 from .db import connect
 from .llm_chat import _meter, provider_conf
+from .llm_gateway import gateway
 from .trace import get_trace_id
 
 logger = logging.getLogger(__name__)
@@ -102,7 +103,7 @@ def _tenant_vision_model(tenant_code: str) -> str | None:
 
 
 async def call_vision(chosen: dict[str, str], prompt: str, images: list[str], timeout: int,
-                      *, tenant_code: str, _transport=None) -> dict[str, Any]:
+                      *, tenant_code: str, allow_retry: bool = False, _transport=None) -> dict[str, Any]:
     """Send one bounded multimodal request and attribute the attempt to its tenant."""
     settings = get_settings()
     if not images:
@@ -132,7 +133,14 @@ async def call_vision(chosen: dict[str, str], prompt: str, images: list[str], ti
     }
     started = time.perf_counter()
     try:
-        data = await _send_vision_json(chosen, payload, timeout, transport=_transport)
+        data = await gateway.call_vision(
+            chosen,
+            payload,
+            timeout,
+            tenant_code=tenant_code,
+            allow_retry=allow_retry,
+            transport=_transport,
+        )
         if not message_content(data):
             raise ModelCallFailure("MODEL_RESPONSE_INVALID")
     except ModelCallFailure as failure:

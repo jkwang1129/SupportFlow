@@ -10,10 +10,11 @@ from typing import Any
 
 from ..config import get_settings
 from .db import connect
+from .llm_gateway import gateway
 from .llm_usage import record_chat_usage
 from .tenant import get_tenant_code
 from .trace import get_trace_id
-from .chat_transport import ModelCallFailure, _send_chat_json
+from .chat_transport import ModelCallFailure
 
 logger = logging.getLogger(__name__)
 
@@ -53,17 +54,24 @@ def _model_name(settings, provider: str, model: str) -> str:
 
 async def call_chat(chosen: dict[str, str], payload: dict[str, Any], timeout: int,
                     *, scene: str = "对话", tenant_code: str | None = None,
-                    meter_usage: bool = True, _transport=None) -> dict[str, Any]:
-    """One bounded HTTP attempt. Optional legacy usage metering is best-effort.
+                    meter_usage: bool = True, allow_retry: bool = False, _transport=None) -> dict[str, Any]:
+    """Bounded chat invocation routed via ModelGateway; optional legacy metering is best-effort.
 
-    Runtime can retain provider usage in its atomic MODEL payload and settle it
-    separately. It must opt out explicitly to avoid a second mutable ledger.
-    Payload/provider-error logging is intentionally replaced by stable metadata.
+    Runtime opts out of legacy usage metering (`meter_usage=False`) and local retries
+    (`allow_retry=False`) so durable checkpoint/budget governance remains authoritative.
     """
     trace = get_trace_id() or "-"
     started = time.perf_counter()
+    resolved_tenant = tenant_code or (get_tenant_code() if meter_usage else None) or None
     try:
-        data = await _send_chat_json(chosen, payload, timeout, transport=_transport)
+        data = await gateway.call_chat(
+            chosen,
+            payload,
+            timeout,
+            tenant_code=resolved_tenant,
+            allow_retry=allow_retry,
+            transport=_transport,
+        )
     except ModelCallFailure as failure:
         logger.warning("模型调用失败 trace=%s code=%s status=%s", trace, failure.code, failure.status_code or "-")
         if meter_usage and failure.attempted:

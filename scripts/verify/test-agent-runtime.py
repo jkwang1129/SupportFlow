@@ -100,6 +100,7 @@ def main():
                         'tests/postgres/test_runtime_model_quota_postgres.py',
                         'tests/postgres/test_runtime_model_token_budget_postgres.py',
                         'tests/postgres/test_runtime_model_cost_budget_postgres.py',
+                        'tests/postgres/test_model_gateway_governance_postgres.py',
                         'tests/unit/test_brain_analysis_context.py',
                         'tests/postgres/test_chat_routing_postgres.py',
                         'tests/postgres/test_knowledge_tools_postgres.py',

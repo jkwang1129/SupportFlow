@@ -217,7 +217,7 @@ def main():
                     before_ticket = read_ticket()
                 if database == 'ai_db':
                     assert [m.version for m in plan] == ['001', '002', '003', '004', '005', '006',
-                                                         '007', '008', '009', '010', '011', '012', '013', '014', '015', '016']
+                                                         '007', '008', '009', '010', '011', '012', '013', '014', '015', '016', '017']
                     applied = run_plan(connection, plan[:2])["applied"]
                     read_ai = existing_ai_step(dsn(database))
                     before_ai = read_ai()
@@ -450,7 +450,7 @@ def main():
                     assert read_body() == before_body and read_reply() == before_reply and read_ticket_audit() == before_ticket_audit
                     assert connection.execute('SELECT count(*) FROM agent_run_event').fetchone() == (0,)
                     print('AI 014 -> 015 preserved source and audit records; event journal starts at cutover', flush=True)
-                    upgrade016 = run_plan(connection, plan)
+                    upgrade016 = run_plan(connection, plan[:16])
                     assert upgrade016['applied'] == ['016'] and read_ai(
                     ) == before_ai and read_approval() == before_approval
                     assert read_body() == before_body and read_reply() == before_reply and read_ticket_audit() == before_ticket_audit
@@ -458,6 +458,18 @@ def main():
                     assert connection.execute("SELECT has_function_privilege('supportflow_agent_runtime',"
                                               "'public.supportflow_expired_payload_batch(text,integer,boolean)','EXECUTE')").fetchone() == (False,)
                     print('AI 015 -> 016 preserved payloads and audit records without granting Runtime execution', flush=True)
+                    upgrade017 = run_plan(connection, plan)
+                    assert upgrade017['applied'] == ['017'] and read_ai() == before_ai and read_approval() == before_approval
+                    assert connection.execute(
+                        'SELECT rpm_limit,tpm_limit FROM agent_model_quota'
+                    ).fetchone() == (None, None)
+                    assert connection.execute(
+                        "SELECT has_table_privilege('supportflow_agent_runtime','agent_model_rate_window','SELECT,INSERT,UPDATE'),"
+                        "has_table_privilege('supportflow_agent_runtime','agent_model_rate_window','DELETE,TRUNCATE'),"
+                        "has_table_privilege('supportflow_agent_runtime','agent_model_reservation_release','SELECT,INSERT'),"
+                        "has_table_privilege('supportflow_agent_runtime','agent_model_reservation_release','UPDATE,DELETE,TRUNCATE')"
+                    ).fetchone() == (True, False, True, False)
+                    print('AI 016 -> 017 added model rate windows and append-only reservation release', flush=True)
                 assert run_plan(connection, plan)["applied"] == []
                 run_plan(connection, plan, verify=True)
         runtime_password = secrets.token_hex(24)

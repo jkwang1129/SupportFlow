@@ -429,7 +429,7 @@ async def analyze_with_llm(question: str, history: list[dict[str, str]],
                 get_trace_id() or "-", tenant_code or "-", desc, len(names))
     try:
         data = await call_chat(chosen, payload, settings.llm_timeout,
-                               scene="客服大脑", tenant_code=tenant_code)
+                               scene="客服大脑", tenant_code=tenant_code, allow_retry=True)
     except Exception as exc:  # noqa: BLE001
         logger.warning("客服大脑模型调用失败，退回规则判断 tenant=%s errorType=%s", tenant_code, type(exc).__name__)
         return None

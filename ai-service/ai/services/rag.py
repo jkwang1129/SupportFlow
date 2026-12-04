@@ -212,7 +212,7 @@ async def compose_answer_details(question: str, hits: list[dict[str, Any]], tena
     logger.info("知识问答请求 trace=%s tenant=%s 模型=%s 资料条数=%d",
                 get_trace_id() or "-", tenant_code or "-", desc, len(hits))
     data = await call_chat(chosen, payload, get_settings().llm_timeout,
-                           scene="知识问答", tenant_code=tenant_code)
+                           scene="知识问答", tenant_code=tenant_code, allow_retry=True)
     answer = message_content(data)
     if require_grounded_reply:
         try:

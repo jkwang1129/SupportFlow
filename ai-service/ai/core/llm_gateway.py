@@ -3,25 +3,37 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 import math
+import random
 import re
 import threading
 import time
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
 from ..config import get_settings
-from .chat_transport import ModelCallFailure, _send_chat_json
+from .chat_transport import (
+    ModelCallFailure,
+    _circuit_breaker_enabled,
+    _send_chat_json,
+    _send_embedding_json,
+    _send_vision_json,
+)
 from .circuit_breaker import (
+    CircuitBreaker,
     CircuitBreakerOpenError,
     CircuitBreakerRegistry,
+    default_circuit_breaker_registry,
+    is_transient_failure,
 )
+from .model_governance import GovernancePermit, ModelGovernance, ModelRateLimitError
 from .telemetry import mask_pii_text, start_span
 from .trace import get_trace_id
 
@@ -50,7 +62,7 @@ class ProviderRoute:
 
     provider: str
     base_url: str
-    api_key: str = field_api_key if False else ""
+    api_key: str = field(default="", repr=False)
     model: str = ""
     timeout_seconds: float = 15.0
 
@@ -145,9 +157,11 @@ class ModelGateway:
         routes: Mapping[str, ProviderRoute] | None = None,
         fallback_order: Sequence[str] | None = None,
         circuit_breakers: CircuitBreakerRegistry | None = None,
+        governance: ModelGovernance | None = None,
         degrade_hook: Callable[[Sequence[Mapping[str, Any]], str], str] | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         provider_transports: Mapping[str, httpx.AsyncBaseTransport] | None = None,
+        sleep_async: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
         settings = get_settings()
         self.provider = (default_provider or settings.llm_default_provider or "mock").strip().lower()
@@ -155,10 +169,13 @@ class ModelGateway:
         self._mock_model: ChatModel = MockModel()
         self._explicit_routes = dict(routes) if routes is not None else None
         self._fallback_order = [p.strip().lower() for p in fallback_order] if fallback_order is not None else None
+        self._explicit_breakers = circuit_breakers is not None
         self.circuit_breakers = circuit_breakers or CircuitBreakerRegistry()
+        self.governance = governance or ModelGovernance()
         self._degrade_hook = degrade_hook
         self._transport = transport
         self._provider_transports = dict(provider_transports) if provider_transports else {}
+        self._sleep_async = sleep_async or asyncio.sleep
         self._metrics_lock = threading.RLock()
         self._stats: dict[str, dict[str, float | int]] = {}
 
@@ -274,6 +291,273 @@ class ModelGateway:
             "providers": providers,
             "circuit_breakers": self.circuit_breakers.snapshots(),
         }
+
+    def reset(self) -> None:
+        """Reset gateway counters, circuit breakers, and in-memory governance windows."""
+        with self._metrics_lock:
+            self._stats.clear()
+        self.circuit_breakers.reset()
+        self.governance.reset()
+
+    def _resolve_breaker(
+        self,
+        provider_key: str,
+        *,
+        explicit: CircuitBreaker | None = None,
+    ) -> CircuitBreaker | None:
+        if explicit is not None:
+            return explicit
+        if self._explicit_breakers and self.circuit_breakers is not default_circuit_breaker_registry:
+            return self.circuit_breakers.get(provider_key)
+        if _circuit_breaker_enabled():
+            return self.circuit_breakers.get(provider_key)
+        return None
+
+    @staticmethod
+    def _provider_key(chosen: Mapping[str, Any] | None, fallback: str = "default") -> str:
+        if isinstance(chosen, Mapping):
+            provider = chosen.get("provider")
+            if isinstance(provider, str) and provider.strip():
+                return provider.strip().lower()
+            base_url = chosen.get("base_url")
+            if isinstance(base_url, str) and base_url.strip():
+                host = urlsplit(base_url).hostname
+                if host:
+                    return host.lower()
+        return fallback
+
+    @staticmethod
+    def _estimate_payload_tokens(payload: Mapping[str, Any]) -> int:
+        if not isinstance(payload, Mapping):
+            return 0
+        messages = payload.get("messages")
+        if isinstance(messages, Sequence):
+            return sum(_estimate_text_tokens(str(m.get("content") or "")) + 4 for m in messages if isinstance(m, Mapping))
+        inputs = payload.get("input")
+        if isinstance(inputs, Sequence) and not isinstance(inputs, (str, bytes)):
+            return sum(_estimate_text_tokens(str(item)) for item in inputs)
+        return 0
+
+    @staticmethod
+    def _retry_policy(allow_retry: bool) -> tuple[int, float]:
+        if not allow_retry:
+            return 1, 0.0
+        settings = get_settings()
+        attempts = max(1, int(getattr(settings, "ai_retry_max_attempts", 2) or 1))
+        base = max(0.0, float(getattr(settings, "ai_retry_backoff_base_seconds", 0.25) or 0.0))
+        return attempts, base
+
+    @staticmethod
+    def _retry_delay(attempt: int, base: float) -> float:
+        if base <= 0.0:
+            return 0.0
+        jitter = 0.8 + random.random() * 0.4
+        return min(2.0, base * (2 ** attempt)) * jitter
+
+    async def _dispatch_transport(
+        self,
+        sender: Callable[..., Awaitable[dict[str, Any]]],
+        chosen: Mapping[str, Any],
+        payload: Mapping[str, Any],
+        timeout: float,
+        *,
+        tenant_code: str | None = None,
+        allow_retry: bool = False,
+        circuit_breaker: CircuitBreaker | None = None,
+        sender_kwargs: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        provider_key = self._provider_key(chosen)
+        max_attempts, backoff_base = self._retry_policy(allow_retry)
+        est_tokens = self._estimate_payload_tokens(payload)
+        extra = dict(sender_kwargs or {})
+
+        for attempt in range(max_attempts):
+            breaker = self._resolve_breaker(provider_key, explicit=circuit_breaker)
+            started = time.perf_counter()
+            permit: GovernancePermit = self.governance.acquire(tenant_code, estimated_tokens=est_tokens)
+            try:
+                with start_span(
+                    "model.invoke",
+                    kind="CLIENT",
+                    attributes={
+                        "llm.provider": provider_key,
+                        "llm.model": str((chosen or {}).get("model") or payload.get("model") or "-"),
+                        "llm.attempt": attempt + 1,
+                    },
+                ) as span:
+                    data = await sender(chosen, payload, timeout, circuit_breaker=breaker, **extra)
+                    latency_ms = round((time.perf_counter() - started) * 1000, 3)
+                    usage = data.get("usage") if isinstance(data, Mapping) else None
+                    pt = int(usage.get("prompt_tokens") or 0) if isinstance(usage, Mapping) and isinstance(usage.get("prompt_tokens"), int) else 0
+                    ct = int(usage.get("completion_tokens") or 0) if isinstance(usage, Mapping) and isinstance(usage.get("completion_tokens"), int) else 0
+                    tt = int(usage.get("total_tokens")) if isinstance(usage, Mapping) and isinstance(usage.get("total_tokens"), int) else (pt + ct)
+                    span.set_attributes({"llm.prompt_tokens": pt, "llm.completion_tokens": ct, "llm.total_tokens": tt, "llm.latency_ms": latency_ms})
+                    self._record_metric(
+                        provider_key,
+                        succeeded=True,
+                        prompt_tokens=pt,
+                        completion_tokens=ct,
+                        latency_ms=latency_ms,
+                    )
+                    permit.settle(tt if tt > 0 else est_tokens)
+                    return data
+            except CircuitBreakerOpenError as exc:
+                permit.release()
+                self._record_metric(provider_key, succeeded=False, latency_ms=round((time.perf_counter() - started) * 1000, 3))
+                raise ModelCallFailure(exc.code, retryable=True, status_code=503, attempted=False) from None
+            except ModelCallFailure as exc:
+                permit.release()
+                self._record_metric(provider_key, succeeded=False, latency_ms=round((time.perf_counter() - started) * 1000, 3))
+                breaker_open = breaker is not None and breaker.state.value == "OPEN"
+                if exc.retryable and exc.attempted and not breaker_open and attempt + 1 < max_attempts:
+                    delay = self._retry_delay(attempt, backoff_base)
+                    if delay > 0:
+                        await self._sleep_async(delay)
+                    continue
+                raise
+
+        raise ModelCallFailure("MODEL_UNAVAILABLE", retryable=True)
+
+    async def call_chat(
+        self,
+        chosen: Mapping[str, Any],
+        payload: Mapping[str, Any],
+        timeout: float,
+        *,
+        tenant_code: str | None = None,
+        allow_retry: bool = True,
+        transport: httpx.AsyncBaseTransport | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a chat completion request through ModelGateway governance, circuit breaker, and retry."""
+        return await self._dispatch_transport(
+            _send_chat_json,
+            chosen,
+            payload,
+            timeout,
+            tenant_code=tenant_code,
+            allow_retry=allow_retry,
+            circuit_breaker=circuit_breaker,
+            sender_kwargs={"transport": transport if transport is not None else self._transport},
+        )
+
+    async def call_vision(
+        self,
+        chosen: Mapping[str, Any],
+        payload: Mapping[str, Any],
+        timeout: float,
+        *,
+        tenant_code: str = "",
+        allow_retry: bool = True,
+        transport: httpx.AsyncBaseTransport | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a vision chat completion request through ModelGateway governance and circuit breaker."""
+        return await self._dispatch_transport(
+            _send_vision_json,
+            chosen,
+            payload,
+            timeout,
+            tenant_code=tenant_code or None,
+            allow_retry=allow_retry,
+            circuit_breaker=circuit_breaker,
+            sender_kwargs={"transport": transport if transport is not None else self._transport},
+        )
+
+    async def call_embedding(
+        self,
+        chosen: Mapping[str, Any],
+        payload: Mapping[str, Any],
+        timeout: float,
+        *,
+        tenant_code: str = "",
+        client: httpx.AsyncClient | None = None,
+        allow_retry: bool = True,
+        transport: httpx.AsyncBaseTransport | None = None,
+        circuit_breaker: CircuitBreaker | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch an embedding request through ModelGateway governance and circuit breaker."""
+        return await self._dispatch_transport(
+            _send_embedding_json,
+            chosen,
+            payload,
+            timeout,
+            tenant_code=tenant_code or None,
+            allow_retry=allow_retry,
+            circuit_breaker=circuit_breaker,
+            sender_kwargs={
+                "client": client,
+                "transport": transport if transport is not None else self._transport,
+            },
+        )
+
+    def protect_sync(
+        self,
+        provider_key: str,
+        fn: Callable[[], Any],
+        *,
+        tenant_code: str = "",
+        estimated_tokens: int = 0,
+    ) -> Any:
+        """Execute a synchronous provider call (e.g. rerank) under governance and circuit breaker."""
+        breaker = self._resolve_breaker(provider_key)
+        if breaker is not None:
+            breaker.before_call()
+        permit = self.governance.acquire(tenant_code or None, estimated_tokens=estimated_tokens)
+        started = time.perf_counter()
+        try:
+            with start_span(
+                "model.invoke",
+                kind="CLIENT",
+                attributes={"llm.provider": provider_key, "llm.model": provider_key},
+            ):
+                result = fn()
+        except BaseException as exc:
+            permit.release()
+            if breaker is not None:
+                breaker.record_failure(transient=is_transient_failure(exc), reason=getattr(exc, "code", type(exc).__name__))
+            self._record_metric(provider_key, succeeded=False, latency_ms=round((time.perf_counter() - started) * 1000, 3))
+            raise
+        if breaker is not None:
+            breaker.record_success()
+        latency_ms = round((time.perf_counter() - started) * 1000, 3)
+        self._record_metric(provider_key, succeeded=True, latency_ms=latency_ms)
+        permit.settle(estimated_tokens)
+        return result
+
+    async def protect_async(
+        self,
+        provider_key: str,
+        fn: Callable[[], Awaitable[Any]],
+        *,
+        tenant_code: str = "",
+        estimated_tokens: int = 0,
+    ) -> Any:
+        """Execute an asynchronous provider call (e.g. speech NLS) under governance and circuit breaker."""
+        breaker = self._resolve_breaker(provider_key)
+        if breaker is not None:
+            breaker.before_call()
+        permit = self.governance.acquire(tenant_code or None, estimated_tokens=estimated_tokens)
+        started = time.perf_counter()
+        try:
+            with start_span(
+                "model.invoke",
+                kind="CLIENT",
+                attributes={"llm.provider": provider_key, "llm.model": provider_key},
+            ):
+                result = await fn()
+        except BaseException as exc:
+            permit.release()
+            if breaker is not None:
+                breaker.record_failure(transient=is_transient_failure(exc), reason=getattr(exc, "code", type(exc).__name__))
+            self._record_metric(provider_key, succeeded=False, latency_ms=round((time.perf_counter() - started) * 1000, 3))
+            raise
+        if breaker is not None:
+            breaker.record_success()
+        latency_ms = round((time.perf_counter() - started) * 1000, 3)
+        self._record_metric(provider_key, succeeded=True, latency_ms=latency_ms)
+        permit.settle(estimated_tokens)
+        return result
 
     async def invoke_async(
         self,
@@ -531,4 +815,4 @@ class ModelGateway:
 
 
 LLMGateway = ModelGateway
-gateway = LLMGateway()
+gateway = LLMGateway(circuit_breakers=default_circuit_breaker_registry)

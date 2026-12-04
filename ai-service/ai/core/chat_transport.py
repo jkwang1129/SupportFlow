@@ -110,11 +110,21 @@ def _model_client(timeout, *, transport=None):
                              timeout=httpx.Timeout(min(30, timeout), connect=min(5, timeout)))
 
 
+def _circuit_breaker_enabled() -> bool:
+    raw_flag = os.getenv('SUPPORTFLOW_AI_CIRCUIT_BREAKER_ENABLED')
+    if raw_flag is not None and raw_flag.strip():
+        return raw_flag.strip().lower() in ('1', 'true', 'yes', 'on')
+    try:
+        from ..config import get_settings
+        return bool(getattr(get_settings(), 'ai_circuit_breaker_enabled', True))
+    except Exception:
+        return True
+
+
 def _resolve_circuit_breaker(chosen: dict, base_url: str, explicit: CircuitBreaker | None) -> CircuitBreaker | None:
     if explicit is not None:
         return explicit
-    flag = os.getenv('SUPPORTFLOW_AI_CIRCUIT_BREAKER_ENABLED', '').strip().lower()
-    if flag in ('1', 'true', 'yes', 'on'):
+    if _circuit_breaker_enabled():
         provider = chosen.get('provider')
         key = provider if isinstance(provider, str) and provider.strip() else (urlsplit(base_url).hostname or 'default')
         return default_circuit_breaker_registry.get(key)

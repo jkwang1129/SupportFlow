@@ -93,6 +93,14 @@ class Settings(BaseSettings):
     deepseek_base_url: str = "https://api.deepseek.com/v1"
     deepseek_model: str = "deepseek-chat"
 
+    # ModelGateway 熔断、重试与租户限流治理参数
+    ai_circuit_breaker_enabled: bool = True
+    ai_retry_max_attempts: int = Field(default=2, ge=1, le=5)
+    ai_retry_backoff_base_seconds: float = Field(default=0.25, ge=0.0, le=5.0)
+    ai_tenant_rpm_limit: int = Field(default=0, ge=0, le=1000000)
+    ai_tenant_tpm_limit: int = Field(default=0, ge=0, le=1000000000)
+    ai_tenant_max_concurrency: int = Field(default=0, ge=0, le=10000)
+
     # 向量化（知识库用）：默认走千问的 OpenAI 兼容 /embeddings 接口。
     # 不配 embedding_api_key 时自动降级为"本地哈希向量"——只能把链路跑通，语义效果差。
     embedding_provider: str = "qwen"

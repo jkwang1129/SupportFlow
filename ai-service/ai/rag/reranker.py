@@ -20,6 +20,9 @@ from typing import Any
 import httpx
 
 from ..config import get_settings
+from ..core.circuit_breaker import CircuitBreakerOpenError
+from ..core.llm_gateway import gateway
+from ..core.model_governance import ModelRateLimitError
 from ..core.trace import get_trace_id
 from .store import FUNCTION_CHARS, normalize_source_authority, query_terms
 
@@ -47,9 +50,10 @@ _MAX_DOC_CHARS = 2400
 class RerankCallError(RuntimeError):
     """Controlled failure when calling an external reranking provider."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, retryable: bool = False) -> None:
         super().__init__(code)
         self.code = code
+        self.retryable = retryable
 
 
 def _extract_ascii_identifiers(text: str) -> list[str]:
@@ -285,16 +289,26 @@ def _call_qwen_rerank(
     }
     timeout = httpx.Timeout(timeout_sec, connect=min(2.5, timeout_sec))
     started = time.perf_counter()
+
+    def _dispatch_http() -> dict[str, Any]:
+        try:
+            with httpx.Client(timeout=timeout, transport=_transport, follow_redirects=False) as client:
+                with client.stream("POST", url, headers=headers, json=payload) as response:
+                    if response.status_code != 200:
+                        transient = response.status_code in (408, 425, 429) or response.status_code >= 500
+                        raise RerankCallError(f"RERANK_HTTP_{response.status_code}", retryable=transient)
+                    return _read_bounded_json(response, max_bytes)
+        except httpx.TimeoutException:
+            raise RerankCallError("RERANK_TIMEOUT", retryable=True) from None
+        except httpx.HTTPError:
+            raise RerankCallError("RERANK_TRANSPORT_ERROR", retryable=True) from None
+
     try:
-        with httpx.Client(timeout=timeout, transport=_transport, follow_redirects=False) as client:
-            with client.stream("POST", url, headers=headers, json=payload) as response:
-                if response.status_code != 200:
-                    raise RerankCallError(f"RERANK_HTTP_{response.status_code}")
-                data = _read_bounded_json(response, max_bytes)
-    except httpx.TimeoutException:
-        raise RerankCallError("RERANK_TIMEOUT") from None
-    except httpx.HTTPError:
-        raise RerankCallError("RERANK_TRANSPORT_ERROR") from None
+        data = gateway.protect_sync("qwen_rerank", _dispatch_http, tenant_code=tenant_code)
+    except CircuitBreakerOpenError:
+        raise RerankCallError("RERANK_CIRCUIT_OPEN") from None
+    except ModelRateLimitError:
+        raise RerankCallError("RERANK_RATE_LIMITED", retryable=True) from None
 
     latency_ms = round((time.perf_counter() - started) * 1000, 3)
     output = data.get("output")

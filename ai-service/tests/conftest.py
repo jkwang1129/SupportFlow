@@ -39,6 +39,9 @@ for _sub in ('support', 'unit'):
 
 import ai.config
 from ai.config import Settings
+from ai.core.circuit_breaker import default_circuit_breaker_registry
+from ai.core.llm_gateway import gateway
+import pytest
 
 # Replace the factory before API modules are imported during collection.
 
@@ -62,3 +65,12 @@ def _test_settings():
 
 
 ai.config.get_settings = _test_settings
+
+
+@pytest.fixture(autouse=True)
+def _reset_gateway_and_breakers():
+    default_circuit_breaker_registry.reset()
+    gateway.reset()
+    yield
+    default_circuit_breaker_registry.reset()
+    gateway.reset()
