@@ -9,6 +9,7 @@ from uuid import uuid4
 import psycopg
 
 from ..config import get_settings
+from ..core.context_engine import ContextEngine
 from ..core.llm_chat import provider_conf
 from ..core.schema_guard import runtime_missing
 from .agent_loop import AGENT_PROMPTS, AGENT_STABLE_PROMPT, CustomerAgentLoop
@@ -112,6 +113,7 @@ def build_unified_worker(
     ]
     router = IntentRouter(available_tools=available_names)
     model = RuntimeChatClient(profile)
+    context_engine = ContextEngine() if getattr(settings, 'context_engine_enabled', False) else None
 
     def make_loop(context) -> CustomerAgentLoop:
         tools = [
@@ -129,6 +131,7 @@ def build_unified_worker(
             canonical_history=settings.runtime_canonical_planner_history,
             transport_hash=transport_hash,
             approvals=approvals,
+            context_engine=context_engine,
         )
 
     host = UnifiedAgentHost(

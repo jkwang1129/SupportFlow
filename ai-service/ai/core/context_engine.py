@@ -131,13 +131,100 @@ DEFAULT_TOOL_ALLOWLISTS: dict[str, tuple[str, ...]] = {
         "resource_version",
         "evidence_ref",
     ),
+    "get_current_message": (
+        "snapshot_id",
+        "session_no",
+        "seq",
+        "text",
+        "payload_hash",
+        "resource_version",
+        "evidence_ref",
+    ),
+    "get_customer_profile": (
+        "customer_no",
+        "masked_name",
+        "masked_phone",
+        "level",
+        "customer_type",
+        "points",
+        "orders_count",
+        "ticket_count",
+        "session_count",
+        "risk_level",
+        "bound",
+        "resource_version",
+        "evidence_ref",
+    ),
+    "get_session_history": (
+        "bound",
+        "limit",
+        "sessions",
+        "session_no",
+        "status",
+        "messages",
+        "resource_version",
+        "evidence_ref",
+    ),
+    "search_knowledge": (
+        "mode",
+        "policy_version",
+        "embedding_model",
+        "hits",
+        "doc_id",
+        "chunk_id",
+        "title",
+        "snippet",
+        "score_ppm",
+        "resource_version",
+        "evidence_ref",
+    ),
+    "get_ticket_status": (
+        "ticket_no",
+        "status",
+        "priority",
+        "title",
+        "updated_at",
+        "sla_due_at",
+        "resource_version",
+        "evidence_ref",
+    ),
+    "propose_ticket": (
+        "approval_id",
+        "status",
+        "title",
+        "expires_at",
+        "arguments_sha256",
+        "resource_version",
+        "evidence_ref",
+    ),
+    "create_ticket": (
+        "ticket_id",
+        "ticket_no",
+        "operation",
+        "arguments_sha256",
+        "resource_version",
+        "evidence_ref",
+    ),
 }
 
 _PRESERVED_VERIFICATION_KEYS: frozenset[str] = frozenset(
     {"resource_version", "evidence_ref", "etag", "version"}
 )
 _PRESERVED_ID_KEYS: frozenset[str] = frozenset(
-    {"order_no", "ticket_no", "customer_no", "phone_masked", "status", "ok"}
+    {
+        "order_no",
+        "ticket_no",
+        "customer_no",
+        "phone_masked",
+        "masked_phone",
+        "session_no",
+        "snapshot_id",
+        "doc_id",
+        "chunk_id",
+        "approval_id",
+        "status",
+        "ok",
+    }
 )
 _NOISY_BLOAT_KEYS: frozenset[str] = frozenset(
     {

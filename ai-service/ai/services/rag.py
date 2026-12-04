@@ -131,7 +131,9 @@ async def compose_answer(question: str, hits: list[dict[str, Any]],
 
 async def compose_answer_details(question: str, hits: list[dict[str, Any]], tenant_code: str = "", *,
                                  extractive_only: bool = False, require_grounded_reply: bool = False,
-                                 policy_review: bool = False) -> ComposedAnswer:
+                                 policy_review: bool = False,
+                                 history: list[dict[str, str]] | None = None,
+                                 slots: dict[str, Any] | None = None) -> ComposedAnswer:
     """生成回答及来源，标记正文来自模型或检索原文。"""
     if not hits:
         return ComposedAnswer("知识库里没有查到与这个问题相关的资料。可以先到「企业知识库」上传对应文档，"
@@ -163,21 +165,47 @@ async def compose_answer_details(question: str, hits: list[dict[str, Any]], tena
                               f"{top.get('content') or ''}",
                               citations, generated=False)
 
+    settings = get_settings()
     prompt = SYSTEM_PROMPT + (EXTRACTIVE_INSTRUCTIONS if extractive_only else "")
     if require_grounded_reply:
         prompt = grounded_reply.PROMPT + (grounded_reply.EXTRACTIVE_PROMPT if extractive_only else "")
         if policy_review:
             prompt += grounded_reply.POLICY_REVIEW_PROMPT
         model_input = grounded_reply.build_input(question, citations)
+        messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": model_input},
+        ]
+    elif getattr(settings, "context_engine_enabled", False) and not extractive_only:
+        from ..core.context_engine import ContextEngine
+
+        kb_items = [
+            {
+                "id": f"[{c['index']}]",
+                "title": c.get("doc_title") or "未命名文档",
+                "content": c.get("content") or "",
+                "score": c.get("score"),
+            }
+            for c in citations
+        ]
+        built = ContextEngine().build(
+            system_policy=prompt,
+            user_query=question,
+            history=history or (),
+            knowledge_items=kb_items,
+            explicit_slots=slots,
+        )
+        messages = built.messages
     else:
         model_input = build_prompt(question, hits)
+        messages = [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": model_input},
+        ]
     payload = {
         "model": chosen["model"],
         "temperature": 0.2,
-        "messages": [
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": model_input},
-        ],
+        "messages": messages,
     }
     logger.info("知识问答请求 trace=%s tenant=%s 模型=%s 资料条数=%d",
                 get_trace_id() or "-", tenant_code or "-", desc, len(hits))

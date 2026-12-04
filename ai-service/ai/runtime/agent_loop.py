@@ -18,6 +18,8 @@ from uuid import UUID
 
 from pydantic import ValidationError
 
+from ..core.context_engine import ContextEngine
+from ..core.telemetry import start_span
 from .approvals import TicketApprovals
 from .customer_tools import TicketArguments
 from .knowledge_tools import KnowledgeArguments, VERSION as KNOWLEDGE_TOOL_VERSION
@@ -276,6 +278,26 @@ def _validate_proposal_texts(title: str, content: str, *, secret: str | None = N
         raise PermanentFailure('TICKET_PROPOSAL_INVALID') from None
 
 
+def _prepare_planner_messages(messages: list[dict[str, str]], turn: int, context_engine: ContextEngine | None) -> list[dict[str, str]]:
+    if context_engine is None:
+        return messages
+    with start_span('context.build', kind='INTERNAL') as span:
+        budget = context_engine.budget_manager.effective_max_input_tokens
+        trimmed = list(messages)
+        trim_steps = 0
+        while len(trimmed) > 4 and context_engine.budget_manager.estimate_messages_tokens(trimmed) > budget:
+            del trimmed[2:4]
+            trim_steps += 1
+        est_tokens = context_engine.budget_manager.estimate_messages_tokens(trimmed)
+        span.set_attributes({
+            'context.planner_turn': turn,
+            'context.planner_tokens': est_tokens,
+            'context.max_input_tokens': budget,
+            'context.trim_steps': trim_steps,
+        })
+        return trimmed
+
+
 def run_agent_plan(
     text: str,
     policy: str,
@@ -286,6 +308,7 @@ def run_agent_plan(
     canonical_history: bool,
     allow_ticket_proposal: bool,
     secret: str | None = None,
+    context_engine: ContextEngine | None = None,
 ) -> tuple[str, dict]:
     """Shared multi-tool planner engine used by live execution and offline replay."""
     messages = [
@@ -294,7 +317,7 @@ def run_agent_plan(
     ]
     observed: dict[str, ToolCall] = {}
     for turn in range(max_turns):
-        content = plan(turn, messages)
+        content = plan(turn, _prepare_planner_messages(messages, turn, context_engine))
         action, payload = parse_agent_decision(content)
         if action == 'clarify':
             return 'clarify', payload
@@ -330,12 +353,30 @@ def run_agent_plan(
             if canonical_history
             else content
         )
-        projected = _json({
-            'kind': 'untrusted_tool_result',
-            'slot': slot,
-            'name': payload.name,
-            'value': tool_projection(payload.name, result),
-        })
+        projected_value = tool_projection(payload.name, result)
+        if context_engine is not None:
+            pruned = context_engine.tool_pruner.prune_one({
+                'tool_name': payload.name,
+                'output': projected_value,
+                'resource_version': result.get('resource_version'),
+            })
+            envelope = {
+                'kind': 'untrusted_tool_result',
+                'slot': slot,
+                'name': payload.name,
+                'value': pruned['data'],
+                'evidence_ref': pruned['evidence_ref'],
+            }
+            if 'resource_version' in pruned:
+                envelope['resource_version'] = pruned['resource_version']
+        else:
+            envelope = {
+                'kind': 'untrusted_tool_result',
+                'slot': slot,
+                'name': payload.name,
+                'value': projected_value,
+            }
+        projected = _json(envelope)
         messages.extend([
             {'role': 'assistant', 'content': assistant},
             {'role': 'user', 'content': projected},
@@ -357,6 +398,7 @@ class CustomerAgentLoop:
         transport_hash: str | None = None,
         approvals: TicketApprovals | None = None,
         approval_wait_seconds: int = 300,
+        context_engine: ContextEngine | None = None,
     ):
         if (not isinstance(source_access, ToolExecutor)
                 or not isinstance(tools, ToolExecutor)
@@ -368,6 +410,8 @@ class CustomerAgentLoop:
             raise ValueError('Invalid planner history policy')
         if approvals is not None and not isinstance(approvals, TicketApprovals):
             raise ValueError('approvals must be a TicketApprovals instance or None')
+        if context_engine is not None and not isinstance(context_engine, ContextEngine):
+            raise ValueError('context_engine must be a ContextEngine instance or None')
         if type(approval_wait_seconds) is not int or not 1 <= approval_wait_seconds <= 3600:
             raise ValueError('Invalid approval_wait_seconds')
         if transport_hash is not None and (type(transport_hash) is not str or not re.fullmatch(r'[0-9a-f]{64}', transport_hash)):
@@ -384,6 +428,7 @@ class CustomerAgentLoop:
         self.transport_hash = transport_hash
         self.approvals = approvals
         self.approval_wait_seconds = approval_wait_seconds
+        self.context_engine = context_engine
 
     def __call__(self, context) -> dict:
         return dict(self.prepare(context).references)
@@ -441,6 +486,7 @@ class CustomerAgentLoop:
             canonical_history=self.canonical_history,
             allow_ticket_proposal=self.approvals is not None,
             secret=model.profile.api_key,
+            context_engine=self.context_engine,
         )
         if action == 'propose_ticket':
             return self._pause_natural_proposal(context, source, outcome)

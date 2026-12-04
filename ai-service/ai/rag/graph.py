@@ -79,6 +79,8 @@ class RagState(TypedDict, total=False):
     require_grounded_reply: bool
     policy_review: bool
     citations: list[dict]
+    history: list[dict] | None
+    slots: dict[str, Any] | None
     abstention_reason: str | None
     steps: list[dict]     # 每一步的执行记录，前端展示"编排过程"用
 
@@ -203,6 +205,8 @@ async def node_answer(state: RagState) -> dict:
         extractive_only=state.get("extractive_only", False),
         require_grounded_reply=require_grounded,
         policy_review=state.get("policy_review", False),
+        history=state.get("history") or [],
+        slots=state.get("slots") or {},
     )
     return {
         "hits": governed_hits,
@@ -321,7 +325,9 @@ _graph = None
 async def ask(question: str, tenant_code: str, top_k: int = 5,
               doc_ids: list[int] | None = None, *, published_only: bool = False,
               max_rewrite_rounds: int = MAX_REWRITE_ROUNDS,
-              search_mode: str | None = None) -> dict:
+              search_mode: str | None = None,
+              history: list[dict] | None = None,
+              slots: dict[str, Any] | None = None) -> dict:
     """知识问答主入口：编排一条完整的"查资料 → 回答 → 标出处"链路。"""
     global _graph
     from .document_scope import document_scope, published_policy
@@ -343,6 +349,8 @@ async def ask(question: str, tenant_code: str, top_k: int = 5,
         "extractive_only": getattr(settings, "rag_require_extractive_support", False),
         "require_grounded_reply": published_only and getattr(settings, "rag_require_grounded_reply", False),
         "policy_review": getattr(settings, "rag_require_policy_review", False),
+        "history": list(history) if history else [],
+        "slots": dict(slots) if slots else {},
         "query": question,
         "rounds": 0,
         "max_rewrite_rounds": max_rewrite_rounds,

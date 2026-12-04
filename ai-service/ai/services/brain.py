@@ -394,17 +394,36 @@ async def analyze_with_llm(question: str, history: list[dict[str, str]],
     names = [str(item.get("name")) for item in intents] or ["其他"]
     instructions = ANALYZE_PROMPT.format(intents="、".join(names))
     settings = get_settings()
-    limit = getattr(settings, "brain_context_max_bytes", 0)
-    if limit:
-        try:
-            messages = _bounded_analysis_messages(instructions, question, history, known_slots, limit)
-        except UnicodeError:
-            messages = None
-        if messages is None:
-            logger.info("客服大脑分析超出上下文预算 trace=%s budgetBytes=%d", get_trace_id() or "-", limit)
-            return None
+    if getattr(settings, "context_engine_enabled", False):
+        from ..core.context_engine import ContextEngine
+
+        built = ContextEngine().build(
+            system_policy=instructions,
+            user_query=question,
+            history=history or (),
+            explicit_slots=known_slots,
+        )
+        messages = built.messages
+        logger.info(
+            "客服大脑 ContextEngine 构建完成 trace=%s rawTokens=%d finalTokens=%d reductionPct=%.2f injection=%s",
+            get_trace_id() or "-",
+            built.stats.get("raw_estimated_tokens", 0),
+            built.stats.get("final_estimated_tokens", 0),
+            built.stats.get("token_reduction_pct", 0.0),
+            built.injection_detected,
+        )
     else:
-        messages = _legacy_analysis_messages(instructions, question, history, known_slots)
+        limit = getattr(settings, "brain_context_max_bytes", 0)
+        if limit:
+            try:
+                messages = _bounded_analysis_messages(instructions, question, history, known_slots, limit)
+            except UnicodeError:
+                messages = None
+            if messages is None:
+                logger.info("客服大脑分析超出上下文预算 trace=%s budgetBytes=%d", get_trace_id() or "-", limit)
+                return None
+        else:
+            messages = _legacy_analysis_messages(instructions, question, history, known_slots)
     payload = {"model": chosen["model"], "temperature": 0.1, "messages": messages}
     logger.info("客服大脑分析请求 trace=%s tenant=%s 模型=%s 意图候选=%d",
                 get_trace_id() or "-", tenant_code or "-", desc, len(names))
