@@ -54,7 +54,11 @@
   - `ai-service\.venv\Scripts\python.exe scripts/verify/test-security-flow.py` → 全部三个场景（`FRESH DEFAULT`、`LEGACY UPGRADE`、`FRESH CLI INIT`）通过：Gateway 拦截全部 `/api/*/internal/**` 与 `/actuator/gateway` 返回 `404`、签名跨服务调用成功、14 项 `cost_guard` 校验通过、真实 WebSocket 同 `sessionNo` 跨租户隔离与断线 `SYNC` 补拉（含内部备注不可见）通过、受限非超管角色与 schema 历史防篡改通过。
 
 ### Phase 2 — 可靠性与 Durable Execution（WP-04 ~ WP-06）
-- *待实施后写入。*
+- **WP-04（Outbox HELD 管理与补偿）— `df450c2ded7b5588d4d49dd3d97c80c6a3f0155f`**:
+  - **Level 1**: `mvn -B -f backend/pom.xml -pl supportflow-customer-service -am verify` → `BUILD SUCCESS`（`supportflow-common`: 5/5；`supportflow-customer-service`: 355 run, 0 failures, 0 errors, 194 PG-gated skipped）；Python `pytest tests/unit -q` → `1318 passed, 6 skipped`。
+  - **Level 2 真实 PG17 迁移与漂移**: `test-versioned-migrations.py` → 17/17 + 6 库增量升级全过（含 `customer_db` `013 -> 014`）；`test-schema-drift.py` → 107 张表结构、16 SQL 故障与 3 元数据故障拦截全过。
+  - **Level 2 真实 PG17 业务集成**: `test-customer-rls.py --with-ai` → Java `185 passed, 0 failures, 0 errors, 0 skipped`（含 `AgentEventOutboxPostgresTest` HELD/Quarantine/Skip/Archive/Requeue/Reconcile 与 `agent_outbox_operator_audit` 只追加/RLS 验证）+ Python AI RLS `37 passed in 6.54s`。
+- *WP-05 / WP-06 待实施后补充。*
 
 ### Phase 3 — 统一 Workflow + Agent Loop 架构（WP-07 ~ WP-09）
 - *待实施后写入。*

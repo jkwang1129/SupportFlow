@@ -13,7 +13,7 @@
 | WP-01 | Phase 1 | 统一内部接口认证与授权 | P0 | `VERIFIED` | `b1051acd02dc2ed82c8b8fde166a62e270ce7852` | Gateway `TenantGuardFilter` + 6 个 Java 服务 `/api/*/internal/**` + AI 内部鉴权 |
 | WP-02 | Phase 1 | WebSocket 全链路租户隔离 | P0 | `VERIFIED` | `9b74bea4b7b00630cfeb6a2f1ab3255f75c4a6d5` | `supportflow-realtime-service` `/ws/realtime`、`ConnectionRegistry`、`RealtimeWebSocketHandler` |
 | WP-03 | Phase 1 | 消息幂等安全与敏感数据保护 | P0/P1 | `VERIFIED` | `d3be66fb315eb93f5a54180c1ce3eb3e4cfcbf80` | `SessionService#appendMessage` + Java/Python 日志与 Telemetry 脱敏 |
-| WP-04 | Phase 2 | 完善 Outbox HELD 管理与补偿 | P1 | `NOT_STARTED` | - | `AgentEventOutbox`、`AgentDispatchSchedule`、Outbox 运维管理与核销接口 |
+| WP-04 | Phase 2 | 完善 Outbox HELD 管理与补偿 | P1 | `VERIFIED` | `df450c2ded7b5588d4d49dd3d97c80c6a3f0155f` | `AgentEventOutbox`、`AgentDispatchSchedule`、Outbox 运维管理与核销接口 |
 | WP-05 | Phase 2 | 默认客服链路持久化 | P1 | `NOT_STARTED` | - | `SessionService#scheduleBotReply` -> 持久化 Outbox -> `RuntimeWorker` -> 结果发布 |
 | WP-06 | Phase 2 | 计费用量事件可靠性 | P1 | `NOT_STARTED` | - | `BillingUsageCollector`、`usage_events`、`BillingUsageOutbox`、`UsageMeterService` |
 | WP-07 | Phase 3 | 构建统一 Agent Host 与 IntentRouter | P1 | `NOT_STARTED` | - | 统一 Agent Runtime Host、`IntentRouter`、`brain.py`、`CustomerAgentLoop` |
@@ -123,14 +123,22 @@
 - **任务编号**: WP-04
 - **原始问题**: `agent_event_outbox` 超过 8 次重试进入 `HELD` 后会永久阻塞同会话后续事件并占用租户 500 条准入配额；缺少 `Retry / Requeue / Quarantine / Skip / Archive` 运维接口与审计；缺少对 `ai_db.agent_run` 的未知副作用核销；退避缺少 Jitter 且无监控指标。
 - **当前源码证据**: `backend/deploy/migrations/sql/customer_db_005_agent_event_outbox.sql`、`AgentEventOutbox.java`、`AgentEventDispatcher.java:51`、`AgentDispatchSchedule.java:20-56`。
-- **修改方案**: 待 Phase 2 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 待定（预计新增 `customer_db` 迁移）。
-- **测试结果**: 待运行。
-- **实际业务入口**: `AgentEventOutbox` 与 `AgentDispatchSchedule`。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **修改方案**:
+  1. 新增版本化迁移 `customer_db_014_outbox_held_management.sql`：扩展 `agent_event_outbox` 生命周期状态（`QUARANTINED`、`SKIPPED`、`ARCHIVED`）及 `retry_budget`（1..64）、`held_at`/`resolved_*` 列，并新增只追加且强制 RLS 的运维审计表 `agent_outbox_operator_audit`。
+  2. 为 `QUARANTINED` / `SKIPPED` / `ARCHIVED` 解锁同 `session_no` 后续事件阻塞并释放积压配额；在 `AgentEventDispatcher` 引入带 Jitter 的指数退避与 Micrometer 指标。
+  3. 打通 Python Runtime `GET /api/ai/v1/runtime/runs/by-source-event/{source_event_id}` 与 Java `AgentRuntimeClient#findBySourceEvent`，实现 `AgentOutboxOpsService` 在事务外核销 `ai_db.agent_run` 未知副作用（已建 Run 则直接核销为 `DELIVERED`，AI 不可达则 fail-closed 拒绝跳过），并暴露 `/api/customer/agent/outbox/*` 运维 REST 接口（仅 `ADMIN`/`SUPERVISOR` + 审计日志）。
+- **涉及文件**:
+  - `backend/deploy/migrations/sql/customer_db_014_outbox_held_management.sql`、`manifest.json`、`current-schema.json`、`backend/deploy/db-init/40-runtime-roles.sql`
+  - `ai-service/ai/{api/runtime,core/runtime_auth,runtime/store}.py`、`ai-service/tests/unit/test_runtime_api.py`
+  - `backend/supportflow-customer-service/.../{bot/AgentEventOutbox,bot/AgentEventDispatcher,bot/AgentDispatchSchedule,bot/AgentRuntimeClient,bot/AgentRuntimeProtocol,bot/AgentOutboxOpsService}.java`、`controller/bot/AgentOutboxOpsController.java`
+  - `backend/supportflow-customer-service/src/test/.../{AgentEventOutboxPostgresTest,AgentOutboxOpsServiceTest,AgentRuntimeClientTest,AgentRuntimeProtocolTest}.java`
+  - `scripts/{tests/test_migration_engine,verify/test-customer-rls,verify/test-versioned-migrations}.py`
+- **数据库迁移**: `customer_db` `014` (`customer_db_014_outbox_held_management.sql`)，已同步 `manifest.json` 与 `current-schema.json`。
+- **测试结果**: Level 1 `supportflow-customer-service` 355 run / 0 fail / 0 error；Python `pytest tests/unit` 1318 passed / 6 skipped；Level 2 `test-versioned-migrations.py`（17/17 + 全升级链路含 `013 -> 014`）、`test-schema-drift.py`（107 张表 + 16 故障 + 3 元数据故障拦截）与 `test-customer-rls.py --with-ai`（185 条 Java 真实 PG17 测试含 HELD 隔离/重入队/跳过/归档/核销/审计 + 37 条 Python AI RLS 测试）全部通过。
+- **实际业务入口**: `AgentEventOutbox`、`AgentEventDispatcher`、`AgentOutboxOpsService` 与 `/api/customer/agent/outbox/*`。
+- **剩余风险**: Outbox 调度器尚未在多实例间引入分布式租约锁定之外的抢占指标看板，将在 WP-18 统一完善。
+- **Git Commit SHA**: `df450c2ded7b5588d4d49dd3d97c80c6a3f0155f`
+- **完成状态**: `VERIFIED`
 
 ### WP-05：默认客服链路持久化
 - **任务编号**: WP-05
