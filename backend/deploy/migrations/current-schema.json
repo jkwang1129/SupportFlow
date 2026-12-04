@@ -3986,6 +3986,13 @@
               "not_null": true,
               "type": "bigint"
             },
+            "held_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "timestamp with time zone"
+            },
             "lease_until": {
               "default": null,
               "generated": "",
@@ -4020,6 +4027,34 @@
               "identity": "",
               "not_null": true,
               "type": "timestamp with time zone"
+            },
+            "resolution_note": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(256)"
+            },
+            "resolved_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "timestamp with time zone"
+            },
+            "resolved_by": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(64)"
+            },
+            "retry_budget": {
+              "default": "8",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "integer"
             },
             "run_id": {
               "default": null,
@@ -4072,21 +4107,27 @@
             }
           },
           "constraints": {
-            "agent_event_outbox_attempts_check": "CHECK (((attempts >= 0) AND (attempts <= 8)))",
+            "agent_event_outbox_attempts_check": "CHECK (((attempts >= 0) AND (attempts <= 64)))",
             "agent_event_outbox_check": "CHECK ((((state)::text = 'SENDING'::text) = ((owner IS NOT NULL) AND (lease_until IS NOT NULL))))",
             "agent_event_outbox_check1": "CHECK ((((state)::text = 'DELIVERED'::text) = ((run_id IS NOT NULL) AND (delivered_at IS NOT NULL))))",
             "agent_event_outbox_event_seq_check": "CHECK ((event_seq > 0))",
             "agent_event_outbox_fence_check": "CHECK ((fence >= 0))",
             "agent_event_outbox_message_id_fkey": "FOREIGN KEY (message_id) REFERENCES session_message(id)",
             "agent_event_outbox_pkey": "PRIMARY KEY (tenant_code, event_id)",
+            "agent_event_outbox_retry_budget_check": "CHECK ((attempts <= retry_budget))",
+            "agent_event_outbox_retry_budget_range_check": "CHECK (((retry_budget >= 1) AND (retry_budget <= 64)))",
             "agent_event_outbox_session_id_fkey": "FOREIGN KEY (session_id) REFERENCES session(id)",
-            "agent_event_outbox_state_check": "CHECK (((state)::text = ANY ((ARRAY['PENDING'::character varying, 'SENDING'::character varying, 'DELIVERED'::character varying, 'HELD'::character varying])::text[])))",
+            "agent_event_outbox_state_check": "CHECK (((state)::text = ANY ((ARRAY['PENDING'::character varying, 'SENDING'::character varying, 'DELIVERED'::character varying, 'HELD'::character varying, 'QUARANTINED'::character varying, 'SKIPPED'::character varying, 'ARCHIVED'::character varying])::text[])))",
             "agent_event_outbox_tenant_code_check": "CHECK ((((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text) AND (upper((tenant_code)::text) <> 'PLATFORM'::text)))",
             "agent_event_outbox_tenant_code_message_id_key": "UNIQUE (tenant_code, message_id)",
             "agent_event_outbox_tenant_code_session_no_event_seq_key": "UNIQUE (tenant_code, session_no, event_seq)",
             "agent_event_run_receipt": "UNIQUE (tenant_code, event_id, run_id)"
           },
           "indexes": {
+            "agent_event_outbox_held": {
+              "definition": "CREATE INDEX agent_event_outbox_held ON public.agent_event_outbox USING btree (tenant_code, created_at) WHERE ((state)::text = ANY ((ARRAY['HELD'::character varying, 'QUARANTINED'::character varying])::text[]))",
+              "valid": true
+            },
             "agent_event_outbox_one_sending_session": {
               "definition": "CREATE UNIQUE INDEX agent_event_outbox_one_sending_session ON public.agent_event_outbox USING btree (tenant_code, session_no) WHERE ((state)::text = 'SENDING'::text)",
               "valid": true
@@ -4126,6 +4167,119 @@
                 "using": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))"
               },
               "agent_event_tenant": {
+                "check": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))",
+                "command": "*",
+                "permissive": true,
+                "roles": [
+                  "supportflow_customer_tenant"
+                ],
+                "using": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))"
+              }
+            }
+          }
+        },
+        "agent_outbox_operator_audit": {
+          "columns": {
+            "action": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(32)"
+            },
+            "created_at": {
+              "default": "clock_timestamp()",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "event_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "uuid"
+            },
+            "from_state": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            },
+            "id": {
+              "default": null,
+              "generated": "",
+              "identity": "a",
+              "not_null": true,
+              "type": "bigint"
+            },
+            "operator_ref": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(64)"
+            },
+            "reason": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(256)"
+            },
+            "reconciled_run_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "uuid"
+            },
+            "tenant_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            },
+            "to_state": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            }
+          },
+          "constraints": {
+            "agent_outbox_operator_audit_action_check": "CHECK (((action)::text = ANY ((ARRAY['RETRY'::character varying, 'REQUEUE'::character varying, 'QUARANTINE'::character varying, 'SKIP'::character varying, 'ARCHIVE'::character varying, 'RECONCILE'::character varying])::text[])))",
+            "agent_outbox_operator_audit_pkey": "PRIMARY KEY (id)",
+            "agent_outbox_operator_audit_tenant_code_check": "CHECK ((((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text) AND (upper((tenant_code)::text) <> 'PLATFORM'::text)))"
+          },
+          "indexes": {
+            "agent_outbox_operator_audit_event": {
+              "definition": "CREATE INDEX agent_outbox_operator_audit_event ON public.agent_outbox_operator_audit USING btree (tenant_code, event_id, created_at DESC)",
+              "valid": true
+            },
+            "agent_outbox_operator_audit_pkey": {
+              "definition": "CREATE UNIQUE INDEX agent_outbox_operator_audit_pkey ON public.agent_outbox_operator_audit USING btree (id)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": true,
+            "forced": true,
+            "policies": {
+              "agent_outbox_audit_guard": {
+                "check": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))",
+                "command": "*",
+                "permissive": false,
+                "roles": [
+                  "supportflow_customer_tenant"
+                ],
+                "using": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))"
+              },
+              "agent_outbox_audit_tenant": {
                 "check": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text))",
                 "command": "*",
                 "permissive": true,
@@ -14767,6 +14921,10 @@
       {
         "checksum": "e09764df99e34dd669c9f9ad35df2d02eba6a2b6df05876d7017f1939eb17c01",
         "version": "013"
+      },
+      {
+        "checksum": "6f129f58fca4cd69a0e236a74b2b7606aa08f449ffbe7ea42f01894ff0e997f5",
+        "version": "014"
       }
     ],
     "ops_db": [

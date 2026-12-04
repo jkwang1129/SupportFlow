@@ -13,6 +13,7 @@ AUDIENCE = 'supportflow-ai-runtime:v1'
 MAX_BODY_BYTES = 8192
 FORMAT = re.compile(r'runtime:(customer|gateway|ops|tenant):([0-9]{1,12}):([a-f0-9]{64})')
 RUN_PATH = re.compile(r'/ai/v1/runtime/runs/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
+SOURCE_EVENT_PATH = re.compile(r'/ai/v1/runtime/runs/by-source-event/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}')
 AUTHORIZED = 'supportflow.runtime.authorized'
 
 
@@ -65,6 +66,7 @@ class RuntimeAuthMiddleware:
         allowed = ((scope['method'] == 'POST' and path == '/ai/v1/runtime/runs') or
                    (scope['method'] == 'POST' and path in (
                        '/ai/v1/runtime/runs/ticket-approval-active', '/ai/v1/runtime/runs/ticket-approval-latest-progress')) or
+                   (scope['method'] == 'GET' and SOURCE_EVENT_PATH.fullmatch(path)) or
                    (scope['method'] == 'GET' and RUN_PATH.fullmatch(path)) or
                    (scope['method'] == 'POST' and path.endswith('/authorize') and RUN_PATH.fullmatch(path[:-10])) or
                    (scope['method'] == 'POST' and path.endswith('/review-ticket-approval') and

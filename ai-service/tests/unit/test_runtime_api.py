@@ -26,6 +26,10 @@ class FakeStore:
         self.calls.append((tenant, run_id))
         return self.row if tenant == 'TENANT_A' and run_id == self.row['run_id'] else None
 
+    def get_by_source_event(self, tenant, source_event_id):
+        self.calls.append((tenant, source_event_id))
+        return self.row if tenant == 'TENANT_A' and source_event_id == self.row['source_event_id'] else None
+
     def cancel(self, tenant, run_id):
         self.row['state'] = 'CANCELLED'
         return self.get(tenant, run_id)
@@ -49,6 +53,9 @@ def test_authenticated_reference_admission_status_and_cancel(client):
     path = PATH + '/' + response.json()['run_id']
     assert client.get(path, headers=signed('GET', path)).status_code == 200
     assert client.get(path, headers=signed('GET', path, tenant='TENANT_B')).status_code == 404
+    by_event = PATH + '/by-source-event/' + response.json()['source_event_id']
+    assert client.get(by_event, headers=signed('GET', by_event)).json()['run_id'] == response.json()['run_id']
+    assert client.get(by_event, headers=signed('GET', by_event, tenant='TENANT_B')).status_code == 404
     assert client.post(path + '/cancel', content=b'{}', headers=signed('POST',
                        path + '/cancel', b'{}')).json()['state'] == 'CANCELLED'
 

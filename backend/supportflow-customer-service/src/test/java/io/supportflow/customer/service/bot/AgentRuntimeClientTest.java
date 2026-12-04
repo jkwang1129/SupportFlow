@@ -127,4 +127,34 @@ class AgentRuntimeClientTest {
             assertFalse(thread.isAlive()); assertTrue(keptInterrupt.get());
         }
     }
+
+    @Test void findBySourceEventHandlesFoundMissingUnavailableAndTamperedResponses() throws Exception {
+        var event = event();
+        var run = UUID.randomUUID();
+        try (var receiver = new RuntimeReceiverStub(request -> {
+            assertEquals("GET", request.method());
+            assertEquals("/api/ai/v1/runtime/runs/by-source-event/" + event.eventId(), request.rawPath());
+            if ("TENANT_B".equals(request.headers().get("X-Tenant-Code").getFirst())) {
+                return new RuntimeReceiverStub.Reply(404, "{\"detail\":\"Run not found\"}");
+            }
+            return new RuntimeReceiverStub.Reply(200, receipt(event, run));
+        }); var client = new AgentRuntimeClient(receiver.endpoint(), KEY)) {
+            assertEquals(new AgentRuntimeClient.Receipt(event.eventId(), run), client.findBySourceEvent("TENANT_A", event.eventId()));
+            assertNull(client.findBySourceEvent("TENANT_B", event.eventId()));
+        }
+
+        try (var receiver = new RuntimeReceiverStub(request -> new RuntimeReceiverStub.Reply(503, "{\"detail\":\"unavailable\"}"));
+             var client = new AgentRuntimeClient(receiver.endpoint(), KEY)) {
+            var failure = assertThrows(AgentRuntimeClient.DeliveryFailure.class, () -> client.findBySourceEvent("TENANT_A", event.eventId()));
+            assertTrue(failure.retryable());
+            assertEquals("LOOKUP_HTTP_503", failure.code());
+        }
+
+        try (var receiver = new RuntimeReceiverStub(request -> new RuntimeReceiverStub.Reply(200, receipt(event, run).replace("TENANT_A", "TENANT_B")));
+             var client = new AgentRuntimeClient(receiver.endpoint(), KEY)) {
+            var failure = assertThrows(AgentRuntimeClient.DeliveryFailure.class, () -> client.findBySourceEvent("TENANT_A", event.eventId()));
+            assertFalse(failure.retryable());
+            assertEquals("INVALID_LOOKUP_RESULT", failure.code());
+        }
+    }
 }

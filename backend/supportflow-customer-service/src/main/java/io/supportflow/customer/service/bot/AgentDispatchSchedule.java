@@ -1,9 +1,11 @@
 package io.supportflow.customer.service.bot;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
@@ -27,10 +29,18 @@ public final class AgentDispatchSchedule {
 
     public AgentDispatchSchedule(
             AgentEventOutbox outbox, PlatformTransactionManager manager,
+            String tenant, boolean rlsEnabled, String aiBase, String secret) {
+        this(outbox, manager, tenant, rlsEnabled, aiBase, secret, null);
+    }
+
+    @Autowired
+    public AgentDispatchSchedule(
+            AgentEventOutbox outbox, PlatformTransactionManager manager,
             @Value("${supportflow.bot.runtime-dispatch-tenant:}") String tenant,
             @Value("${supportflow.tenant.rls-enabled:false}") boolean rlsEnabled,
             @Value("${supportflow.ai.bot-base-url:http://127.0.0.1:9100}") String aiBase,
-            @Value("${SUPPORTFLOW_AI_CUSTOMER_SECRET:}") String secret) {
+            @Value("${SUPPORTFLOW_AI_CUSTOMER_SECRET:}") String secret,
+            @Autowired(required = false) MeterRegistry meterRegistry) {
         if (!rlsEnabled || tenant == null || !tenant.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,15}")
                 || tenant.equalsIgnoreCase("PLATFORM")) {
             throw new IllegalArgumentException("Runtime dispatch requires RLS and an explicit business tenant");
@@ -38,7 +48,7 @@ public final class AgentDispatchSchedule {
         this.tenant = tenant;
         URI endpoint = URI.create(aiBase.replaceAll("/+$", "") + "/api/ai/v1/runtime/runs");
         client = new AgentRuntimeClient(endpoint, secret, Duration.ofSeconds(3));
-        dispatcher = new AgentEventDispatcher(outbox, manager, client);
+        dispatcher = new AgentEventDispatcher(outbox, manager, client, null, meterRegistry);
         scheduler = Executors.newSingleThreadScheduledExecutor(task -> new Thread(task, "agent-event-dispatch"));
     }
 

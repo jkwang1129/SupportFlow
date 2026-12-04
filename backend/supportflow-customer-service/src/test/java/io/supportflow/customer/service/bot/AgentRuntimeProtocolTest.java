@@ -59,5 +59,8 @@ class AgentRuntimeProtocolTest {
         assertThrows(IllegalArgumentException.class, () -> AgentRuntimeProtocol.request(URI.create("http://localhost" + PATH), "POST", "PLATFORM", new byte[0], KEY));
         assertThrows(IllegalArgumentException.class, () -> AgentRuntimeProtocol.request(URI.create("http://localhost" + PATH), "POST", "TENANT_A", new byte[8193], KEY));
         assertThrows(IllegalStateException.class, () -> AgentRuntimeProtocol.request(URI.create("http://localhost" + PATH), "POST", "TENANT_A", new byte[0], "short"));
+        String lookupPath = PATH + "/by-source-event/00000000-0000-0000-0000-000000000001";
+        assertEquals("GET", AgentRuntimeProtocol.request(URI.create("http://localhost" + lookupPath), "GET", "TENANT_A", new byte[0], KEY).method());
+        assertThrows(IllegalArgumentException.class, () -> AgentRuntimeProtocol.request(URI.create("http://localhost" + lookupPath), "POST", "TENANT_A", new byte[0], KEY));
     }
 }

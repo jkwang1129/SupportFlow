@@ -34,8 +34,12 @@ class AgentEventOutboxPostgresTest extends SessionPostgresFixture {
 
     @Override @AfterEach void cleanup() {
         try {
+            admin("DELETE FROM agent_outbox_operator_audit WHERE event_id IN (SELECT event_id FROM agent_event_outbox WHERE session_id=" + sessionId + ")");
             admin("DELETE FROM agent_event_outbox WHERE session_id=" + sessionId);
-            for(long id:extraSessions) admin("DELETE FROM agent_event_outbox WHERE session_id="+id+"; DELETE FROM session_message WHERE session_id="+id+"; DELETE FROM session WHERE id="+id);
+            for(long id:extraSessions) {
+                admin("DELETE FROM agent_outbox_operator_audit WHERE event_id IN (SELECT event_id FROM agent_event_outbox WHERE session_id=" + id + ")");
+                admin("DELETE FROM agent_event_outbox WHERE session_id="+id+"; DELETE FROM session_message WHERE session_id="+id+"; DELETE FROM session WHERE id="+id);
+            }
         }
         finally { super.cleanup(); }
     }
@@ -188,5 +192,70 @@ class AgentEventOutboxPostgresTest extends SessionPostgresFixture {
         admin("CREATE POLICY outbox_fault_permissive ON agent_event_outbox USING(true) WITH CHECK(true)");
         try { assertEquals(0,TenantContext.bind("TENANT_B",() -> jdbc.queryForObject("SELECT count(*) FROM agent_event_outbox",Integer.class))); }
         finally { admin("DROP POLICY outbox_fault_permissive ON agent_event_outbox"); }
+    }
+
+    @Test void heldQuarantineSkipArchiveRequeueAndReconcileUnblockSessionAndAudit() {
+        var first = append("held-first");
+        var second = append("held-second");
+        for (int i = 1; i <= 8; i++) {
+            var lease = claim("worker-held");
+            assertEquals(first.eventId(), lease.eventId());
+            tx(() -> { outbox.retry(lease, "UPSTREAM_503", 0); return null; });
+        }
+        assertNull(claim("blocked-by-held"));
+
+        var stats = tx(() -> outbox.stats("TENANT_A"));
+        assertEquals(1, stats.held());
+        assertEquals(1, stats.pending());
+        var heldRows = tx(() -> outbox.listHeld("TENANT_A", 20));
+        assertEquals(1, heldRows.size());
+        assertEquals(first.eventId(), heldRows.getFirst().eventId());
+
+        // Quarantine unblocks same-session ordering and releases active backlog slot
+        var quarantined = tx(() -> outbox.quarantine("TENANT_A", first.eventId(), "staff:7", "quarantine bad payload"));
+        assertEquals("QUARANTINED", quarantined.state());
+        var claimedSecond = claim("unblocked-worker");
+        assertNotNull(claimedSecond);
+        assertEquals(second.eventId(), claimedSecond.eventId());
+
+        // Retry/requeue from QUARANTINED bumps retry_budget and lets delivery succeed
+        var requeued = tx(() -> outbox.retryHeld("TENANT_A", first.eventId(), "staff:7", "retry after upstream fix", 2, true));
+        assertEquals("PENDING", requeued.state());
+        // Deliver second so first isn't needed before it; acknowledge second first
+        tx(() -> { outbox.acknowledge(claimedSecond, claimedSecond.eventId(), UUID.randomUUID()); return null; });
+        var reclaimedFirst = claim("retry-worker");
+        assertEquals(first.eventId(), reclaimedFirst.eventId());
+        assertEquals(9, reclaimedFirst.attempts());
+        tx(() -> { outbox.retry(reclaimedFirst, "STILL_FAILING", 0); return null; });
+        var reclaimedSecond = claim("retry-worker-2");
+        assertEquals(first.eventId(), reclaimedSecond.eventId());
+        tx(() -> { outbox.retry(reclaimedSecond, "STILL_FAILING_2", 0); return null; });
+        assertEquals("HELD", tx(() -> outbox.getByEventId("TENANT_A", first.eventId())).state());
+
+        // Reconcile HELD event with discovered run_id transitions directly to DELIVERED
+        UUID discoveredRun = UUID.randomUUID();
+        var reconciled = tx(() -> outbox.reconcileDelivered("TENANT_A", first.eventId(), discoveredRun, "staff:7", "found in ai_db"));
+        assertEquals("DELIVERED", reconciled.state());
+        assertEquals(discoveredRun, reconciled.runId());
+
+        // Skip + archive third event and verify audit rows are append-only + RLS-protected
+        var third = append("held-third");
+        var leaseThird = claim("worker-third");
+        tx(() -> { outbox.hold(leaseThird, "BAD_INPUT"); return null; });
+        assertEquals("SKIPPED", tx(() -> outbox.skip("TENANT_A", third.eventId(), "staff:7", "confirmed safe to skip")).state());
+        assertEquals("ARCHIVED", tx(() -> outbox.archive("TENANT_A", third.eventId(), "staff:7", "archive skipped item")).state());
+
+        assertEquals(5, tx(() -> jdbc.queryForObject(
+                "SELECT count(*) FROM agent_outbox_operator_audit WHERE tenant_code='TENANT_A' AND event_id IN (?,?)",
+                Integer.class, first.eventId(), third.eventId())));
+        Integer foreignAudit = TenantContext.bind("TENANT_B",
+                () -> transaction.execute(s -> jdbc.queryForObject("SELECT count(*) FROM agent_outbox_operator_audit", Integer.class)));
+        assertEquals(0, foreignAudit);
+        for (String forbidden : new String[]{
+                "UPDATE agent_outbox_operator_audit SET reason='tampered'",
+                "DELETE FROM agent_outbox_operator_audit",
+                "TRUNCATE agent_outbox_operator_audit"}) {
+            assertThrows(DataAccessException.class, () -> tx(() -> jdbc.update(forbidden)));
+        }
     }
 }

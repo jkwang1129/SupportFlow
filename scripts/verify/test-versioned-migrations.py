@@ -197,7 +197,7 @@ def main():
             with psycopg.connect(dsn(database), autocommit=True) as connection:
                 applied = []
                 if database == 'customer_db':
-                    assert plan[-1].version == '013'
+                    assert plan[-1].version == '014'
                     applied = run_plan(connection, plan[:6])["applied"]
                     read = existing_runtime_source(connection)
                     before = read()
@@ -379,7 +379,7 @@ def main():
                     assert connection.execute('SELECT count(*) FROM kb_index_previous_chunk').fetchone() == (0,)
                     print(
                         '011 -> 012 preserved active, staged and legacy version rows; new index rollback tables start empty', flush=True)
-                    upgrade013 = run_plan(connection, plan)
+                    upgrade013 = run_plan(connection, plan[:13])
                     assert upgrade013['applied'] == ['013'] and read_kb() == (
                         before_kb[0] + ('official',), before_kb[1]
                     ) and read_ticket() == before_ticket
@@ -392,6 +392,15 @@ def main():
                         '012 -> 013 backfilled official source_authority and granted narrow column read without exposing body',
                         flush=True,
                     )
+                    upgrade014 = run_plan(connection, plan)
+                    assert upgrade014['applied'] == ['014'] and read_ticket() == before_ticket
+                    assert connection.execute('SELECT count(*) FROM agent_outbox_operator_audit').fetchone() == (0,)
+                    assert connection.execute(
+                        "SELECT has_table_privilege('supportflow_customer_tenant','agent_outbox_operator_audit','SELECT'),"
+                        "has_table_privilege('supportflow_customer_tenant','agent_outbox_operator_audit','INSERT'),"
+                        "has_table_privilege('supportflow_customer_tenant','agent_outbox_operator_audit','UPDATE,DELETE,TRUNCATE')"
+                    ).fetchone() == (True, True, False)
+                    print('013 -> 014 added HELD lifecycle fields and append-only outbox operator audit table', flush=True)
                 if database == 'ai_db':
                     assert result['applied'] == ['014'] and read_ai() == before_ai and read_body(
                     ) == before_body and read_reply() == before_reply and read_ticket_audit() == before_ticket_audit

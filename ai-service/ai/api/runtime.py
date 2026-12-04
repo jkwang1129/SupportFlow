@@ -184,6 +184,11 @@ def enqueue(body: RunRequest, request: Request, store=Depends(runtime_store)):
     return database_operation(lambda: store.enqueue(value, V1_LIMITS))
 
 
+@router.get('/by-source-event/{source_event_id}')
+def read_by_source_event(source_event_id: UUID, request: Request, store=Depends(runtime_store)):
+    return database_operation(lambda: store.get_by_source_event(request.state.runtime_tenant, source_event_id))
+
+
 @router.get('/{run_id}')
 def read(run_id: UUID, request: Request, store=Depends(runtime_store)):
     return database_operation(lambda: store.get(request.state.runtime_tenant, run_id))

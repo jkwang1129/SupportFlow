@@ -96,6 +96,42 @@ public final class AgentRuntimeClient implements AutoCloseable {
         } catch (Exception invalid) { throw new DeliveryFailure(false, "INVALID_RECEIPT"); }
     }
 
+    /** Looks up whether AI Runtime already created an AgentRun for a source event; never inside a DB TX. */
+    public Receipt findBySourceEvent(String tenant, UUID eventId) {
+        if (tenant == null || !tenant.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,15}")
+                || tenant.equalsIgnoreCase("PLATFORM") || eventId == null) {
+            throw new IllegalArgumentException("Valid tenant and source event ID required");
+        }
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Source event lookup must run outside the business transaction");
+        }
+        URI uri = URI.create(endpoint + "/by-source-event/" + eventId);
+        var response = exchange(AgentRuntimeProtocol.request(uri, "GET", tenant, new byte[0], secret), "LOOKUP");
+        int code = response.statusCode();
+        if (code == 404) {
+            return null;
+        }
+        if (code != 200) {
+            boolean retry = code == 408 || code == 425 || code == 429 || code >= 500;
+            throw new DeliveryFailure(retry, "LOOKUP_HTTP_" + code);
+        }
+        if (!hasPlainJsonBody(response)) {
+            throw new DeliveryFailure(false, "INVALID_LOOKUP_RESULT");
+        }
+        try {
+            JsonNode root = mapper.readTree(response.body());
+            if (root == null || !root.isObject()
+                    || !tenant.equals(text(root, "tenant_code"))
+                    || !eventId.equals(uuid(root, "source_event_id"))
+                    || !STATES.contains(text(root, "state"))) {
+                throw new IllegalArgumentException();
+            }
+            return new Receipt(eventId, uuid(root, "run_id"));
+        } catch (Exception invalid) {
+            throw new DeliveryFailure(false, "INVALID_LOOKUP_RESULT");
+        }
+    }
+
     /** Call outside the customer write transaction. Never retries a write or invents a new Run. */
     public AgentActionPermit authorizeReply(AgentActionPermit.Request action) {
         return authorize(action,AgentActionPermit.Operation.SESSION_REPLY,false);

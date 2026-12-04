@@ -23,13 +23,15 @@ public final class AgentRuntimeProtocol {
         }
         String path = uri.getRawPath();
         String base = "(?:/[A-Za-z0-9_-]+)*/ai/v1/runtime/runs";
-        String run = base + "/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
+        String uuid = "[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}";
+        String run = base + "/" + uuid;
+        String byEvent = base + "/by-source-event/" + uuid;
         if (!("POST".equals(method) && (path.matches(base) || path.matches(base + "/ticket-approval-active")
                 || path.matches(base + "/ticket-approval-latest-progress")
                 || path.matches(run + "/cancel") || path.matches(run + "/authorize")
                 || path.matches(run + "/review-ticket-approval") || path.matches(run + "/ticket-approval-preview")
                 || path.matches(run + "/ticket-approval-events") || path.matches(run + "/ticket-approval-cancel"))
-                || "GET".equals(method) && path.matches(run))) {
+                || "GET".equals(method) && (path.matches(run) || path.matches(byEvent)))) {
             throw new IllegalArgumentException("Unsupported runtime operation");
         }
         if (body == null || body.length > 8192 || "GET".equals(method) && body.length != 0) {

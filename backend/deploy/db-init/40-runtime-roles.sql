@@ -156,6 +156,9 @@ DO $$ BEGIN
  IF to_regclass('public.agent_event_outbox') IS NOT NULL THEN
    REVOKE DELETE,TRUNCATE ON public.agent_event_outbox FROM supportflow_customer,supportflow_customer_tenant;
  END IF;
+ IF to_regclass('public.agent_outbox_operator_audit') IS NOT NULL THEN
+   REVOKE UPDATE,DELETE,TRUNCATE ON public.agent_outbox_operator_audit FROM supportflow_customer,supportflow_customer_tenant;
+ END IF;
  IF to_regclass('public.agent_source_snapshot') IS NOT NULL THEN
    REVOKE UPDATE,DELETE,TRUNCATE ON public.agent_source_snapshot FROM supportflow_customer,supportflow_customer_tenant;
  END IF;

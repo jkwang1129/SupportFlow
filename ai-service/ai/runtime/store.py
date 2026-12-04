@@ -76,6 +76,11 @@ class RuntimeStore:
         with self._scope(tenant) as connection:
             return connection.execute('SELECT * FROM agent_run WHERE tenant_code=%s AND run_id=%s', (tenant, UUID(str(run_id)))).fetchone()
 
+    def get_by_source_event(self, tenant, source_event_id):
+        with self._scope(tenant) as connection:
+            return connection.execute('SELECT * FROM agent_run WHERE tenant_code=%s AND source_event_id=%s',
+                                      (tenant, UUID(str(source_event_id)))).fetchone()
+
     def steps(self, tenant, run_id):
         with self._scope(tenant) as connection:
             return connection.execute('SELECT * FROM agent_step WHERE tenant_code=%s AND run_id=%s ORDER BY step_no', (tenant, UUID(str(run_id)))).fetchall()
