@@ -35,12 +35,16 @@ class ApprovalPending(Exception):
 
 
 class ExecutionContext:
-    def __init__(self, store, run, lost, lease_seconds):
+    def __init__(self, store, run, lost, lease_seconds, *, max_run_tokens=None):
         self.store = store
         self.run = MappingProxyType(dict(run))
         self.lease = Lease.from_run(run)
         self.lost = lost
         self.lease_seconds = lease_seconds
+        run_cap = run.get('max_total_tokens')
+        self.max_run_tokens = run_cap if run_cap is not None else max_run_tokens
+        self.consumed_tokens = 0
+        self._accounted_model_keys = set()
 
     def check_active(self):
         if self.lost.is_set():

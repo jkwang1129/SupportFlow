@@ -39,12 +39,16 @@ class Limits:
     max_tool_calls: int = 8
     max_retries: int = 2
     wall_seconds: int = 120
+    max_total_tokens: int | None = None
 
     def __post_init__(self):
         for field, upper, lower in [('max_steps', 100, 1), ('max_model_calls', 100, 0), ('max_tool_calls', 100, 0), ('max_retries', 10, 0), ('wall_seconds', 3600, 1)]:
             value = getattr(self, field)
             if type(value) is not int or not lower <= value <= upper:
                 raise ValueError('Invalid runtime limit')
+        if self.max_total_tokens is not None:
+            if type(self.max_total_tokens) is not int or not 1 <= self.max_total_tokens <= 10_000_000:
+                raise ValueError('Invalid runtime token budget')
 
 
 @dataclass(frozen=True)
@@ -70,7 +74,10 @@ class RunInput:
     def hash(self, limits):
         data = asdict(self)
         data['source_event_id'] = str(self.source_event_id)
-        return fingerprint({'input': data, 'limits': asdict(limits)})
+        lim = asdict(limits)
+        if lim.get('max_total_tokens') is None:
+            lim.pop('max_total_tokens', None)
+        return fingerprint({'input': data, 'limits': lim})
 
     @classmethod
     def from_run(cls, run):

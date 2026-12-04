@@ -26,6 +26,7 @@ class ChatProfile:
     prompt_version: str = 'planner-v1'
     max_output_tokens: int = 512
     timeout_seconds: float = 10
+    max_run_tokens: int | None = None
 
     def __post_init__(self):
         tenant_code(self.tenant)
@@ -35,6 +36,8 @@ class ChatProfile:
             raise ValueError('Invalid model output budget')
         if type(self.timeout_seconds) not in (int, float) or not .05 <= self.timeout_seconds <= 30:
             raise ValueError('Invalid runtime model deadline')
+        if self.max_run_tokens is not None and (type(self.max_run_tokens) is not int or not 1 <= self.max_run_tokens <= 10_000_000):
+            raise ValueError('Invalid runtime token budget')
         if not isinstance(self.api_key, str) or len(self.api_key) < 16:
             raise ValueError('Runtime model credential is not configured')
         try:
@@ -46,9 +49,12 @@ class ChatProfile:
         return dict(provider=self.provider, model=self.model, base_url=self.base_url, api_key=self.api_key)
 
     def definition_hash(self):
-        return fingerprint(dict(tenant=self.tenant, profile=self.profile_ref, provider=self.provider, model=self.model,
-                                endpoint_sha256=fingerprint(self.base_url), prompt=self.prompt_version, max_output_tokens=self.max_output_tokens,
-                                timeout_seconds=self.timeout_seconds))
+        payload = dict(tenant=self.tenant, profile=self.profile_ref, provider=self.provider, model=self.model,
+                       endpoint_sha256=fingerprint(self.base_url), prompt=self.prompt_version, max_output_tokens=self.max_output_tokens,
+                       timeout_seconds=self.timeout_seconds)
+        if self.max_run_tokens is not None:
+            payload['max_run_tokens'] = self.max_run_tokens
+        return fingerprint(payload)
 
 
 @dataclass(frozen=True)
@@ -128,6 +134,10 @@ class RuntimeChatClient:
         if (self.profile.tenant != context.lease.tenant or context.run['tenant_code'] != context.lease.tenant
                 or context.run['run_id'] != context.lease.run_id):
             raise PermanentFailure('MODEL_PROFILE_DENIED')
+        token_cap = getattr(context, 'max_run_tokens', None) or self.profile.max_run_tokens
+        consumed = getattr(context, 'consumed_tokens', 0)
+        if token_cap is not None and consumed >= token_cap:
+            raise PermanentFailure('RUN_TOKEN_BUDGET_EXCEEDED')
         messages = self._messages(messages)
         payload = dict(model=self.profile.model, messages=messages,
                        max_tokens=self.profile.max_output_tokens, temperature=0, stream=False, n=1)
@@ -164,4 +174,17 @@ class RuntimeChatClient:
             self._result(value, digest)
             return value
         value = context.payload_step(key, 'MODEL', 'NONE', intent, 'model-output-v1', execute)
-        return self._result(value, digest)
+        res = self._result(value, digest)
+        accounted = getattr(context, '_accounted_model_keys', None)
+        if accounted is None or key not in accounted:
+            if accounted is not None:
+                accounted.add(key)
+            step_tokens = (res.input_tokens or 0) + (res.output_tokens or 0)
+            if hasattr(context, 'consumed_tokens'):
+                context.consumed_tokens += step_tokens
+            total = getattr(context, 'consumed_tokens', step_tokens)
+        else:
+            total = getattr(context, 'consumed_tokens', 0)
+        if token_cap is not None and total > token_cap:
+            raise PermanentFailure('RUN_TOKEN_BUDGET_EXCEEDED')
+        return res

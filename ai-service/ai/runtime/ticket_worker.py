@@ -91,7 +91,8 @@ def build_unified_worker(
     config = provider_conf(provider, getattr(settings, provider + '_api_key'),
                            getattr(settings, provider + '_base_url'), getattr(settings, provider + '_model'))
     profile = ChatProfile(tenant=tenant, profile_ref='unified-agent-' + provider + '-v1',
-                          prompt_version=resolved_prompt, **config)
+                          prompt_version=resolved_prompt,
+                          max_run_tokens=(settings.runtime_max_run_tokens or None), **config)
     base = settings.customer_runtime_url
     secret = settings.customer_secret.get_secret_value()
     mcp = _mcp_client(settings, secret)

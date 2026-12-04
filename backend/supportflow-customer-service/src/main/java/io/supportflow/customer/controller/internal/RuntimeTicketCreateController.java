@@ -43,6 +43,7 @@ public class RuntimeTicketCreateController {
     private final TransactionTemplate transaction;
     private final AgentRuntimeClient authority;
     private final String noticeTenant;
+    private final boolean requireApproval;
 
     @Autowired
     public RuntimeTicketCreateController(
@@ -52,6 +53,7 @@ public class RuntimeTicketCreateController {
             SessionService sessions,
             ApplicationEventPublisher events,
             @Value("${supportflow.bot.runtime-ticket-notice-tenant:}") String noticeTenant,
+            @Value("${supportflow.bot.runtime-ticket-require-approval:true}") boolean requireApproval,
             @Value("${supportflow.bot.runtime-ticket-create-enabled:false}") boolean enabled,
             @Value("${supportflow.ai.bot-base-url:http://127.0.0.1:9100}") String ai,
             @Value("${SUPPORTFLOW_AI_CUSTOMER_SECRET:}") String secret
@@ -63,6 +65,7 @@ public class RuntimeTicketCreateController {
                 sessions,
                 events,
                 noticeTenant,
+                requireApproval,
                 enabled
                         ? new AgentRuntimeClient(
                                 URI.create(ai.replaceAll("/+$", "") + "/api/ai/v1/runtime/runs"),
@@ -78,7 +81,17 @@ public class RuntimeTicketCreateController {
             TicketService tickets,
             AgentRuntimeClient authority
     ) {
-        this(jdbc, manager, tickets, null, null, "", authority);
+        this(jdbc, manager, tickets, null, null, "", false, authority);
+    }
+
+    public RuntimeTicketCreateController(
+            JdbcTemplate jdbc,
+            PlatformTransactionManager manager,
+            TicketService tickets,
+            AgentRuntimeClient authority,
+            boolean requireApproval
+    ) {
+        this(jdbc, manager, tickets, null, null, "", requireApproval, authority);
     }
 
     private RuntimeTicketCreateController(
@@ -88,6 +101,7 @@ public class RuntimeTicketCreateController {
             SessionService sessions,
             ApplicationEventPublisher events,
             String noticeTenant,
+            boolean requireApproval,
             AgentRuntimeClient authority
     ) {
         if (!noticeTenant.isEmpty()
@@ -96,6 +110,7 @@ public class RuntimeTicketCreateController {
             throw new IllegalArgumentException("Invalid ticket notice tenant");
         }
         this.noticeTenant = noticeTenant;
+        this.requireApproval = requireApproval;
         this.creations = new AgentTicketCreations(jdbc, tickets, sessions, events);
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setTimeout(5);
@@ -125,7 +140,8 @@ public class RuntimeTicketCreateController {
                 return ApiResponse.ok(wire(call.tenant(), existing));
             }
             // No business connection or row lock may remain held during this bounded RPC.
-            var permit = authority.authorizeTicketCreate(command.action(), noticeTenant.equals(call.tenant()));
+            boolean needsApproval = requireApproval || noticeTenant.equals(call.tenant());
+            var permit = authority.authorizeTicketCreate(command.action(), needsApproval);
             return ApiResponse.ok(wire(call.tenant(), transaction.execute(status -> creations.create(permit, args))));
         });
     }
