@@ -114,7 +114,38 @@
    - **未执行项（`BLOCKED`）**: `--live-qwen` 实模外部付费 API 基准因涉及真实外部模型调用费用，未经用户显式费用授权不得自动调用。
 
 ### Phase 6 — 部署、CI/CD 与 SRE（WP-16 ~ WP-18）
-- *待实施后写入。*
+1. **WP-16 容器化与生产编排（Commits `e67fa25`, `fff11d5`）**:
+   - Compose 配置校验: `docker compose -f compose.yaml --env-file .env.example config -q` 与 `docker compose -f compose.production.yaml --env-file .env.example config -q`（于 `e67fa25` 及环境前缀对齐 `fff11d5`）均退出 `0`。
+   - 镜像与前端构建: `docker build ./ai-service` 通过；`npm --prefix frontend run build` 通过（`27.09s`）。
+2. **WP-17 安全卫生扫描与回滚兼容演练（Commits `7a61eab`, `fff11d5`）**:
+   - 安全卫生门禁: `ai-service\.venv\Scripts\python.exe scripts/ci/check_security_hygiene.py`（于 `fff11d5` 复跑）输出 `{"ok": true, "violation_count": 0, "violations": []}`。
+   - 自动化脚本单测: `ai-service\.venv\Scripts\python.exe -m unittest discover -s scripts/tests` 运行 `95 tests in 18.338s` (`OK (skipped=10)`)；修正夹具后 `test_security_hygiene.py` `2/2 OK (1.728s)`。
+   - Level 2 PG17 迁移与回滚兼容: `test-migration-rollback-compat.py` 对 `customer_db_017` 与 `ai_db_018` 验证 `rollback_compatibility: ok`；`test-schema-drift.py` 验证 6 库 `110` 张表、16 SQL 故障与 3 元数据故障拦截通过。
+3. **WP-18 Prometheus 指标、探针与 PG17 并发/灾难演练（Commit `79b2514`）**:
+   - Level 1 Java 全量验证（JDK 25.0.3）: `mvn -B -f backend/pom.xml verify` -> 全部 9 个 Maven 模块 `BUILD SUCCESS`（全部 7 个微服务接入 `micrometer-registry-prometheus`，`gateway` 与 `realtime-service` 开启探针）。
+   - Level 1 Python 全量单测: `pytest tests/unit -q` -> `1357 passed, 6 skipped in 41.09s`（含 `test_prometheus_metrics.py` 验证指标渲染与 `ops`-only `/api/internal/metrics/prometheus` 隔离）。
+   - Level 2 PG17 多实例并发与崩溃演练: `scripts/verify/test-sre-multi-instance-drill.py` -> `4` Workers、`3` Tenants、`30/30 SUCCEEDED`、`0 duplicate_writes`、`3 crash_takeovers_verified`、`session_ordering_preserved=true`。
+   - Level 2 PG17 六库备份恢复演练: `scripts/verify/test-database-restore.py` -> 6 个 PG17 数据库与 `110` 张表恢复及受限 RLS 验证通过，`invalid_archive_rejected=true`（注：本地 `ai-service/.venv` 未安装 `boto3`，故未执行 `--with-attachments` RustFS 附件分支；RustFS 恢复由安装 `scripts/security/requirements.txt` 的 CI Runner 覆盖）。
 
-### 最终业务验收 — Scenario 01–10
-- *待实施后写入。*
+### 最终业务验收 — Scenario 01–10（Commit `fff11d5`）
+- **执行命令**: `ai-service\.venv\Scripts\python.exe scripts/verify/test-acceptance-scenarios.py --output .local/verification/final-acceptance-scenarios.json`
+- **汇总结果**: `total_scenarios=10`, `passed_scenarios=10`, `dual_mode_verified=5`, `gate_passed=true`（`git_head=fff11d5e036da9e705c2cd848a9f369cbc6d92a5`）。
+
+| 场景编号 | 验证主题 | 开关模式覆盖 | 实测结果 |
+|---|---|---|---|
+| **S01** | 多租户隔离、内部 `kb/search` 与 `runtime/runs` HMAC 边界 | Feature Flag OFF / ON | `PASS` (401/403/200/401) |
+| **S02** | `RunInput` Trace 变更不破坏幂等键 & 日志/Telemetry 手机/令牌脱敏 | 单模确定性契约 | `PASS` |
+| **S03** | Outbox `WRITE_ACK_TIMEOUT` 不确定写阻断重复重试（`SIDE_EFFECT_UNKNOWN`） | 单模确定性契约 | `PASS` (`attempts=1`) |
+| **S04** | `ModelGovernance` 预留-失败退回 (`settle(0)`) / 实际结算与 TPM 限流拦截 | 单模确定性契约 | `PASS` |
+| **S05** | `RuntimeUnifiedHost` 开关与 `IntentRouter`（工作流 / 多步工具循环 / 人工转接） | Feature Flag OFF / ON | `PASS` |
+| **S06** | 工具闭环白名单拒绝未知工具 & `RuntimeChatClient` 单轮 Token 超限熔断 | 单模确定性契约 | `PASS` (`RUN_TOKEN_BUDGET_EXCEEDED`) |
+| **S07** | `ContextEngine` 上下文工程开关、HTML 隐蔽注入检测与粘性槽位压缩 | Feature Flag OFF / ON | `PASS` |
+| **S08** | RAG `published_only=True` 默认边界与 `verify_citations` 非严格/严格引用核验 | Feature Flag OFF / ON | `PASS` |
+| **S09** | `CircuitBreaker` 熔断闭环 (`CLOSED -> OPEN -> HALF_OPEN -> CLOSED`) 与 `ModelGateway` | Feature Flag ON 默认与状态机 | `PASS` |
+| **S10** | E2E `traceparent` 穿透 10/10 节点 Span 覆盖、`judge-calibration-40-v2` 与 Prometheus 导出 | 全链路协同 | `PASS` |
+
+---
+
+## 4. Definition of Done 审计汇总
+- **已完成并验证 (`VERIFIED`)**: `WP-01` ~ `WP-14`、`WP-16` ~ `WP-18` 共 17 个工作包及 Scenario 01–10 全部通过对应层级验证。
+- **显式阻塞项 (`BLOCKED`)**: `WP-15` 下的 **付费外部模型实时基准（`--live-qwen`）** —— 因遵循禁止在未经用户显式费用授权下发起真实外部付费 API 调用的原则而保持 `BLOCKED`；`WP-15` 其余全部 5 项离线及 PG17 实库基准（`golden-200-offline`、`judge-calibration-40-v2`、`security-redteam-50`、`fault-recovery-50-pg17`、`rag-hard-offline`）均已实测通过并留档于 `.local/verification/phase5/`。

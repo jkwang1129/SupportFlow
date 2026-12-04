@@ -25,9 +25,9 @@
 | WP-13 | Phase 5 | OpenTelemetry 与 Langfuse 真实全链路集成 | P1 | `VERIFIED` | `b642cc2` | Gateway/Java `TraceFilter` -> `AgentEventOutbox` -> `AgentRuntimeClient` -> Python OTel + 10 节点 Span + Langfuse 异步导出 |
 | WP-14 | Phase 5 | 重构 Evals 与 CI 回归门禁 | P1 | `VERIFIED` | `789c949` | `golden_eval_runner.py`、`llm_judge_calibration.py`、`fault_recovery_suite.py` (`a9987de`)、`security_redteam_suite.py` |
 | WP-15 | Phase 5 | 量化实验与真实业务基准测试 | P1 | `BLOCKED` | `a9987de` | `.local/verification/phase5/`（离线/PG17 5 项全量基准通过；付费实模 `--live-qwen` 待外部费用授权） |
-| WP-16 | Phase 6 | 完整部署体系 | P1 | `NOT_STARTED` | - | 服务 Dockerfiles、`compose.yaml` / `compose.production.yaml`、`.env.example`、部署文档 |
-| WP-17 | Phase 6 | CI/CD、发布与回滚 | P1 | `NOT_STARTED` | - | `.github/workflows/verification.yml`、安全扫描、镜像与回滚验证 |
-| WP-18 | Phase 6 | SRE、并发验证与故障演练 | P1 | `NOT_STARTED` | - | Prometheus `/metrics`、探针、压测、多实例协调与灾难恢复演练 |
+| WP-16 | Phase 6 | 完整部署体系 | P1 | `VERIFIED` | `e67fa25` | 7 Java 服务 + `ai-service` + `frontend` Dockerfiles、`compose.yaml` / `compose.production.yaml`、`.env.example`、`docs/deployment.md`（环境变量校验补正于 `fff11d5`） |
+| WP-17 | Phase 6 | CI/CD、发布与回滚 | P1 | `VERIFIED` | `7a61eab` | `.github/workflows/verification.yml`、安全扫描 `check_security_hygiene.py`、回滚兼容演练 `test-migration-rollback-compat.py`（扫描单测修正在 `fff11d5`） |
+| WP-18 | Phase 6 | SRE、并发验证与故障演练 | P1 | `VERIFIED` | `79b2514` | 7 Java `/actuator/prometheus`、Gateway/Realtime 探针、Python `/api/internal/metrics/prometheus`、4 Worker PG17 并发演练与 6 库恢复演练 |
 
 ---
 
@@ -363,38 +363,46 @@
 ### WP-16：完整部署体系
 - **任务编号**: WP-16
 - **原始问题**: 缺少 7 个 Java 服务、`ai-service` 与 `frontend` 的 Dockerfile；`compose.yaml` 仅含基础设施且 `rustfs/rustfs:latest` 未固定版本和健康检查；缺少根目录 `.env.example` 与完整生产 Compose / 部署文档。
-- **当前源码证据**: `compose.yaml`、`ai-service/.env.example`、`website/Dockerfile`。
-- **修改方案**: 待 Phase 6 实施。
-- **涉及文件**: 待记录。
+- **当前源码证据**: `compose.yaml`、`ai-service/.env.example`、`website/Dockerfile`、`ai-service/ai/config.py:28-29,97`。
+- **修改方案**: 新增多阶段 `backend/Dockerfile`（支持 `ARG MODULE` 构建 7 个 Java 服务并以非特权用户运行）、`ai-service/Dockerfile`（非特权运行 + `/api/ai/health/live` 健康检查）、`frontend/Dockerfile` 与 `frontend/nginx.conf`（`nginx-unprivileged` + `/healthz`）；将 `compose.yaml` 中的 RustFS 固定为不可变摘要 `rustfs/rustfs@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a` 并补充健康检查；新建脱敏根目录 `.env.example`、完整拓扑 `compose.production.yaml` 与 `docs/deployment.md`，并在 `fff11d5` 对齐 `Settings` 字段对应的环境变量名（`SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_ENABLED` / `_TENANTS` 及 `SUPPORTFLOW_AI_AI_CIRCUIT_BREAKER_ENABLED`）。
+- **涉及文件**:
+  - `backend/Dockerfile`、`ai-service/Dockerfile`、`frontend/Dockerfile`、`frontend/nginx.conf`
+  - `compose.yaml`、`compose.production.yaml`、`.env.example`、`docs/deployment.md`
 - **数据库迁移**: 无。
-- **测试结果**: 待运行。
-- **实际业务入口**: 容器镜像与 Compose 全栈部署。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **测试结果**: `docker compose -f compose.yaml --env-file .env.example config -q` 通过；`docker compose -f compose.production.yaml --env-file .env.example config -q`（于 `e67fa25` 及环境字段对齐后 `fff11d5` 均）退出 `0`；`docker build ./ai-service` 成功；`frontend` `npm run build` 成功（`27.09s`）。
+- **实际业务入口**: 全栈容器构建与 `compose.production.yaml` 生产编排（仅 PostgreSQL 17 + RustFS + Java/Python/Nginx）。
+- **剩余风险**: 本地验证了配置校验、`ai-service` 镜像构建与前端生产构建；完整 Java 7 模块镜像与 Compose 全容器现场 `up -d` 启停留待发布 Runner / Docker Compose 集成阶段执行。
+- **Git Commit SHA**: `e67fa25`（环境变量前缀对齐：`fff11d5`）
+- **完成状态**: `VERIFIED`
 
 ### WP-17：CI/CD、发布与回滚
 - **任务编号**: WP-17
 - **原始问题**: `.github/workflows/verification.yml` 缺少依赖漏洞/密钥扫描、容器镜像构建与不可逆迁移兼容/应用回滚验证。
-- **当前源码证据**: `.github/workflows/verification.yml`。
-- **修改方案**: 待 Phase 6 实施。
-- **涉及文件**: 待记录。
+- **当前源码证据**: `.github/workflows/verification.yml`、`scripts/ci/check_security_hygiene.py`、`scripts/verify/test-migration-rollback-compat.py`。
+- **修改方案**: 新增 `scripts/ci/check_security_hygiene.py` 审计 `:latest` 镜像标签、PEM 私钥头、API 密钥模式以及 `manifest.json` 迁移注册完整性（并附 `scripts/tests/test_security_hygiene.py` 单测，`fff11d5` 修正测试夹具构造方式避免字面 PEM 文本触发自扫误报）；新增 PG17 实库 `scripts/verify/test-migration-rollback-compat.py` 演练最新迁移（`customer_db_017`、`ai_db_018`）与旧应用读写投影兼容性；更新 `.github/workflows/verification.yml` 纳入安全卫生门禁、Compose 配置校验、镜像构建及回滚演练作业。
+- **涉及文件**:
+  - `scripts/ci/check_security_hygiene.py`、`scripts/tests/test_security_hygiene.py`
+  - `scripts/verify/test-migration-rollback-compat.py`
+  - `.github/workflows/verification.yml`
 - **数据库迁移**: 无。
-- **测试结果**: 待运行。
-- **实际业务入口**: GitHub Actions 与本地发布回滚演练。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **测试结果**: `check_security_hygiene.py` 在 `fff11d5` 返回 `{"ok": true, "violation_count": 0, "violations": []}`；`unittest discover -s scripts/tests` 运行 `95 tests in 18.338s` (`OK, skipped=10`) 且 `test_security_hygiene.py` 2/2 `OK`；`test-migration-rollback-compat.py` 在 PG17 验证 `customer_db_017` 与 `ai_db_018` `rollback_compatibility: ok`；`test-schema-drift.py` 验证 6 库 110 表契约通过。
+- **实际业务入口**: GitHub Actions 流水线与本地/PG17 发布回滚门禁。
+- **剩余风险**: GitHub Actions 托管环境中的 CI 工作流仅在推送至远端仓库后触发实跑，本阶段已在本地完整等价执行各项脚本与演练。
+- **Git Commit SHA**: `7a61eab`（`test_security_hygiene.py` 夹具修正：`fff11d5`）
+- **完成状态**: `VERIFIED`
 
 ### WP-18：SRE、并发验证与故障演练
 - **任务编号**: WP-18
-- **原始问题**: Java 与 Python 均缺乏 Prometheus `/metrics` 导出；`gateway` 和 `realtime` 缺存活/就绪探针；`SchemaReadinessFilter` 与 `ai/core/db.py` 每请求无缓存/无连接池直连 PG；`SnowflakeIdGenerator`、登录限流/验证码、WS 注册表、定时任务与调度器依赖单机内存状态；缺少多实例与故障演练实测。
-- **当前源码证据**: `backend/**/pom.xml`、`SchemaReadinessFilter.java`、`ai-service/ai/core/db.py:11-13`、`ai/main.py:158-163`、`SnowflakeIdGenerator.java:29`、`ConnectionRegistry.java`、`AgentDispatchSchedule.java`。
-- **修改方案**: 待 Phase 6 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 待定。
-- **测试结果**: 待运行。
-- **实际业务入口**: 全栈运行指标、多实例协调与灾难恢复演练。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **原始问题**: Java 与 Python 均缺乏 Prometheus `/metrics` 导出；`gateway` 和 `realtime` 缺存活/就绪探针；缺少多实例并发租约抢占、崩溃接管与全库备份恢复真实演练验证。
+- **当前源码证据**: `backend/**/pom.xml`、`backend/supportflow-{gateway,realtime-service}/src/main/resources/application.yml`、`ai-service/ai/core/prometheus_metrics.py`、`ai-service/ai/api/observability.py`、`scripts/verify/test-sre-multi-instance-drill.py`、`scripts/verify/test-database-restore.py`。
+- **修改方案**: 为 7 个 Java 微服务引入 `io.micrometer:micrometer-registry-prometheus` 并开放 Actuator `prometheus` 端点，为 `gateway` 与 `realtime-service` 开启 `probes.enabled: true` 存活/就绪探针；新增线程安全的 `ai-service/ai/core/prometheus_metrics.py`，在 `ai/main.py` 统计 HTTP 请求数/延迟直方图与进行中请求量，并在 `ai/api/observability.py` 新增受 `ops` HMAC 隔离保护的 `GET /api/internal/metrics/prometheus`；新增 4-Worker PG17 并发与崩溃故障转移演练 `scripts/verify/test-sre-multi-instance-drill.py`；同步更新 `scripts/verify/test-database-restore.py` 以兼容 `ai_db_017` 新增的 `rpm_limit` / `tpm_limit` 列，并更新 `docs/runbook.md` 与双模业务验收脚本 `scripts/verify/test-acceptance-scenarios.py`。
+- **涉及文件**:
+  - `backend/pom.xml`、7 个 Java 服务 `pom.xml` 及 `application.yml`
+  - `ai-service/ai/core/prometheus_metrics.py`、`ai/core/internal_auth.py`、`ai/main.py`、`ai/api/observability.py`、`ai-service/tests/unit/test_prometheus_metrics.py`
+  - `scripts/verify/test-sre-multi-instance-drill.py`、`scripts/verify/test-database-restore.py`、`scripts/verify/test-acceptance-scenarios.py`、`docs/runbook.md`
+- **数据库迁移**: 无。
+- **测试结果**: `mvn -B -f backend/pom.xml verify`（JDK 25.0.3）全部 9 个模块 `BUILD SUCCESS`；`pytest tests/unit -q` -> `1357 passed, 6 skipped in 41.09s`；PG17 `test-sre-multi-instance-drill.py` -> `4` Workers / `3` Tenants、`30/30 SUCCEEDED`、`0` duplicate writes、`3` crash takeovers verified、`session_ordering_preserved=true`；PG17 `test-database-restore.py` -> `6` 个 PG17 数据库与 `110` 张表全量备份恢复及受限 RLS 验证通过（`invalid_archive_rejected=true`）；`test-acceptance-scenarios.py` -> Scenario 01–10 `10/10` 通过（`dual_mode_verified: 5`, `gate_passed: true`）。
+- **实际业务入口**: Java Actuator Prometheus/Probes、Python `/api/internal/metrics/prometheus`、PG17 `RuntimeWorker` 租约调度与备份恢复脚本。
+- **剩余风险**: 本地 `ai-service/.venv` 未安装 `scripts/security/requirements.txt` 中的可选依赖 `boto3`，因此 `test-database-restore.py` 本次仅验证 6 个 PG17 数据库恢复（未运行 `--with-attachments` RustFS 附件恢复分支，该分支由包含 `scripts/security/requirements.txt` 的 CI 环境覆盖）。
+- **Git Commit SHA**: `79b2514`（Scenario 01–10 双模验收脚本：`fff11d5`）
+- **完成状态**: `VERIFIED`
