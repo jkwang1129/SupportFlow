@@ -3,6 +3,7 @@ package io.supportflow.billing.service;
 import io.supportflow.billing.dto.PlanInfo;
 import io.supportflow.billing.dto.UsageCurrentVO;
 import io.supportflow.billing.dto.UsageDailyVO;
+import io.supportflow.billing.dto.UsageReconcileVO;
 import io.supportflow.billing.dto.UsageSnapshotVO;
 import io.supportflow.billing.entity.Plan;
 import io.supportflow.billing.internal.TenantPlanClient;
@@ -22,8 +23,10 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.YearMonth;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeSet;
 
 /**
  * 用量计量：写入按天用量、按账期汇总、与套餐配额比对。
@@ -70,6 +73,76 @@ public class UsageMeterService {
                 batch.sessions(), batch.messages(), batch.aiCalls(), batch.seats(), batch.storageGb());
         log.debug("用量上报 tenant={} date={} sessions={} messages={} aiCalls={}",
                 batch.tenantCode(), batch.statDate(), batch.sessions(), batch.messages(), batch.aiCalls());
+    }
+
+    /**
+     * Reconciles daily usage rollups against immutable {@code billing_usage_batch} deltas
+     * and optionally repairs drifted days inside the same transaction.
+     */
+    @Transactional
+    public UsageReconcileVO reconcileDaily(String tenantCode, LocalDate from, LocalDate to, boolean repair) {
+        if (tenantCode == null || tenantCode.isBlank()) {
+            throw new BizException(40001, "缺少租户标识");
+        }
+        LocalDate start = from == null ? LocalDate.now().withDayOfMonth(1) : from;
+        LocalDate end = to == null ? LocalDate.now() : to;
+        if (end.isBefore(start)) {
+            throw new BizException(40001, "结束日期不能早于开始日期");
+        }
+        Map<LocalDate, Map<String, Object>> expectedByDate = indexByDate(
+                billingMapper.selectUsageBatchDailyAggregates(tenantCode, start, end));
+        Map<LocalDate, Map<String, Object>> actualByDate = indexByDate(
+                billingMapper.selectUsageDaily(tenantCode, start, end));
+        TreeSet<LocalDate> allDates = new TreeSet<>(expectedByDate.keySet());
+        allDates.addAll(actualByDate.keySet());
+
+        List<UsageReconcileVO.DayDriftVO> drifts = new ArrayList<>();
+        for (LocalDate day : allDates) {
+            Map<String, Object> exp = expectedByDate.get(day);
+            Map<String, Object> act = actualByDate.get(day);
+            long expSessions = longValue(exp == null ? null : exp.get("sessions"));
+            long actSessions = longValue(act == null ? null : act.get("sessions"));
+            long expMessages = longValue(exp == null ? null : exp.get("messages"));
+            long actMessages = longValue(act == null ? null : act.get("messages"));
+            long expAi = longValue(exp == null ? null : exp.get("ai_calls"));
+            long actAi = longValue(act == null ? null : act.get("ai_calls"));
+            int expSeats = intValue(exp == null ? null : exp.get("seats"));
+            int actSeats = intValue(act == null ? null : act.get("seats"));
+            BigDecimal expStorage = decimalValue(exp == null ? null : exp.get("storage_gb"));
+            BigDecimal actStorage = decimalValue(act == null ? null : act.get("storage_gb"));
+
+            boolean drifted = expSessions != actSessions
+                    || expMessages != actMessages
+                    || expAi != actAi
+                    || expSeats != actSeats
+                    || expStorage.compareTo(actStorage) != 0;
+            if (!drifted) {
+                continue;
+            }
+            drifts.add(new UsageReconcileVO.DayDriftVO(
+                    day, expSessions, actSessions, expMessages, actMessages,
+                    expAi, actAi, expSeats, actSeats, expStorage, actStorage));
+            if (repair) {
+                billingMapper.replaceUsageDaily(
+                        idGenerator.nextId(), tenantCode, day,
+                        expSessions, expMessages, expAi, expSeats, expStorage);
+            }
+        }
+        return new UsageReconcileVO(tenantCode, start, end, repair, allDates.size(), drifts.size(), List.copyOf(drifts));
+    }
+
+    private static Map<LocalDate, Map<String, Object>> indexByDate(List<Map<String, Object>> rows) {
+        Map<LocalDate, Map<String, Object>> map = new LinkedHashMap<>();
+        if (rows == null) {
+            return map;
+        }
+        for (Map<String, Object> row : rows) {
+            LocalDate day = localDateValue(row.get("stat_date"));
+            if (day != null) {
+                map.put(day, row);
+            }
+        }
+        return map;
     }
 
     /**

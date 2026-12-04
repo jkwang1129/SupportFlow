@@ -24,6 +24,19 @@ public interface BillingMapper {
 
     String usageBatchFingerprint(@Param("tenantCode") String tenantCode, @Param("batchId") String batchId);
 
+    List<Map<String, Object>> selectUsageBatchDailyAggregates(@Param("tenantCode") String tenantCode,
+                                                              @Param("from") LocalDate from,
+                                                              @Param("to") LocalDate to);
+
+    int replaceUsageDaily(@Param("id") long id,
+                          @Param("tenantCode") String tenantCode,
+                          @Param("statDate") LocalDate statDate,
+                          @Param("sessions") long sessions,
+                          @Param("messages") long messages,
+                          @Param("aiCalls") long aiCalls,
+                          @Param("seats") int seats,
+                          @Param("storageGb") BigDecimal storageGb);
+
     // ------------------------------------------------------------------ 用量计量
 
     /** 按天累加用量（同一租户同一天 UPSERT，重复上报不会写重） */

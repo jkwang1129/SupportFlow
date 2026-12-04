@@ -45,6 +45,7 @@ import io.supportflow.customer.service.bot.VisionService;
 import io.supportflow.customer.service.customer.CustomerDynamics;
 import io.supportflow.customer.service.customer.CustomerTagRuleService;
 import io.supportflow.customer.service.metrics.BillingUsageCollector;
+import io.supportflow.customer.service.metrics.BillingUsageEventStore;
 import io.supportflow.customer.service.metrics.BillingUsageReporter;
 import io.supportflow.customer.service.quality.QaService;
 import io.supportflow.customer.service.quality.RealtimeQaService;
@@ -182,6 +183,7 @@ public class SessionService {
     private final ObjectProvider<AgentEventOutbox> outboxProvider;
     private final ObjectProvider<AgentDurableRoutingPolicy> durableRoutingProvider;
     private final ObjectProvider<AgentSessionCancellationService> cancellationProvider;
+    private final ObjectProvider<BillingUsageEventStore> usageEventStoreProvider;
 
     /** 图片消息的正文是 JSON（fileId / url / name + 识别结论），要解析与回填 */
     private final ObjectMapper objectMapper = new ObjectMapper();
@@ -234,7 +236,6 @@ public class SessionService {
                 null, null, null);
     }
 
-    @Autowired
     public SessionService(
             SessionMapper sessionMapper,
             SessionMessageMapper sessionMessageMapper,
@@ -260,6 +261,40 @@ public class SessionService {
             ObjectProvider<AgentDurableRoutingPolicy> durableRoutingProvider,
             ObjectProvider<AgentSessionCancellationService> cancellationProvider
     ) {
+        this(sessionMapper, sessionMessageMapper, sessionEventMapper, customerMapper, dynamics,
+                csatRecordMapper, tagRuleProvider, channelMapper, channelKeyMapper, visitorTokenService,
+                idGenerator, routingProvider, realtimeQaProvider, qaServiceProvider, botBrainProvider,
+                visionServiceProvider, notifyClient, billingUsageCollector, eventPublisher, subscribeProvider,
+                outboxProvider, durableRoutingProvider, cancellationProvider, null);
+    }
+
+    @Autowired
+    public SessionService(
+            SessionMapper sessionMapper,
+            SessionMessageMapper sessionMessageMapper,
+            SessionEventMapper sessionEventMapper,
+            CustomerMapper customerMapper,
+            CustomerDynamics dynamics,
+            CsatRecordMapper csatRecordMapper,
+            ObjectProvider<CustomerTagRuleService> tagRuleProvider,
+            ChannelMapper channelMapper,
+            ChannelKeyMapper channelKeyMapper,
+            VisitorTokenService visitorTokenService,
+            SnowflakeIdGenerator idGenerator,
+            ObjectProvider<RoutingService> routingProvider,
+            ObjectProvider<RealtimeQaService> realtimeQaProvider,
+            ObjectProvider<QaService> qaServiceProvider,
+            ObjectProvider<BotBrainService> botBrainProvider,
+            ObjectProvider<VisionService> visionServiceProvider,
+            RealtimeNotifyClient notifyClient,
+            BillingUsageCollector billingUsageCollector,
+            ApplicationEventPublisher eventPublisher,
+            ObjectProvider<MiniAppSubscribeService> subscribeProvider,
+            ObjectProvider<AgentEventOutbox> outboxProvider,
+            ObjectProvider<AgentDurableRoutingPolicy> durableRoutingProvider,
+            ObjectProvider<AgentSessionCancellationService> cancellationProvider,
+            ObjectProvider<BillingUsageEventStore> usageEventStoreProvider
+    ) {
         this.sessionMapper = sessionMapper;
         this.sessionMessageMapper = sessionMessageMapper;
         this.sessionEventMapper = sessionEventMapper;
@@ -283,6 +318,7 @@ public class SessionService {
         this.outboxProvider = outboxProvider;
         this.durableRoutingProvider = durableRoutingProvider;
         this.cancellationProvider = cancellationProvider;
+        this.usageEventStoreProvider = usageEventStoreProvider;
     }
 
     /** 是否开启机器人首轮接待（全局开关，租户级开关由 AI 侧的 bot_setting 决定）。 */
@@ -331,8 +367,17 @@ public class SessionService {
         if (session == null) {
             session = createSession(tenant, channel, customer);
             created = true;
-            // 计费口径：访客进线开一次会话算一次（复用未结束的会话不重复计）
-            billingUsageCollector.countSession(tenant);
+            // 计费口径：访客进线开一次会话算一次（持久化事件账本在同事务内写入并随回滚撤销；内存计数器仅在提交后递增）
+            BillingUsageEventStore eventStore = usageEventStoreProvider == null ? null : usageEventStoreProvider.getIfAvailable();
+            if (eventStore != null) {
+                eventStore.recordEvent(tenant, BillingUsageEventStore.EventType.SESSION, 1L, "session:" + session.getId());
+            } else if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override public void afterCommit() { billingUsageCollector.countSession(tenant); }
+                });
+            } else {
+                billingUsageCollector.countSession(tenant);
+            }
             // 客户 360：新会话是一条动态（复用未结束的会话就不再记，否则刷屏）
             dynamics.system(tenant, customer.getId(), CustomerDynamics.SESSION_START,
                     "发起会话", "渠道：" + channel.getName(), CustomerDynamics.REF_SESSION,
@@ -596,8 +641,11 @@ public class SessionService {
                 visibleTo, normalizedClientMsgNo,
                 message.getContent() == null ? 0 : message.getContent().length(),
                 LogSanitizer.digestPrefix(message.getContent()));
-        // 计费口径：落库成功才算一条消息（并发重发被唯一索引挡掉的那条在上面已经返回，不重复计）
-        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+        // 计费口径：落库成功才算一条消息（持久化事件账本同事务落库，内存计数器提交后累加）
+        BillingUsageEventStore eventStore = usageEventStoreProvider == null ? null : usageEventStoreProvider.getIfAvailable();
+        if (eventStore != null) {
+            eventStore.recordEvent(tenantCode, BillingUsageEventStore.EventType.MESSAGE, 1L, "msg:" + message.getId());
+        } else if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override public void afterCommit() { billingUsageCollector.countMessage(tenantCode); }
             });

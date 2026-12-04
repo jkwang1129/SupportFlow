@@ -267,18 +267,24 @@ public class BillingService {
      * （至少给 10，避免小额套餐被折算成 0 直接不可用）。这样免费版"每月 500 次会话"
      * 落到网关就是"每天约 17 次"，用超了就是 429 + 提示升级。</p>
      */
-    private static PlanQuota quotaOf(Plan plan) {
+    static PlanQuota quotaOf(Plan plan) {
         int monthlySessions = plan.getQuotaRobotSessions() == null ? 0 : plan.getQuotaRobotSessions();
-        int dailySessions = monthlySessions <= 0 ? 0 : Math.max(10, (int) Math.ceil(monthlySessions / 30.0));
+        int monthlyAiCalls = plan.getQuotaAiCalls() == null ? 0 : plan.getQuotaAiCalls();
+        int dailySessions = monthlyToDailyLimit(monthlySessions);
+        int dailyAiCalls = monthlyToDailyLimit(monthlyAiCalls);
         return new PlanQuota(
                 qpsLimitOf(plan),
                 monthlySessions <= 0 ? 0 : monthlySessions * 10,
                 dailySessions,
-                plan.getQuotaAiCalls() == null ? 0 : plan.getQuotaAiCalls());
+                dailyAiCalls);
+    }
+
+    static int monthlyToDailyLimit(int monthlyQuota) {
+        return monthlyQuota <= 0 ? 0 : Math.max(10, (int) Math.ceil(monthlyQuota / 30.0));
     }
 
     /** 套餐对应的四类网关额度 */
-    private record PlanQuota(int qpsLimit, int dailyRequestLimit, int dailySessionLimit, int aiDailyLimit) {
+    record PlanQuota(int qpsLimit, int dailyRequestLimit, int dailySessionLimit, int aiDailyLimit) {
     }
 
     /** 订单列表：企业侧看自己的，平台侧可跨租户 */

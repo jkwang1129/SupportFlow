@@ -45,6 +45,8 @@ def main():
         run(psql, env=environment, input=strict.read_text(encoding="utf-8"), encoding="utf-8")
         for _ in range(2):
             run(psql, env=environment, input=(INIT / "30-usage-batches.sql").read_text(encoding="utf-8"), encoding="utf-8")
+        run(psql, env=environment, input=(ROOT / "backend/deploy/migrations/sql/customer_db_015_billing_usage_events.sql").read_text(encoding="utf-8"), encoding="utf-8")
+        run(psql, env=environment, input=(ROOT / "backend/deploy/migrations/sql/billing_db_002_usage_batch_reconciliation.sql").read_text(encoding="utf-8"), encoding="utf-8")
         run(psql, env=environment, input=f"""
             CREATE ROLE usage_test_billing LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{billing}';
             CREATE ROLE usage_test_customer LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{customer}';
@@ -64,7 +66,7 @@ def main():
         if not mvn:
             raise RuntimeError("Maven is required")
         run([mvn, "-B", "-f", "backend/pom.xml", "-pl", "supportflow-billing-service,supportflow-customer-service", "-am",
-             "test", "-Dtest=BillingUsageBatchPostgresTest,BillingUsageOutboxPostgresTest", "-Dsurefire.failIfNoSpecifiedTests=false"], env=env)
+             "test", "-Dtest=BillingUsageBatchPostgresTest,BillingUsageOutboxPostgresTest,BillingUsageEventPostgresTest", "-Dsurefire.failIfNoSpecifiedTests=false"], env=env)
     finally:
         run(["docker", "rm", "--force", "--volumes", name], stdout=subprocess.DEVNULL)
 

@@ -118,6 +118,42 @@ class BillingUsageBatchPostgresTest {
         assertEquals(0,jdbc.queryForObject("SELECT count(*) FROM billing_usage_batch WHERE tenant_code=? AND batch_id=CAST(? AS uuid)",Integer.class,tenant,failedId));
     }
 
+    @Test
+    void reconcilesDriftedDailyUsageRollupsFromImmutableBatchLedgerWithoutMutatingUnlessRepairEnabled() {
+        LocalDate d1 = LocalDate.of(2026, 11, 18);
+        LocalDate d2 = LocalDate.of(2026, 11, 19);
+        report(new UsageBatch(UUID.randomUUID().toString(), tenant, d1, 2, 5, 3, 2, new BigDecimal("1.25")));
+        report(new UsageBatch(UUID.randomUUID().toString(), tenant, d1, 4, 7, 1, 3, new BigDecimal("2.50")));
+        report(new UsageBatch(UUID.randomUUID().toString(), tenant, d2, 1, 2, 0, 2, new BigDecimal("2.50")));
+
+        // Inject synthetic drift on d1 and insert a batch directly into ledger on d2 without updating daily rollup
+        jdbc.update("UPDATE billing_usage_daily SET sessions=99, ai_calls=0, seats=1 WHERE tenant_code=? AND stat_date=?", tenant, d1);
+        var orphaned = new UsageBatch(UUID.randomUUID().toString(), tenant, d2.plusDays(1), 5, 4, 2, 3, new BigDecimal("2.50"));
+        jdbc.update("""
+                INSERT INTO billing_usage_batch (tenant_code, batch_id, payload_hash, stat_date, sessions, messages, ai_calls, seats, storage_gb)
+                VALUES (?, CAST(? AS uuid), ?, ?, ?, ?, ?, ?, ?)
+                """, orphaned.tenantCode(), orphaned.batchId(), orphaned.fingerprint(), orphaned.statDate(),
+                orphaned.sessions(), orphaned.messages(), orphaned.aiCalls(), orphaned.seats(), orphaned.storageGb());
+
+        var dryRun = service.reconcileDaily(tenant, d1, d2.plusDays(1), false);
+        assertFalse(dryRun.repaired());
+        assertEquals(3, dryRun.checkedDays());
+        assertEquals(2, dryRun.driftedDays());
+        assertEquals(99L, dryRun.drifts().getFirst().actualSessions());
+        assertEquals(6L, dryRun.drifts().getFirst().expectedSessions());
+        // Dry-run must not mutate daily rollup
+        assertEquals(99L, jdbc.queryForObject(
+                "SELECT sessions FROM billing_usage_daily WHERE tenant_code=? AND stat_date=?", Long.class, tenant, d1));
+
+        // Repair restores exact totals from billing_usage_batch
+        var repaired = service.reconcileDaily(tenant, d1, d2.plusDays(1), true);
+        assertTrue(repaired.repaired());
+        assertEquals(2, repaired.driftedDays());
+        assertTotals(12, 4);
+        var clean = service.reconcileDaily(tenant, d1, d2.plusDays(1), false);
+        assertEquals(0, clean.driftedDays());
+    }
+
     private void report(UsageBatch batch) { tx.execute(status -> { invoke(batch); return null; }); }
 
     private void invoke(UsageBatch batch) {

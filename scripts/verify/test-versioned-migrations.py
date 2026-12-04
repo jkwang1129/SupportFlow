@@ -197,7 +197,7 @@ def main():
             with psycopg.connect(dsn(database), autocommit=True) as connection:
                 applied = []
                 if database == 'customer_db':
-                    assert plan[-1].version == '014'
+                    assert plan[-1].version == '015'
                     applied = run_plan(connection, plan[:6])["applied"]
                     read = existing_runtime_source(connection)
                     before = read()
@@ -392,7 +392,7 @@ def main():
                         '012 -> 013 backfilled official source_authority and granted narrow column read without exposing body',
                         flush=True,
                     )
-                    upgrade014 = run_plan(connection, plan)
+                    upgrade014 = run_plan(connection, plan[:14])
                     assert upgrade014['applied'] == ['014'] and read_ticket() == before_ticket
                     assert connection.execute('SELECT count(*) FROM agent_outbox_operator_audit').fetchone() == (0,)
                     assert connection.execute(
@@ -401,6 +401,24 @@ def main():
                         "has_table_privilege('supportflow_customer_tenant','agent_outbox_operator_audit','UPDATE,DELETE,TRUNCATE')"
                     ).fetchone() == (True, True, False)
                     print('013 -> 014 added HELD lifecycle fields and append-only outbox operator audit table', flush=True)
+                    upgrade015 = run_plan(connection, plan)
+                    assert upgrade015['applied'] == ['015'] and read_ticket() == before_ticket
+                    assert connection.execute('SELECT count(*) FROM billing_usage_event').fetchone() == (0,)
+                    assert connection.execute(
+                        "SELECT has_table_privilege('supportflow_customer_tenant','billing_usage_event','SELECT,INSERT,UPDATE'),"
+                        "has_table_privilege('supportflow_customer_tenant','billing_usage_event','DELETE,TRUNCATE')"
+                    ).fetchone() == (True, False)
+                    assert connection.execute(
+                        "SELECT count(*) FROM pg_constraint WHERE conrelid='public.billing_usage_outbox'::regclass AND conname='billing_usage_outbox_tenant_code_key'"
+                    ).fetchone() == (0,)
+                    print('014 -> 015 added durable billing_usage_event and multi-batch billing_usage_outbox', flush=True)
+                if database == 'billing_db':
+                    assert [m.version for m in plan] == ['001', '002']
+                    assert connection.execute(
+                        "SELECT count(*) FROM information_schema.columns WHERE table_name='billing_usage_batch' "
+                        "AND column_name IN ('sessions','messages','ai_calls','seats','storage_gb')"
+                    ).fetchone() == (5,)
+                    print('billing_db 001 -> 002 added numeric usage batch delta columns', flush=True)
                 if database == 'ai_db':
                     assert result['applied'] == ['014'] and read_ai() == before_ai and read_body(
                     ) == before_body and read_reply() == before_reply and read_ticket_audit() == before_ticket_audit

@@ -4,14 +4,46 @@
 <mapper namespace="io.supportflow.billing.mapper.BillingMapper">
 
     <select id="insertUsageBatch" resultType="java.lang.String" affectData="true" flushCache="true" useCache="false">
-        INSERT INTO billing_usage_batch (tenant_code, batch_id, payload_hash, stat_date)
-        VALUES (#{batch.tenantCode}, CAST(#{batch.batchId} AS uuid), #{fingerprint}, #{batch.statDate})
+        INSERT INTO billing_usage_batch (tenant_code, batch_id, payload_hash, stat_date,
+                                         sessions, messages, ai_calls, seats, storage_gb)
+        VALUES (#{batch.tenantCode}, CAST(#{batch.batchId} AS uuid), #{fingerprint}, #{batch.statDate},
+                #{batch.sessions}, #{batch.messages}, #{batch.aiCalls}, #{batch.seats}, #{batch.storageGb})
         ON CONFLICT (tenant_code, batch_id) DO NOTHING RETURNING batch_id::text
     </select>
     <select id="usageBatchFingerprint" resultType="java.lang.String" useCache="false">
         SELECT payload_hash FROM billing_usage_batch
          WHERE tenant_code = #{tenantCode} AND batch_id = CAST(#{batchId} AS uuid)
     </select>
+
+    <select id="selectUsageBatchDailyAggregates" resultType="java.util.Map" useCache="false">
+        SELECT b.stat_date                     AS stat_date,
+               COALESCE(SUM(b.sessions), 0)    AS sessions,
+               COALESCE(SUM(b.messages), 0)    AS messages,
+               COALESCE(SUM(b.ai_calls), 0)    AS ai_calls,
+               COALESCE(MAX(b.seats), 0)       AS seats,
+               COALESCE(MAX(b.storage_gb), 0)  AS storage_gb,
+               COUNT(1)                        AS batch_count
+          FROM billing_usage_batch b
+         WHERE b.tenant_code = #{tenantCode}
+           AND b.stat_date &gt;= #{from}
+           AND b.stat_date &lt;= #{to}
+         GROUP BY b.stat_date
+         ORDER BY b.stat_date
+    </select>
+
+    <insert id="replaceUsageDaily">
+        INSERT INTO billing_usage_daily (id, tenant_code, stat_date, sessions, messages,
+                                         ai_calls, seats, storage_gb, create_time, update_time)
+        VALUES (#{id}, #{tenantCode}, #{statDate}, #{sessions}, #{messages},
+                #{aiCalls}, #{seats}, #{storageGb}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ON CONFLICT (tenant_code, stat_date) DO UPDATE
+           SET sessions    = EXCLUDED.sessions,
+               messages    = EXCLUDED.messages,
+               ai_calls    = EXCLUDED.ai_calls,
+               seats       = EXCLUDED.seats,
+               storage_gb  = EXCLUDED.storage_gb,
+               update_time = CURRENT_TIMESTAMP
+    </insert>
 
     <!-- Only called after the transaction acquired a new batch ledger row. -->
     <insert id="upsertUsage">

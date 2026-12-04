@@ -3070,6 +3070,13 @@
         },
         "billing_usage_batch": {
           "columns": {
+            "ai_calls": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
             "batch_id": {
               "default": null,
               "generated": "",
@@ -3084,6 +3091,13 @@
               "not_null": true,
               "type": "timestamp with time zone"
             },
+            "messages": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
             "payload_hash": {
               "default": null,
               "generated": "",
@@ -3091,12 +3105,33 @@
               "not_null": true,
               "type": "character(64)"
             },
+            "seats": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "integer"
+            },
+            "sessions": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
             "stat_date": {
               "default": null,
               "generated": "",
               "identity": "",
               "not_null": true,
               "type": "date"
+            },
+            "storage_gb": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "numeric(12,2)"
             },
             "tenant_code": {
               "default": null,
@@ -3107,11 +3142,20 @@
             }
           },
           "constraints": {
-            "billing_usage_batch_pkey": "PRIMARY KEY (tenant_code, batch_id)"
+            "billing_usage_batch_ai_calls_check": "CHECK ((ai_calls >= 0))",
+            "billing_usage_batch_messages_check": "CHECK ((messages >= 0))",
+            "billing_usage_batch_pkey": "PRIMARY KEY (tenant_code, batch_id)",
+            "billing_usage_batch_seats_check": "CHECK ((seats >= 0))",
+            "billing_usage_batch_sessions_check": "CHECK ((sessions >= 0))",
+            "billing_usage_batch_storage_gb_check": "CHECK ((storage_gb >= (0)::numeric))"
           },
           "indexes": {
             "billing_usage_batch_pkey": {
               "definition": "CREATE UNIQUE INDEX billing_usage_batch_pkey ON public.billing_usage_batch USING btree (tenant_code, batch_id)",
+              "valid": true
+            },
+            "billing_usage_batch_tenant_date_idx": {
+              "definition": "CREATE INDEX billing_usage_batch_tenant_date_idx ON public.billing_usage_batch USING btree (tenant_code, stat_date)",
               "valid": true
             }
           },
@@ -4848,6 +4892,110 @@
             }
           }
         },
+        "billing_usage_event": {
+          "columns": {
+            "batch_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "uuid"
+            },
+            "create_time": {
+              "default": "CURRENT_TIMESTAMP",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "event_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "uuid"
+            },
+            "event_type": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            },
+            "idempotency_key": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(128)"
+            },
+            "quantity": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
+            "stat_date": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "date"
+            },
+            "tenant_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            }
+          },
+          "constraints": {
+            "billing_usage_event_event_type_check": "CHECK (((event_type)::text = ANY ((ARRAY['SESSION'::character varying, 'MESSAGE'::character varying, 'AI_CALL'::character varying])::text[])))",
+            "billing_usage_event_pkey": "PRIMARY KEY (event_id)",
+            "billing_usage_event_quantity_check": "CHECK ((quantity > 0))",
+            "billing_usage_event_tenant_code_check": "CHECK ((((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text) AND (upper((tenant_code)::text) <> 'PLATFORM'::text)))"
+          },
+          "indexes": {
+            "billing_usage_event_idempotency_key": {
+              "definition": "CREATE UNIQUE INDEX billing_usage_event_idempotency_key ON public.billing_usage_event USING btree (tenant_code, idempotency_key) WHERE (idempotency_key IS NOT NULL)",
+              "valid": true
+            },
+            "billing_usage_event_pkey": {
+              "definition": "CREATE UNIQUE INDEX billing_usage_event_pkey ON public.billing_usage_event USING btree (event_id)",
+              "valid": true
+            },
+            "billing_usage_event_unbatched_idx": {
+              "definition": "CREATE INDEX billing_usage_event_unbatched_idx ON public.billing_usage_event USING btree (tenant_code, stat_date, create_time) WHERE (batch_id IS NULL)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": true,
+            "forced": true,
+            "policies": {
+              "billing_usage_event_tenant_isolation": {
+                "check": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text) AND ((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text))",
+                "command": "*",
+                "permissive": true,
+                "roles": [
+                  "supportflow_customer_tenant"
+                ],
+                "using": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text) AND ((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text))"
+              },
+              "supportflow_tenant_scope": {
+                "check": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text) AND ((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text))",
+                "command": "*",
+                "permissive": false,
+                "roles": [
+                  "supportflow_customer_tenant"
+                ],
+                "using": "(((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text)) AND (upper((tenant_code)::text) <> 'PLATFORM'::text) AND ((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text))"
+              }
+            }
+          }
+        },
         "billing_usage_outbox": {
           "columns": {
             "ai_calls": {
@@ -4856,6 +5004,13 @@
               "identity": "",
               "not_null": true,
               "type": "bigint"
+            },
+            "attempts": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "integer"
             },
             "batch_id": {
               "default": null,
@@ -4871,12 +5026,26 @@
               "not_null": true,
               "type": "timestamp with time zone"
             },
+            "last_error": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(64)"
+            },
             "messages": {
               "default": null,
               "generated": "",
               "identity": "",
               "not_null": true,
               "type": "bigint"
+            },
+            "ready_at": {
+              "default": "CURRENT_TIMESTAMP",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
             },
             "seats": {
               "default": null,
@@ -4899,6 +5068,13 @@
               "not_null": true,
               "type": "date"
             },
+            "state": {
+              "default": "'PENDING'::character varying",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            },
             "storage_gb": {
               "default": null,
               "generated": "",
@@ -4916,20 +5092,25 @@
           },
           "constraints": {
             "billing_usage_outbox_ai_calls_check": "CHECK ((ai_calls >= 0))",
+            "billing_usage_outbox_attempts_check": "CHECK ((attempts >= 0))",
             "billing_usage_outbox_messages_check": "CHECK ((messages >= 0))",
             "billing_usage_outbox_pkey": "PRIMARY KEY (batch_id)",
             "billing_usage_outbox_seats_check": "CHECK ((seats >= 0))",
             "billing_usage_outbox_sessions_check": "CHECK ((sessions >= 0))",
-            "billing_usage_outbox_storage_gb_check": "CHECK ((storage_gb >= (0)::numeric))",
-            "billing_usage_outbox_tenant_code_key": "UNIQUE (tenant_code)"
+            "billing_usage_outbox_state_check": "CHECK (((state)::text = ANY ((ARRAY['PENDING'::character varying, 'HELD'::character varying])::text[])))",
+            "billing_usage_outbox_storage_gb_check": "CHECK ((storage_gb >= (0)::numeric))"
           },
           "indexes": {
+            "billing_usage_outbox_pending_per_tenant_day": {
+              "definition": "CREATE UNIQUE INDEX billing_usage_outbox_pending_per_tenant_day ON public.billing_usage_outbox USING btree (tenant_code, stat_date) WHERE ((state)::text = 'PENDING'::text)",
+              "valid": true
+            },
             "billing_usage_outbox_pkey": {
               "definition": "CREATE UNIQUE INDEX billing_usage_outbox_pkey ON public.billing_usage_outbox USING btree (batch_id)",
               "valid": true
             },
-            "billing_usage_outbox_tenant_code_key": {
-              "definition": "CREATE UNIQUE INDEX billing_usage_outbox_tenant_code_key ON public.billing_usage_outbox USING btree (tenant_code)",
+            "billing_usage_outbox_ready_idx": {
+              "definition": "CREATE INDEX billing_usage_outbox_ready_idx ON public.billing_usage_outbox USING btree (tenant_code, state, ready_at, stat_date, create_time)",
               "valid": true
             }
           },
@@ -14867,6 +15048,10 @@
       {
         "checksum": "d2a7ec9920c42c66a8a06b5d5d9378fe8e9ba5e0d4b4f6731b01b85b64987d01",
         "version": "001"
+      },
+      {
+        "checksum": "4ed6b9c6bf980f860aa30ce0c957ea18a5e1a2a0c76630de43a447234aa49573",
+        "version": "002"
       }
     ],
     "customer_db": [
@@ -14925,6 +15110,10 @@
       {
         "checksum": "6f129f58fca4cd69a0e236a74b2b7606aa08f449ffbe7ea42f01894ff0e997f5",
         "version": "014"
+      },
+      {
+        "checksum": "d8955904f365cd88de56ddaef3b48e77d1fffab05b5c1c7dee80986ecae21f24",
+        "version": "015"
       }
     ],
     "ops_db": [

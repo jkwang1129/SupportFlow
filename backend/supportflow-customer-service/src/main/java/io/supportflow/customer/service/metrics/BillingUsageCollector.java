@@ -1,5 +1,8 @@
 package io.supportflow.customer.service.metrics;
 
+import io.supportflow.customer.dto.metrics.Usage;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.util.HashMap;
@@ -7,51 +10,79 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
-import io.supportflow.customer.dto.metrics.Usage;
 
 /**
- * 业务用量计数（内存增量）。
+ * 业务用量采集器。
  *
- * <p>这里只维护尚未组成批次的增量，由 {@link BillingUsageReporter} 定期取走，
- * 生成稳定 ID 后保存到 Outbox。原始计数阶段没有持久化保证。</p>
- *
- * <p>口径与 {@code UsageMeterService} 的说明一致：</p>
- * <ul>
- *   <li><b>会话数</b>：访客进线开一次算一次（会话是新建的才算，复用未结束的会话不重复计）；</li>
- *   <li><b>消息数</b>：客户 / 坐席 / 机器人落库的消息条数（去掉重发的重复消息）；</li>
- *   <li><b>AI 调用</b>：客服大脑、质检、知识库检索与问答、视觉识别各算一次。</li>
- * </ul>
- *
- * <p>已知取舍：进程重启会丢掉「还没上报的那一分钟」的增量。要做到不丢，
- * 得先把增量落到本地表再上报（outbox 模式）。本项目的用途是套餐超量提示与月度账单，
- * 原始内存增量不是持久化账本；形成并保存 Outbox 批次后才具备崩溃后的重报能力。</p>
+ * <p>当持久化账本 {@link BillingUsageEventStore} 可用时，用量事件与当前业务事务一起直接写入
+ * PostgreSQL {@code billing_usage_event}（事务回滚则同步回滚，进程崩溃不丢失）；
+ * 在无数据库组件的纯单元测试模式下自动退回进程内内存计数器。</p>
  */
 @Component
 public class BillingUsageCollector {
 
-    /** 租户 → 尚未形成持久化批次的增量计数器。 */
     private final ConcurrentHashMap<String, TenantCounters> counters = new ConcurrentHashMap<>();
+    private final Set<String> activeTenants = ConcurrentHashMap.newKeySet();
+    private final ObjectProvider<BillingUsageEventStore> eventStoreProvider;
+
+    public BillingUsageCollector() {
+        this.eventStoreProvider = null;
+    }
+
+    @Autowired
+    public BillingUsageCollector(ObjectProvider<BillingUsageEventStore> eventStoreProvider) {
+        this.eventStoreProvider = eventStoreProvider;
+    }
+
+    public boolean persistsInTransaction() {
+        return eventStoreProvider != null && eventStoreProvider.getIfAvailable() != null;
+    }
 
     /** 客户进线开了一次会话 */
     public void countSession(String tenantCode) {
-        countersOf(tenantCode).sessions.incrementAndGet();
+        countSession(tenantCode, null);
+    }
+
+    public void countSession(String tenantCode, String idempotencyKey) {
+        record(tenantCode, BillingUsageEventStore.EventType.SESSION, idempotencyKey);
     }
 
     /** 落库了一条消息（客户 / 坐席 / 机器人） */
     public void countMessage(String tenantCode) {
-        countersOf(tenantCode).messages.incrementAndGet();
+        countMessage(tenantCode, null);
+    }
+
+    public void countMessage(String tenantCode, String idempotencyKey) {
+        record(tenantCode, BillingUsageEventStore.EventType.MESSAGE, idempotencyKey);
     }
 
     /** 调了一次 AI 能力（客服大脑 / 质检 / 检索 / 视觉） */
     public void countAiCall(String tenantCode) {
-        countersOf(tenantCode).aiCalls.incrementAndGet();
+        countAiCall(tenantCode, null);
     }
 
-    /**
-     * 取走并清零所有增量。
-     *
-     * <p>调用者必须保留已取出的数据直到批次入库，不能失败后换 ID 再形成同一份增量。</p>
-     */
+    public void countAiCall(String tenantCode, String idempotencyKey) {
+        record(tenantCode, BillingUsageEventStore.EventType.AI_CALL, idempotencyKey);
+    }
+
+    private void record(String tenantCode, BillingUsageEventStore.EventType type, String idempotencyKey) {
+        if (!isMeterableTenant(tenantCode)) {
+            return;
+        }
+        activeTenants.add(tenantCode);
+        BillingUsageEventStore store = eventStoreProvider == null ? null : eventStoreProvider.getIfAvailable();
+        if (store != null) {
+            store.recordEvent(tenantCode, type, 1L, idempotencyKey);
+            return;
+        }
+        TenantCounters target = countersOf(tenantCode);
+        switch (type) {
+            case SESSION -> target.sessions.incrementAndGet();
+            case MESSAGE -> target.messages.incrementAndGet();
+            case AI_CALL -> target.aiCalls.incrementAndGet();
+        }
+    }
+
     public Map<String, Usage> drain() {
         Map<String, Usage> snapshot = new HashMap<>();
         for (Map.Entry<String, TenantCounters> entry : counters.entrySet()) {
@@ -65,7 +96,7 @@ public class BillingUsageCollector {
 
     /** 已经产生过用量的租户（上报时还要给它们刷新席位与存储快照） */
     public Set<String> knownTenants() {
-        return Set.copyOf(counters.keySet());
+        return Set.copyOf(activeTenants);
     }
 
     public Usage drain(String tenantCode) {
@@ -73,15 +104,19 @@ public class BillingUsageCollector {
         return value == null ? new Usage(0, 0, 0) : value.drain();
     }
 
+    private static boolean isMeterableTenant(String tenantCode) {
+        return tenantCode != null && !tenantCode.isBlank()
+                && !"PLATFORM".equalsIgnoreCase(tenantCode)
+                && tenantCode.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,15}");
+    }
+
     private TenantCounters countersOf(String tenantCode) {
         if (tenantCode == null || tenantCode.isBlank()) {
-            // 拿不到租户（未认证 / 内部任务）就不计数：用量必须挂在某个租户上才有意义
             return NOOP;
         }
         return counters.computeIfAbsent(tenantCode, key -> new TenantCounters());
     }
 
-    /** 拿不到租户时用的空计数器，避免每个调用点都判空 */
     private static final TenantCounters NOOP = new TenantCounters();
 
     private static final class TenantCounters {

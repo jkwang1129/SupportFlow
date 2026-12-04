@@ -12,6 +12,7 @@ import io.supportflow.billing.dto.OrderCreatedVO;
 import io.supportflow.billing.dto.OrderPaidVO;
 import io.supportflow.billing.dto.PublicPlanVO;
 import io.supportflow.billing.dto.UsageCurrentVO;
+import io.supportflow.billing.dto.UsageReconcileVO;
 import io.supportflow.billing.entity.BillingStatement;
 import io.supportflow.billing.entity.Plan;
 import io.supportflow.billing.service.BillingService;
@@ -122,6 +123,18 @@ public class BillingController {
         LoginUser user = LoginUserContext.require();
         String target = resolveTenant(user, tenantCode);
         return ApiResponse.ok(usageMeterService.currentUsage(target, planId));
+    }
+
+    /** 平台管理员对指定租户按不可变批次账本重算并修复日用量 */
+    @PostMapping("/usage/reconcile")
+    public ApiResponse<UsageReconcileVO> reconcileUsage(
+            @RequestParam String tenantCode,
+            @RequestParam(required = false) LocalDate from,
+            @RequestParam(required = false) LocalDate to,
+            @RequestParam(defaultValue = "false") boolean repair
+    ) {
+        requirePlatform(LoginUserContext.require());
+        return ApiResponse.ok(usageMeterService.reconcileDaily(tenantCode, from, to, repair));
     }
 
     /**
