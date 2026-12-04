@@ -209,7 +209,8 @@ def search(
                                        doc_ids=doc_ids, published_only=published_only)
         mode = "keyword-local-vector"
     elif vector and any(value != 0 for value in vector):
-        results = store.search(tenant_code, vector, top_k=top_k, doc_ids=doc_ids, published_only=published_only)
+        results = store.search(tenant_code, vector, top_k=top_k, doc_ids=doc_ids,
+                               published_only=published_only, embedding_model=source)
     if not results:
         results = store.keyword_search(tenant_code, query, top_k=top_k,
                                        doc_ids=doc_ids, published_only=published_only)

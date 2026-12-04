@@ -161,10 +161,25 @@ def list_chunks(tenant_code: str, doc_id: int, limit: int = 200) -> list[dict]:
         return cur.fetchall()
 
 
-def search(tenant_code: str, vector: list[float], top_k: int = 5, doc_ids: list[int] | None = None, *, published_only: bool = False) -> list[dict]:
-    """按余弦相似度检索：走 HNSW 索引，返回相似度降序的切片。"""
+def search(
+    tenant_code: str,
+    vector: list[float],
+    top_k: int = 5,
+    doc_ids: list[int] | None = None,
+    *,
+    published_only: bool = False,
+    embedding_model: str | None = None,
+) -> list[dict]:
+    """按余弦相似度检索：走 HNSW 索引，返回相似度降序的切片，并强制按 embedding_model 隔离向量空间。"""
     doc_ids = document_scope(doc_ids)
     published_only = published_policy(published_only)
+    model_filter: str | None = None
+    if embedding_model is not None:
+        if not isinstance(embedding_model, str) or not embedding_model.strip():
+            raise ValueError("embedding_model must be a non-empty string")
+        model_filter = embedding_model.strip()
+        if model_filter == "local-hash":
+            return []
     if not vector or doc_ids == []:
         return []
     literal = to_pgvector(vector)
@@ -180,6 +195,9 @@ def search(tenant_code: str, vector: list[float], top_k: int = 5, doc_ids: list[
            AND d.is_deleted = FALSE
     """
     params: list = [literal, tenant_code]
+    if model_filter is not None:
+        sql += " AND c.embedding_model = %s"
+        params.append(model_filter)
     if published_only:
         sql += ' AND d.status = 3 AND d.index_status = 3'
     if doc_ids is not None:
@@ -329,22 +347,47 @@ def hybrid_search(
     rrf_k: int = 60,
     doc_ids: list[int] | None = None,
     published_only: bool = False,
+    embedding_model: str | None = None,
 ) -> list[dict]:
     """Combine vector_search and keyword_search via Reciprocal Rank Fusion (RRF)."""
     doc_ids = document_scope(doc_ids)
     published_only = published_policy(published_only)
+    model_filter: str | None = None
+    if embedding_model is not None:
+        if not isinstance(embedding_model, str) or not embedding_model.strip():
+            raise ValueError("embedding_model must be a non-empty string")
+        model_filter = embedding_model.strip()
     if doc_ids == []:
         return []
     limit = max(1, min(int(top_k), 50))
     depth = max(limit, min(int(candidate_depth), 50))
     rrf_constant = max(1, int(rrf_k))
 
-    has_vector = bool(query_vector) and any(value != 0 for value in query_vector)
-    vector_hits = (
-        search(tenant_code, query_vector, top_k=depth, doc_ids=doc_ids, published_only=published_only)
-        if has_vector
-        else []
+    has_vector = (
+        model_filter != "local-hash"
+        and bool(query_vector)
+        and any(value != 0 for value in query_vector)
     )
+    if has_vector:
+        if model_filter is not None:
+            vector_hits = search(
+                tenant_code,
+                query_vector,
+                top_k=depth,
+                doc_ids=doc_ids,
+                published_only=published_only,
+                embedding_model=model_filter,
+            )
+        else:
+            vector_hits = search(
+                tenant_code,
+                query_vector,
+                top_k=depth,
+                doc_ids=doc_ids,
+                published_only=published_only,
+            )
+    else:
+        vector_hits = []
     keyword_hits = (
         keyword_search(tenant_code, query, top_k=depth, doc_ids=doc_ids, published_only=published_only)
         if (query or "").strip()

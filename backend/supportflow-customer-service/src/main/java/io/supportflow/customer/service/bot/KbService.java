@@ -30,8 +30,13 @@ import io.supportflow.customer.storage.StorageUnavailableException;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.ByteArrayOutputStream;
@@ -44,6 +49,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -89,6 +95,7 @@ public class KbService {
     private final KbAiClient aiClient;
     private final ObjectStorage objectStorage;
     private final SnowflakeIdGenerator idGenerator;
+    private final PlatformTransactionManager transactionManager;
 
     public KbService(
             KbDocumentMapper documentMapper,
@@ -99,6 +106,35 @@ public class KbService {
             ObjectStorage objectStorage,
             SnowflakeIdGenerator idGenerator
     ) {
+        this(documentMapper, chunkMapper, categoryMapper, fileMetaMapper, aiClient, objectStorage, idGenerator,
+                (PlatformTransactionManager) null);
+    }
+
+    @Autowired
+    public KbService(
+            KbDocumentMapper documentMapper,
+            KbChunkMapper chunkMapper,
+            KbCategoryMapper categoryMapper,
+            FileMetaMapper fileMetaMapper,
+            KbAiClient aiClient,
+            ObjectStorage objectStorage,
+            SnowflakeIdGenerator idGenerator,
+            ObjectProvider<PlatformTransactionManager> transactionManagerProvider
+    ) {
+        this(documentMapper, chunkMapper, categoryMapper, fileMetaMapper, aiClient, objectStorage, idGenerator,
+                transactionManagerProvider == null ? null : transactionManagerProvider.getIfAvailable());
+    }
+
+    public KbService(
+            KbDocumentMapper documentMapper,
+            KbChunkMapper chunkMapper,
+            KbCategoryMapper categoryMapper,
+            FileMetaMapper fileMetaMapper,
+            KbAiClient aiClient,
+            ObjectStorage objectStorage,
+            SnowflakeIdGenerator idGenerator,
+            PlatformTransactionManager transactionManager
+    ) {
         this.documentMapper = documentMapper;
         this.chunkMapper = chunkMapper;
         this.categoryMapper = categoryMapper;
@@ -106,6 +142,7 @@ public class KbService {
         this.aiClient = aiClient;
         this.objectStorage = objectStorage;
         this.idGenerator = idGenerator;
+        this.transactionManager = transactionManager;
     }
 
     // ---------------------------------------------------------------- 查询
@@ -309,76 +346,145 @@ public class KbService {
 
     // ---------------------------------------------------------------- 写
 
-    /** 手工新建文档：落库后立刻索引正文。 */
-    @Transactional
+    /** 手工新建文档：落库后立刻索引正文（AI HTTP 调用不占用数据库事务与行锁）。 */
     public DocVO create(LoginUser user, String title, Long categoryId, String content, String summary) {
         String tenant = tenantOf(user);
         if (title == null || title.isBlank()) {
             throw new BizException(40001, "请填写文档标题");
         }
-        LocalDateTime now = LocalDateTime.now();
-        KbDocument doc = KbDocument.builder()
-                .id(idGenerator.nextId())
-                .tenantCode(tenant)
-                .docNo(generateDocNo(tenant))
-                .categoryId(categoryId)
-                .title(title.trim())
-                .content(content)
-                .summary(Texts.blankToNull(summary))
-                .sourceType(SOURCE_MANUAL)
-                .status(STATUS_DRAFT)
-                .hitCount(0)
-                .author(user.name())
-                .chunkCount(0)
-                .indexStatus(INDEX_NONE)
-                .createTime(now)
-                .updateTime(now)
-                .creator(String.valueOf(user.userId()))
-                .deleted(false)
-                .build();
-        documentMapper.insert(doc);
-        if (content != null && !content.isBlank()) {
-            indexText(tenant, doc, content);
+        boolean hasContent = content != null && !content.isBlank();
+        KbDocument doc = inTx(() -> {
+            LocalDateTime now = LocalDateTime.now();
+            KbDocument created = KbDocument.builder()
+                    .id(idGenerator.nextId())
+                    .tenantCode(tenant)
+                    .docNo(generateDocNo(tenant))
+                    .categoryId(categoryId)
+                    .title(title.trim())
+                    .content(content)
+                    .summary(Texts.blankToNull(summary))
+                    .sourceType(SOURCE_MANUAL)
+                    .status(STATUS_DRAFT)
+                    .hitCount(0)
+                    .author(user.name())
+                    .chunkCount(0)
+                    .indexStatus(hasContent ? INDEX_RUNNING : INDEX_NONE)
+                    .indexMessage(hasContent ? "正在解析并建立向量索引…" : null)
+                    .createTime(now)
+                    .updateTime(now)
+                    .creator(String.valueOf(user.userId()))
+                    .deleted(false)
+                    .build();
+            documentMapper.insert(created);
+            return created;
+        });
+        if (hasContent) {
+            if (transactionManager == null) {
+                indexText(tenant, doc, content);
+                return toVO(doc);
+            }
+            UUID attemptId = UUID.randomUUID();
+            try {
+                IndexResult result = aiClient.indexText(tenant, doc.getId(), attemptId, content);
+                inTxVoid(() -> {
+                    KbDocument fresh = requireDocForWrite(tenant, doc.getId());
+                    applyIndexResult(tenant, fresh, attemptId, result);
+                });
+            } catch (RuntimeException e) {
+                inNewTx(() -> markFailed(tenant, doc, safeFailMessage(e)));
+                throw e;
+            }
+            return toVO(inTx(() -> requireDoc(tenant, doc.getId())));
         }
         return toVO(doc);
     }
 
-    /** 编辑文档：正文变了就重新索引（切片必须跟着变，否则检索到的是旧内容）。 */
-    @Transactional
+    /** 编辑文档：正文变了就重新索引（已发布文档在后台重索引期间保持原已发布版本完整可读）。 */
     public DocVO update(LoginUser user, long id, String title, Long categoryId, String content, String summary) {
         String tenant = tenantOf(user);
-        KbDocument doc = requireDocForWrite(tenant, id);
-        // 只有"真的传了非空正文、且和库里不一样"才算正文改动。
-        // 改分类/标题这种元信息时，前端会带一个空正文回来（导入型文档的正文在切片里），
-        // 以前会把它当成"正文被清空"去重新索引，于是报"正文为空，没有可索引的内容"。
+        if (transactionManager == null) {
+            KbDocument doc = requireDocForWrite(tenant, id);
+            String newContent = content == null || content.isBlank() ? null : content;
+            boolean contentChanged = newContent != null && !newContent.equals(doc.getContent());
+            KbDocument update = new KbDocument();
+            update.setId(doc.getId());
+            update.setUpdateTime(LocalDateTime.now());
+            update.setEditor(String.valueOf(user.userId()));
+            if (title != null && !title.isBlank()) {
+                update.setTitle(title.trim());
+            }
+            update.setCategoryId(categoryId);
+            if (summary != null) {
+                update.setSummary(Texts.blankToNull(summary));
+            }
+            if (newContent != null) {
+                update.setContent(newContent);
+            }
+            documentMapper.updateById(update);
+            doc.setTitle(update.getTitle() == null ? doc.getTitle() : update.getTitle());
+            doc.setCategoryId(categoryId);
+            doc.setSummary(update.getSummary());
+            if (contentChanged) {
+                indexText(tenant, doc, newContent);
+            }
+            return toVO(requireDoc(tenant, id));
+        }
+
         String newContent = content == null || content.isBlank() ? null : content;
-        boolean contentChanged = newContent != null && !newContent.equals(doc.getContent());
-        KbDocument update = new KbDocument();
-        update.setId(doc.getId());
-        update.setUpdateTime(LocalDateTime.now());
-        update.setEditor(String.valueOf(user.userId()));
-        if (title != null && !title.isBlank()) {
-            update.setTitle(title.trim());
+        record UpdatePrep(KbDocument doc, boolean contentChanged, boolean wasIndexedDone) {}
+        UpdatePrep prep = inTx(() -> {
+            KbDocument doc = requireDocForWrite(tenant, id);
+            boolean contentChanged = newContent != null && !newContent.equals(doc.getContent());
+            boolean wasDone = Integer.valueOf(INDEX_DONE).equals(doc.getIndexStatus());
+            KbDocument update = new KbDocument();
+            update.setId(doc.getId());
+            update.setUpdateTime(LocalDateTime.now());
+            update.setEditor(String.valueOf(user.userId()));
+            if (title != null && !title.isBlank()) {
+                update.setTitle(title.trim());
+            }
+            update.setCategoryId(categoryId);
+            if (summary != null) {
+                update.setSummary(Texts.blankToNull(summary));
+            }
+            // 已索引文档先不覆盖正文或降级状态，待新切片暂存成功后再同一短事务原子切换
+            if (!contentChanged && newContent != null) {
+                update.setContent(newContent);
+            } else if (contentChanged && !wasDone) {
+                update.setContent(newContent);
+                update.setIndexStatus(INDEX_RUNNING);
+                update.setIndexMessage("正在解析并建立向量索引…");
+            }
+            documentMapper.updateById(update);
+            return new UpdatePrep(doc, contentChanged, wasDone);
+        });
+
+        if (prep.contentChanged()) {
+            UUID attemptId = UUID.randomUUID();
+            try {
+                IndexResult result = aiClient.indexText(tenant, prep.doc().getId(), attemptId, newContent);
+                inTxVoid(() -> {
+                    KbDocument fresh = requireDocForWrite(tenant, id);
+                    // applyIndexResult 先保存上一版正文 snapshot，因此先执行激活再落新正文
+                    applyIndexResult(tenant, fresh, attemptId, result);
+                    KbDocument bodyUpdate = new KbDocument();
+                    bodyUpdate.setId(fresh.getId());
+                    bodyUpdate.setContent(newContent);
+                    bodyUpdate.setUpdateTime(LocalDateTime.now());
+                    bodyUpdate.setEditor(String.valueOf(user.userId()));
+                    documentMapper.updateById(bodyUpdate);
+                });
+            } catch (RuntimeException e) {
+                if (!prep.wasIndexedDone()) {
+                    inNewTx(() -> markFailed(tenant, prep.doc(), safeFailMessage(e)));
+                }
+                throw e;
+            }
         }
-        update.setCategoryId(categoryId);
-        if (summary != null) {
-            update.setSummary(Texts.blankToNull(summary));
-        }
-        if (newContent != null) {
-            update.setContent(newContent);
-        }
-        documentMapper.updateById(update);
-        doc.setTitle(update.getTitle() == null ? doc.getTitle() : update.getTitle());
-        doc.setCategoryId(categoryId);
-        doc.setSummary(update.getSummary());
-        if (contentChanged) {
-            indexText(tenant, doc, newContent);
-        }
-        return toVO(requireDoc(tenant, id));
+        return toVO(inTx(() -> requireDoc(tenant, id)));
     }
 
-    /** 上传文件建文档：文件进 RustFS，字节交给 Python 走"解析 → 切块 → 向量化"。 */
-    @Transactional
+    /** 上传文件建文档：文件进 RustFS，字节交给 Python 走"解析 → 切块 → 向量化"（HTTP 不持锁）。 */
     public DocVO upload(LoginUser user, MultipartFile file, Long categoryId, String title) {
         String tenant = tenantOf(user);
         if (file == null || file.isEmpty()) {
@@ -410,79 +516,179 @@ public class KbService {
         } catch (IOException e) {
             throw new BizException(50001, "文件上传到对象存储失败：" + e.getMessage());
         }
-        fileMetaMapper.insert(FileMeta.builder()
-                .id(fileId)
-                .tenantCode(tenant)
-                .fileNo("F" + fileId)
-                .fileName(original)
-                .objectKey(objectKey)
-                .fileSize(file.getSize())
-                .mimeType(mimeType)
-                .bizType(3)
-                .createTime(LocalDateTime.now())
-                .creator(String.valueOf(user.userId()))
-                .deleted(false)
-                .build());
 
-        LocalDateTime now = LocalDateTime.now();
-        KbDocument doc = KbDocument.builder()
-                .id(idGenerator.nextId())
-                .tenantCode(tenant)
-                .docNo(generateDocNo(tenant))
-                .categoryId(categoryId)
-                .title(title == null || title.isBlank() ? original : title.trim())
-                .sourceType(SOURCE_IMPORT)
-                .fileId(fileId)
-                .fileName(original)
-                .fileSize(file.getSize())
-                .status(STATUS_DRAFT)
-                .hitCount(0)
-                .author(user.name())
-                .chunkCount(0)
-                .indexStatus(INDEX_NONE)
-                .createTime(now)
-                .updateTime(now)
-                .creator(String.valueOf(user.userId()))
-                .deleted(false)
-                .build();
-        documentMapper.insert(doc);
+        KbDocument doc = inTx(() -> {
+            LocalDateTime now = LocalDateTime.now();
+            fileMetaMapper.insert(FileMeta.builder()
+                    .id(fileId)
+                    .tenantCode(tenant)
+                    .fileNo("F" + fileId)
+                    .fileName(original)
+                    .objectKey(objectKey)
+                    .fileSize(file.getSize())
+                    .mimeType(mimeType)
+                    .bizType(3)
+                    .createTime(now)
+                    .creator(String.valueOf(user.userId()))
+                    .deleted(false)
+                    .build());
 
-        indexFile(tenant, doc, original, payload);
-        return toVO(requireDoc(tenant, id_of(doc)));
+            KbDocument created = KbDocument.builder()
+                    .id(idGenerator.nextId())
+                    .tenantCode(tenant)
+                    .docNo(generateDocNo(tenant))
+                    .categoryId(categoryId)
+                    .title(title == null || title.isBlank() ? original : title.trim())
+                    .sourceType(SOURCE_IMPORT)
+                    .fileId(fileId)
+                    .fileName(original)
+                    .fileSize(file.getSize())
+                    .status(STATUS_DRAFT)
+                    .hitCount(0)
+                    .author(user.name())
+                    .chunkCount(0)
+                    .indexStatus(INDEX_RUNNING)
+                    .indexMessage("正在解析并建立向量索引…")
+                    .createTime(now)
+                    .updateTime(now)
+                    .creator(String.valueOf(user.userId()))
+                    .deleted(false)
+                    .build();
+            documentMapper.insert(created);
+            return created;
+        });
+
+        if (transactionManager == null) {
+            indexFile(tenant, doc, original, payload);
+            return toVO(requireDoc(tenant, id_of(doc)));
+        }
+        UUID attemptId = UUID.randomUUID();
+        try {
+            IndexResult result = aiClient.indexFile(tenant, doc.getId(), attemptId, original, payload);
+            inTxVoid(() -> {
+                KbDocument fresh = requireDocForWrite(tenant, doc.getId());
+                applyIndexResult(tenant, fresh, attemptId, result);
+            });
+        } catch (RuntimeException e) {
+            inNewTx(() -> markFailed(tenant, doc, safeFailMessage(e)));
+            throw e;
+        }
+        return toVO(inTx(() -> requireDoc(tenant, id_of(doc))));
     }
 
-    /** 重新索引：文件文档回对象存储取原文件，手工文档用当前正文。 */
-    @Transactional
+    /** 重新索引：文件文档回对象存储取原文件，手工文档用当前正文（HTTP/存储 IO 不持锁）。 */
     public DocVO reindex(LoginUser user, long id) {
         String tenant = tenantOf(user);
-        KbDocument doc = requireDocForWrite(tenant, id);
-        // 有手工正文（或用户把导入文档的正文改过）时以正文为准，
-        // 否则重新索引会把改过的内容用原文件覆盖回去
-        if (doc.getContent() != null && !doc.getContent().isBlank()) {
-            indexText(tenant, doc, doc.getContent());
+        if (transactionManager == null) {
+            KbDocument doc = requireDocForWrite(tenant, id);
+            if (doc.getContent() != null && !doc.getContent().isBlank()) {
+                indexText(tenant, doc, doc.getContent());
+                return toVO(requireDoc(tenant, id));
+            }
+            if (doc.getFileId() != null) {
+                FileMeta meta = fileMetaMapper.selectById(doc.getFileId());
+                if (meta == null) {
+                    markFailed(tenant, doc, "原文件记录已丢失，请重新上传");
+                    throw new BizException(40401, "原文件已不存在，请重新上传");
+                }
+                byte[] payload;
+                try (InputStream in = objectStorage.download(meta.getObjectKey())) {
+                    payload = readAll(in);
+                } catch (StorageUnavailableException unavailable) {
+                    markFailed(tenant, doc, unavailable.getMessage());
+                    throw unavailable;
+                } catch (Exception e) {
+                    markFailed(tenant, doc, "从对象存储读取原文件失败：" + e.getMessage());
+                    throw new BizException(50001, "读取原文件失败，请稍后重试");
+                }
+                indexFile(tenant, doc, meta.getFileName(), payload);
+            } else {
+                indexText(tenant, doc, doc.getContent());
+            }
             return toVO(requireDoc(tenant, id));
         }
-        if (doc.getFileId() != null) {
-            FileMeta meta = fileMetaMapper.selectById(doc.getFileId());
-            if (meta == null) {
-                markFailed(tenant, doc, "原文件记录已丢失，请重新上传");
+
+        record ReindexPrep(KbDocument doc, boolean wasDone, boolean useText, String content, FileMeta meta) {}
+        ReindexPrep prep = inTx(() -> {
+            KbDocument doc = requireDocForWrite(tenant, id);
+            boolean wasDone = Integer.valueOf(INDEX_DONE).equals(doc.getIndexStatus());
+            boolean useText = doc.getContent() != null && !doc.getContent().isBlank();
+            FileMeta meta = (!useText && doc.getFileId() != null) ? fileMetaMapper.selectById(doc.getFileId()) : null;
+            if ((useText || doc.getFileId() == null || meta != null) && !wasDone) {
+                markRunning(tenant, doc);
+            }
+            return new ReindexPrep(doc, wasDone, useText, doc.getContent(), meta);
+        });
+
+        UUID attemptId = UUID.randomUUID();
+        if (prep.useText()) {
+            try {
+                IndexResult result = aiClient.indexText(tenant, prep.doc().getId(), attemptId, prep.content());
+                inTxVoid(() -> {
+                    KbDocument fresh = requireDocForWrite(tenant, id);
+                    applyIndexResult(tenant, fresh, attemptId, result);
+                });
+            } catch (RuntimeException e) {
+                if (!prep.wasDone()) {
+                    inNewTx(() -> markFailed(tenant, prep.doc(), safeFailMessage(e)));
+                }
+                throw e;
+            }
+            return toVO(inTx(() -> requireDoc(tenant, id)));
+        }
+
+        if (prep.doc().getFileId() != null) {
+            if (prep.meta() == null) {
+                if (!prep.wasDone()) {
+                    inNewTx(() -> markFailed(tenant, prep.doc(), "原文件记录已丢失，请重新上传"));
+                }
                 throw new BizException(40401, "原文件已不存在，请重新上传");
             }
             byte[] payload;
-            try (InputStream in = objectStorage.download(meta.getObjectKey())) {
+            try (InputStream in = objectStorage.download(prep.meta().getObjectKey())) {
                 payload = readAll(in);
             } catch (StorageUnavailableException unavailable) {
-                markFailed(tenant, doc, unavailable.getMessage());
+                if (!prep.wasDone()) {
+                    inNewTx(() -> markFailed(tenant, prep.doc(), unavailable.getMessage()));
+                }
                 throw unavailable;
             } catch (Exception e) {
-                markFailed(tenant, doc, "从对象存储读取原文件失败：" + e.getMessage());
+                if (!prep.wasDone()) {
+                    inNewTx(() -> markFailed(tenant, prep.doc(), "从对象存储读取原文件失败：" + e.getMessage()));
+                }
                 throw new BizException(50001, "读取原文件失败，请稍后重试");
             }
-            indexFile(tenant, doc, meta.getFileName(), payload);
-        } else {
-            indexText(tenant, doc, doc.getContent());
+            try {
+                IndexResult result = aiClient.indexFile(tenant, prep.doc().getId(), attemptId, prep.meta().getFileName(), payload);
+                inTxVoid(() -> {
+                    KbDocument fresh = requireDocForWrite(tenant, id);
+                    applyIndexResult(tenant, fresh, attemptId, result);
+                });
+            } catch (RuntimeException e) {
+                if (!prep.wasDone()) {
+                    inNewTx(() -> markFailed(tenant, prep.doc(), safeFailMessage(e)));
+                }
+                throw e;
+            }
+            return toVO(inTx(() -> requireDoc(tenant, id)));
         }
-        return toVO(requireDoc(tenant, id));
+
+        try {
+            if (prep.content() == null || prep.content().isBlank()) {
+                throw new BizException(40001, "正文为空，没有可索引的内容");
+            }
+            IndexResult result = aiClient.indexText(tenant, prep.doc().getId(), attemptId, prep.content());
+            inTxVoid(() -> {
+                KbDocument fresh = requireDocForWrite(tenant, id);
+                applyIndexResult(tenant, fresh, attemptId, result);
+            });
+        } catch (RuntimeException e) {
+            if (!prep.wasDone()) {
+                inNewTx(() -> markFailed(tenant, prep.doc(), safeFailMessage(e)));
+            }
+            throw e;
+        }
+        return toVO(inTx(() -> requireDoc(tenant, id)));
     }
 
     /** 发布 / 下线。下线时保留切片（方便再发布），删除文档时才清切片。 */
@@ -629,6 +835,37 @@ public class KbService {
         update.setUpdateTime(LocalDateTime.now());
         documentMapper.updateById(update);
         log.warn("知识文档索引失败 tenant={} docId={} reason={}", tenant, doc.getId(), message);
+    }
+
+    private String safeFailMessage(RuntimeException e) {
+        String msg = e.getMessage();
+        return (msg == null || msg.isBlank()) ? "知识索引失败，请重试" : msg;
+    }
+
+    private <T> T inTx(Supplier<T> work) {
+        if (transactionManager == null) {
+            return work.get();
+        }
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRED);
+        return template.execute(status -> work.get());
+    }
+
+    private void inTxVoid(Runnable work) {
+        inTx(() -> {
+            work.run();
+            return null;
+        });
+    }
+
+    private void inNewTx(Runnable work) {
+        if (transactionManager == null) {
+            work.run();
+            return;
+        }
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        template.executeWithoutResult(status -> work.run());
     }
 
     private KbDocument requireDoc(String tenant, long id) {

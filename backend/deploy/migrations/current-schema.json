@@ -7828,12 +7828,20 @@
             "kb_chunk_pkey": "PRIMARY KEY (id)"
           },
           "indexes": {
+            "idx_kb_chunk_content_trgm": {
+              "definition": "CREATE INDEX idx_kb_chunk_content_trgm ON public.kb_chunk USING gin (content gin_trgm_ops)",
+              "valid": true
+            },
             "idx_kb_chunk_embedding": {
               "definition": "CREATE INDEX idx_kb_chunk_embedding ON public.kb_chunk USING hnsw (embedding vector_cosine_ops) WHERE (embedding IS NOT NULL)",
               "valid": true
             },
             "idx_kb_chunk_tenant_doc": {
               "definition": "CREATE INDEX idx_kb_chunk_tenant_doc ON public.kb_chunk USING btree (tenant_code, doc_id, chunk_no)",
+              "valid": true
+            },
+            "idx_kb_chunk_tenant_embedding_model": {
+              "definition": "CREATE INDEX idx_kb_chunk_tenant_embedding_model ON public.kb_chunk USING btree (tenant_code, embedding_model) WHERE (embedding IS NOT NULL)",
               "valid": true
             },
             "kb_chunk_pkey": {
@@ -15114,6 +15122,10 @@
       {
         "checksum": "d8955904f365cd88de56ddaef3b48e77d1fffab05b5c1c7dee80986ecae21f24",
         "version": "015"
+      },
+      {
+        "checksum": "a1fc20888b15c1ad30e97cb72adb12f4fa9fcfd591e846d5ba2b0efbdcffecca",
+        "version": "016"
       }
     ],
     "ops_db": [

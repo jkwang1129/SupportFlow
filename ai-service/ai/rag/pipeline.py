@@ -254,7 +254,9 @@ def _hybrid_pipeline_search(
     vectors, source = embedding_module.embed_texts(
         [query], tenant_code=tenant_code, trace_id=get_trace_id() or "-"
     )
-    query_vector = vectors[0] if vectors else None
+    vector_degraded = source == "local-hash"
+    query_vector = None if vector_degraded else (vectors[0] if vectors else None)
+    model_filter = source if source and source != "none" else None
 
     if search_mode == "hybrid_rerank":
         candidates = store.hybrid_search(
@@ -266,6 +268,7 @@ def _hybrid_pipeline_search(
             rrf_k=rrf_k,
             doc_ids=doc_ids,
             published_only=published_only,
+            embedding_model=model_filter,
         )
         reranked = reranker.rerank_candidates(
             query,
@@ -288,6 +291,7 @@ def _hybrid_pipeline_search(
             "query": query,
             "results": results,
             "vector_source": source,
+            "vector_degraded": vector_degraded,
             "mode": "hybrid_rerank",
             "rerank_mode": reranked.get("rerank_mode"),
             "rerank_usage": reranked.get("usage"),
@@ -302,6 +306,7 @@ def _hybrid_pipeline_search(
         rrf_k=rrf_k,
         doc_ids=doc_ids,
         published_only=published_only,
+        embedding_model=model_filter,
     )
     logger.info(
         "知识库混合检索 trace=%s tenant=%s queryChars=%d 命中=%d 模式=hybrid 向量来源=%s",
@@ -315,6 +320,7 @@ def _hybrid_pipeline_search(
         "query": query,
         "results": results,
         "vector_source": source,
+        "vector_degraded": vector_degraded,
         "mode": "hybrid",
     }
 
@@ -359,7 +365,8 @@ def _builtin_search(
         mode = "keyword-local-vector"
     elif vectors and vectors[0] and any(value != 0 for value in vectors[0]):
         results = store.search(tenant_code, vectors[0], top_k=top_k,
-                               doc_ids=doc_ids, published_only=published_only)
+                               doc_ids=doc_ids, published_only=published_only,
+                               embedding_model=source)
 
     if not results:
         results = store.keyword_search(tenant_code, query, top_k=top_k,

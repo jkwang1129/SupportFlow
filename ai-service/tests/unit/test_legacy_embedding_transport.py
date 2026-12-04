@@ -174,7 +174,7 @@ def test_signed_search_uses_bounded_embedding_and_preserves_scope(engine, status
     observations = []
 
     def record(mode):
-        def search(tenant, query_or_vector, *, doc_ids, top_k, published_only):
+        def search(tenant, query_or_vector, *, doc_ids, top_k, published_only, **_kwargs):
             observations.append((mode, tenant, doc_ids, top_k, published_only, get_trace_id()))
             return [{"doc_id": 101, "content": "test evidence", "score": 1.0}]
         return search

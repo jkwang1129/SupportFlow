@@ -242,23 +242,50 @@ def _vector_quality(tenant_code: str, *, include_document_ids: bool = False) -> 
         return {"chunkVectorModels": [], "vectorQualityHint": "读取切片向量来源失败"}
     models = [{"model": row["model"], "chunks": int(row["chunks"])} for row in rows]
     degraded = [item for item in models if item["model"] in fallback]
+    active_model = (
+        f"{settings.embedding_provider}:{settings.embedding_model}"
+        if settings.embedding_key() and settings.embedding_provider != "local"
+        else None
+    )
+    stale_models = [
+        item for item in models
+        if active_model and item["model"] not in ("local-hash", "null", active_model)
+    ]
     # 具体是哪些文档用了兜底向量：客户服务侧据此只重建这几份，不用整库重跑
     fallback_docs: list[str] = []
-    if degraded and include_document_ids:
+    stale_docs: list[str] = []
+    if (degraded or stale_models) and include_document_ids:
         try:
             with store.tenant_connection(tenant_code) as conn:
-                fallback_docs = [
-                    str(row["doc_id"])
-                    for row in conn.execute(
-                        """
-                        SELECT DISTINCT doc_id
-                          FROM kb_chunk
-                         WHERE tenant_code = %s AND embedding_model = 'local-hash'
-                         ORDER BY doc_id
-                        """,
-                        (tenant_code,),
-                    ).fetchall()
-                ]
+                if degraded:
+                    fallback_docs = [
+                        str(row["doc_id"])
+                        for row in conn.execute(
+                            """
+                            SELECT DISTINCT doc_id
+                              FROM kb_chunk
+                             WHERE tenant_code = %s AND embedding_model = 'local-hash'
+                             ORDER BY doc_id
+                            """,
+                            (tenant_code,),
+                        ).fetchall()
+                    ]
+                if stale_models and active_model:
+                    stale_docs = [
+                        str(row["doc_id"])
+                        for row in conn.execute(
+                            """
+                            SELECT DISTINCT doc_id
+                              FROM kb_chunk
+                             WHERE tenant_code = %s
+                               AND embedding_model IS NOT NULL
+                               AND embedding_model <> 'local-hash'
+                               AND embedding_model <> %s
+                             ORDER BY doc_id
+                            """,
+                            (tenant_code, active_model),
+                        ).fetchall()
+                    ]
         except Exception as exc:  # noqa: BLE001
             logger.warning("统计兜底向量文档失败 code=KB_REPAIR_DIAGNOSTIC_FAILED errorType=%s", type(exc).__name__)
     if degraded:
@@ -266,13 +293,17 @@ def _vector_quality(tenant_code: str, *, include_document_ids: bool = False) -> 
                 "（没有语义，检索会退化成关键词匹配）。"
                 "修好向量密钥（SUPPORTFLOW_AI_QWEN_API_KEY 或 SUPPORTFLOW_AI_EMBEDDING_API_KEY）后，"
                 "到「知识库」把这些文档重新索引一遍。")
+    elif stale_models:
+        hint = (f"有 {sum(item['chunks'] for item in stale_models)} 个切片使用了历史向量模型（{stale_models[0]['model']}），"
+                f"与当前模型 {active_model} 空间隔离，建议重新索引这些文档。")
     elif models:
         hint = "切片都是真实向量，语义检索可用"
     else:
         hint = "知识库里还没有切片，先上传文档"
     return {
         "chunkVectorModels": models,
-        **({"fallbackDocIds": fallback_docs} if include_document_ids else {}),
+        "staleEmbeddingModels": stale_models,
+        **({"fallbackDocIds": fallback_docs, "staleEmbeddingDocIds": stale_docs} if include_document_ids else {}),
         "embeddingKeyConfigured": bool(settings.embedding_key()),
         "embeddingModel": settings.embedding_model,
         "vectorQualityHint": hint,

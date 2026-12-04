@@ -204,7 +204,7 @@ def test_pipeline_and_retriever_support_hybrid_and_hybrid_rerank_modes(monkeypat
     monkeypatch.setattr(pipeline, "get_settings", lambda: settings)
     monkeypatch.setattr(reranker, "get_settings", lambda: settings)
     monkeypatch.setattr(llama_engine, "available", lambda: False)
-    monkeypatch.setattr(pipeline.embedding_module, "embed_texts", lambda texts, **_kw: ([[0.4] * 8], "local-hash"))
+    monkeypatch.setattr(pipeline.embedding_module, "embed_texts", lambda texts, **_kw: ([[0.4] * 8], "qwen:text-embedding-v3"))
     monkeypatch.setattr(
         store,
         "search",

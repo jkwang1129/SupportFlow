@@ -197,7 +197,7 @@ def main():
             with psycopg.connect(dsn(database), autocommit=True) as connection:
                 applied = []
                 if database == 'customer_db':
-                    assert plan[-1].version == '015'
+                    assert plan[-1].version == '016'
                     applied = run_plan(connection, plan[:6])["applied"]
                     read = existing_runtime_source(connection)
                     before = read()
@@ -401,7 +401,7 @@ def main():
                         "has_table_privilege('supportflow_customer_tenant','agent_outbox_operator_audit','UPDATE,DELETE,TRUNCATE')"
                     ).fetchone() == (True, True, False)
                     print('013 -> 014 added HELD lifecycle fields and append-only outbox operator audit table', flush=True)
-                    upgrade015 = run_plan(connection, plan)
+                    upgrade015 = run_plan(connection, plan[:15])
                     assert upgrade015['applied'] == ['015'] and read_ticket() == before_ticket
                     assert connection.execute('SELECT count(*) FROM billing_usage_event').fetchone() == (0,)
                     assert connection.execute(
@@ -412,6 +412,15 @@ def main():
                         "SELECT count(*) FROM pg_constraint WHERE conrelid='public.billing_usage_outbox'::regclass AND conname='billing_usage_outbox_tenant_code_key'"
                     ).fetchone() == (0,)
                     print('014 -> 015 added durable billing_usage_event and multi-batch billing_usage_outbox', flush=True)
+                    upgrade016 = run_plan(connection, plan)
+                    assert upgrade016['applied'] == ['016'] and read_kb() == (
+                        before_kb[0] + ('official',), before_kb[1]
+                    ) and read_ticket() == before_ticket
+                    assert connection.execute(
+                        "SELECT to_regclass('public.idx_kb_chunk_tenant_embedding_model') IS NOT NULL,"
+                        "to_regclass('public.idx_kb_chunk_content_trgm') IS NOT NULL"
+                    ).fetchone() == (True, True)
+                    print('015 -> 016 added kb vector-space and trigram search indexes', flush=True)
                 if database == 'billing_db':
                     assert [m.version for m in plan] == ['001', '002']
                     assert connection.execute(
