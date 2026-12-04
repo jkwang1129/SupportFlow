@@ -23,16 +23,16 @@ from typing import Any
 from uuid import uuid4
 
 import psycopg
-from psycopg import sql
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
 from ai.core.circuit_breaker import CircuitBreaker, CircuitBreakerOpenError, CircuitState
 from ai.core.telemetry import get_span_recorder, start_span
 from ai.runtime.approvals import TicketApprovals
 from ai.runtime.store import RuntimeStore
-from ai.runtime.ticket_creation import arguments_hash
 from ai.runtime.types import Limits, LostLease, RunInput
 from ai.runtime.worker import PermanentFailure, RuntimeWorker, TransientFailure
+from isolated_postgres import disposable_postgres
 from migration_engine import load_plan, run_plan
 from rag_quality_dataset import canonical_digest, reject_duplicate_keys
 
@@ -247,7 +247,7 @@ def _run_fault_case(
 ) -> dict[str, Any]:
     scenario = case["scenario"]
     store = store if store is not None else _InMemoryDurableStore()
-    tenant = "FAULT_A"
+    tenant = case["case_id"].replace("-", "_") if use_pg else "FAULT_A"
     event_id = uuid4()
     run_input = RunInput(
         tenant=tenant,
@@ -438,7 +438,7 @@ def _run_fault_case(
 
                 w1 = RuntimeWorker(store, {"runtime-v1": hitl_pg_handler}, "worker-before-restart", lease_seconds=60)
                 paused = w1.run_once(tenant)
-                assert paused["state"] == "WAITING_APPROVAL"
+                assert paused is not None and paused["state"] == "WAITING_APPROVAL", f"Expected WAITING_APPROVAL, got {paused}"
                 ap_row = approvals.get(tenant, run["run_id"])
                 assert ap_row is not None
                 approvals.decide(tenant, run["run_id"], ap_row["approval_id"], "operator-fault-1", approve=True)
@@ -530,55 +530,40 @@ def _run_fault_case(
 
 
 def _run_suite_postgres(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    name = "supportflow-fault-pg-" + secrets.token_hex(6)
-    admin_password = secrets.token_hex(24)
-    runtime_password = secrets.token_hex(24)
-    db_init_sql = ROOT / "backend/deploy/db-init/db-init.sql"
-    subprocess.run(
-        [
-            "docker", "run", "--rm", "-d", "--name", name,
-            "-e", "POSTGRES_USER=supportflow",
-            "-e", "POSTGRES_PASSWORD",
-            "-p", "127.0.0.1::5432",
-            "--mount", f"type=bind,src={db_init_sql},dst=/docker-entrypoint-initdb.d/10-init.sql,readonly",
-            "pgvector/pgvector:pg17",
-        ],
-        env={**os.environ, "POSTGRES_PASSWORD": admin_password},
-        check=True,
-        stdout=subprocess.DEVNULL,
-    )
-    try:
-        address = subprocess.check_output(["docker", "port", name, "5432/tcp"], text=True).strip().splitlines()[0]
-        admin_dsn = f"postgresql://supportflow:{admin_password}@{address}/ai_db"
-        runtime_dsn = f"postgresql://fault_suite_runtime:{runtime_password}@{address}/ai_db"
-        for _ in range(90):
-            try:
-                with psycopg.connect(admin_dsn, connect_timeout=2) as conn:
-                    conn.execute("SELECT 1")
-                break
-            except psycopg.Error:
-                time.sleep(1)
-        else:
-            raise RuntimeError("Disposable PG17 ai_db did not initialize within 90s")
+    with disposable_postgres() as (connect, environment):
+        for database, plan in load_plan().items():
+            with connect(database) as conn:
+                run_plan(conn, plan)
+        passwords = {
+            name: secrets.token_hex(24)
+            for name in ("USER", "TENANT", "CUSTOMER", "BILLING", "OPS", "AI", "KB", "CUSTOMER_PLATFORM")
+        }
+        provision_env = {
+            **os.environ,
+            **environment,
+            "PGPASSWORD": environment["SUPPORTFLOW_DB_PASSWORD"],
+            **{f"SUPPORTFLOW_{name}_DB_PASSWORD": value for name, value in passwords.items()},
+        }
+        command = ["docker", "exec", "-i", "-e", "PGPASSWORD"]
+        for name in passwords:
+            command += ["-e", f"SUPPORTFLOW_{name}_DB_PASSWORD"]
+        command += [
+            environment["SUPPORTFLOW_TEST_PG_CONTAINER"],
+            "psql", "-h", "127.0.0.1", "-U", "supportflow", "-d", "postgres", "-wXq", "-v", "ON_ERROR_STOP=1",
+        ]
+        provisioning = (ROOT / "backend/deploy/db-init/40-runtime-roles.sql").read_text(encoding="utf-8")
+        subprocess.run(command, env=provision_env, input=provisioning, text=True, check=True, stdout=subprocess.DEVNULL)
 
-        with psycopg.connect(admin_dsn, autocommit=True) as conn:
-            run_plan(conn, load_plan()["ai_db"])
-            conn.execute(
-                sql.SQL("CREATE ROLE fault_suite_runtime LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
-                    sql.Literal(runtime_password)
-                )
-            )
-            conn.execute(
-                "GRANT CONNECT ON DATABASE ai_db TO fault_suite_runtime; "
-                "GRANT USAGE ON SCHEMA public TO fault_suite_runtime; "
-                "GRANT supportflow_agent_runtime TO fault_suite_runtime;"
-            )
-
+        runtime_dsn = make_conninfo(
+            host="127.0.0.1",
+            port=environment["SUPPORTFLOW_DB_PORT"],
+            dbname="ai_db",
+            user="supportflow_ai",
+            password=passwords["AI"],
+        )
         store = RuntimeStore(lambda: psycopg.connect(runtime_dsn, row_factory=dict_row))
         approvals = TicketApprovals(store)
         return [_run_fault_case(case, store=store, approvals=approvals, use_pg=True) for case in cases]
-    finally:
-        subprocess.run(["docker", "rm", "--force", "--volumes", name], check=False, stdout=subprocess.DEVNULL)
 
 
 def run_suite(*, use_postgres: bool = False) -> dict[str, Any]:
