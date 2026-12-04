@@ -103,8 +103,16 @@ public final class AgentTicketCreations {
     private void appendNotice(AgentTicketArguments args,Source source,String ticketNo){
         if (sessions==null || ticketNo==null || !ticketNo.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,63}")) throw conflict();
         String text="工单已创建，编号："+ticketNo;
-        var saved=sessions.appendMessage(args.tenant(),source.no(),SessionService.SENDER_SYSTEM,null,
-                5,text,SessionService.VISIBLE_ALL,"agent-ticket-notice:"+args.runId());
+        io.supportflow.customer.dto.session.MessageVO saved;
+        try {
+            saved = sessions.appendMessage(args.tenant(), source.no(), SessionService.SENDER_SYSTEM, null,
+                    5, text, SessionService.VISIBLE_ALL, "agent-ticket-notice:" + args.runId());
+        } catch (BizException ex) {
+            if (ex.getCode() == 40901 || (ex.getCode() == 40301 && "无权复用该客户端消息号".equals(ex.getMessage()))) {
+                throw conflict();
+            }
+            throw ex;
+        }
         if (!text.equals(saved.content()) || !Integer.valueOf(SessionService.SENDER_SYSTEM).equals(saved.senderType())
                 || saved.senderId()!=null || !Integer.valueOf(5).equals(saved.msgType())
                 || !Integer.valueOf(SessionService.VISIBLE_ALL).equals(saved.visibleTo())

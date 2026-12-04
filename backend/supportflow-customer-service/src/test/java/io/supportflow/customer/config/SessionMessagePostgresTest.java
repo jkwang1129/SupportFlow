@@ -125,6 +125,41 @@ class SessionMessagePostgresTest extends SessionPostgresFixture {
         assertFacts(2, 2);
     }
 
+    @Test
+    void idempotentKeyCannotBeReusedByDifferentSenderOrWithMismatchedPayload() {
+        // Agent creates an internal note (senderType=2, senderId=101, visibleTo=2)
+        var note = scoped(() -> transaction.execute(status -> service.appendMessage(
+                "TENANT_A", sessionNo, 2, 101L, 1, "secret internal note", 2, "note-key-1")));
+        assertEquals(2, note.visibleTo());
+
+        // Same agent retrying identical note returns the existing note
+        var retry = scoped(() -> transaction.execute(status -> service.appendMessage(
+                "TENANT_A", sessionNo, 2, 101L, 1, "secret internal note", 2, "note-key-1")));
+        assertEquals(note.msgId(), retry.msgId());
+
+        // Visitor attempting to reuse agent's clientMsgNo must be rejected (40301) without exposing the note
+        var crossRole = assertThrows(BizException.class, () -> scoped(() -> transaction.execute(status ->
+                service.appendMessage("TENANT_A", sessionNo, 1, null, 1, "probe", 1, "note-key-1"))));
+        assertEquals(40301, crossRole.getCode());
+        assertFalse(crossRole.getMessage().contains("secret internal note"));
+
+        // Different agent id reusing same clientMsgNo is also rejected (40301)
+        var otherAgent = assertThrows(BizException.class, () -> scoped(() -> transaction.execute(status ->
+                service.appendMessage("TENANT_A", sessionNo, 2, 202L, 1, "secret internal note", 2, "note-key-1"))));
+        assertEquals(40301, otherAgent.getCode());
+
+        // Same agent reusing same key with different content, visibility, or msgType is rejected (40901)
+        var changedContent = assertThrows(BizException.class, () -> scoped(() -> transaction.execute(status ->
+                service.appendMessage("TENANT_A", sessionNo, 2, 101L, 1, "modified text", 2, "note-key-1"))));
+        assertEquals(40901, changedContent.getCode());
+
+        var changedVisibility = assertThrows(BizException.class, () -> scoped(() -> transaction.execute(status ->
+                service.appendMessage("TENANT_A", sessionNo, 2, 101L, 1, "secret internal note", 1, "note-key-1"))));
+        assertEquals(40901, changedVisibility.getCode());
+
+        assertFacts(1, 1);
+    }
+
     private MessageVO append(String clientId) {
         return scoped(() -> transaction.execute(status -> service.appendMessage(
                 "TENANT_A", sessionNo, 1, null, 1, "synthetic", 1, clientId)));

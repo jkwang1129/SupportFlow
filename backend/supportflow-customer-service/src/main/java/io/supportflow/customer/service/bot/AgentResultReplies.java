@@ -68,8 +68,16 @@ public final class AgentResultReplies {
         var snapshot = snapshots.read(reply.tenant(), reply.eventId(), reply.runId());
         if (!snapshot.snapshotId().equals(reply.snapshotId())) throw conflict();
         validNow(permit);
-        var saved = sessions.appendMessage(reply.tenant(), session.getFirst().no(), SessionService.SENDER_BOT, null,
-                1, reply.content(), SessionService.VISIBLE_ALL, "agent-run:" + reply.runId());
+        io.supportflow.customer.dto.session.MessageVO saved;
+        try {
+            saved = sessions.appendMessage(reply.tenant(), session.getFirst().no(), SessionService.SENDER_BOT, null,
+                    1, reply.content(), SessionService.VISIBLE_ALL, "agent-run:" + reply.runId());
+        } catch (BizException ex) {
+            if (ex.getCode() == 40901 || (ex.getCode() == 40301 && "无权复用该客户端消息号".equals(ex.getMessage()))) {
+                throw conflict();
+            }
+            throw ex;
+        }
         // Client message keys may have been supplied by another caller. Never
         // acknowledge an existing row with a different role, target or content.
         if (!reply.content().equals(saved.content()) || !Integer.valueOf(SessionService.SENDER_BOT).equals(saved.senderType())

@@ -1,6 +1,7 @@
 package io.supportflow.user.service;
 
 import io.supportflow.common.exception.BizException;
+import io.supportflow.common.logging.LogSanitizer;
 import io.supportflow.common.util.Texts;
 import jakarta.mail.Authenticator;
 import jakarta.mail.Message;
@@ -75,7 +76,8 @@ public class MemberMailService {
             LocalDateTime expireTime
     ) {
         if (!enabled) {
-            log.info("邮件服务未启用，跳过发送邀请邮件 to={}, inviteCode={}；如需发信请配置 MAIL_HOST/MAIL_USERNAME/MAIL_PASSWORD 后重启 user-service", to, inviteCode);
+            log.info("邮件服务未启用，跳过发送邀请邮件 to={}, inviteDigest={}；如需发信请配置 MAIL_HOST/MAIL_USERNAME/MAIL_PASSWORD 后重启 user-service",
+                    Texts.maskEmail(to), LogSanitizer.digestPrefix(inviteCode));
             return false;
         }
         if (to == null || to.isBlank()) {
@@ -114,10 +116,12 @@ public class MemberMailService {
             message.setSubject(subject, "UTF-8");
             message.setContent(html, "text/html;charset=UTF-8");
             Transport.send(message);
-            log.info("成员邀请邮件发送成功 to={}, inviteCode={}", to, inviteCode);
+            log.info("成员邀请邮件发送成功 to={}, inviteDigest={}",
+                    Texts.maskEmail(to), LogSanitizer.digestPrefix(inviteCode));
             return true;
         } catch (MessagingException | UnsupportedEncodingException e) {
-            log.error("成员邀请邮件发送失败 to={}, inviteCode={}", to, inviteCode, e);
+            log.error("成员邀请邮件发送失败 to={}, inviteDigest={} errorType={}",
+                    Texts.maskEmail(to), LogSanitizer.digestPrefix(inviteCode), e.getClass().getSimpleName());
             throw new BizException(50002, "邀请邮件发送失败，请检查 SMTP 配置后重试");
         }
     }
@@ -127,7 +131,7 @@ public class MemberMailService {
      */
     public boolean sendPasswordResetEmail(String to, String code) {
         if (!enabled) {
-            log.info("邮件服务未启用，跳过发送重置密码邮件 to={}", to);
+            log.info("邮件服务未启用，跳过发送重置密码邮件 to={}", Texts.maskEmail(to));
             return false;
         }
         if (to == null || to.isBlank()) {

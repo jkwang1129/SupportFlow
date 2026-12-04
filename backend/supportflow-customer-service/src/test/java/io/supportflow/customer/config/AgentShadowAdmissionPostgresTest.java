@@ -1,5 +1,6 @@
 package io.supportflow.customer.config;
 
+import io.supportflow.common.exception.BizException;
 import io.supportflow.customer.dto.session.MessageVO;
 import io.supportflow.customer.event.SessionMessageEvent;
 import io.supportflow.customer.service.bot.AgentDispatchSchedule;
@@ -61,7 +62,9 @@ class AgentShadowAdmissionPostgresTest extends SessionPostgresFixture {
         assertEquals(sessionNo, event.sessionNo());
         assertEquals(Long.parseLong(original.msgId()), event.messageId());
         assertEquals("runtime-v1", event.runtimeVersion());
-        assertEquals(original.msgId(), append(1, 1, 1, "synthetic duplicate body", "shadow-repeat").msgId());
+        assertEquals(original.msgId(), append(1, 1, 1, "synthetic visitor text", "shadow-repeat").msgId());
+        assertEquals(40901, assertThrows(BizException.class,
+                () -> append(1, 1, 1, "synthetic duplicate body", "shadow-repeat")).getCode());
         assertEquals(event, registered(original));
         assertEquals(1, committedEvents.get());
     }

@@ -111,11 +111,12 @@ public class MailOutboundSender {
                 transport.connect(smtp.host(), smtp.port(), smtp.username(), smtp.password());
                 transport.sendMessage(message, message.getAllRecipients());
             }
-            log.info("邮件已发送 to={} subject={} sessionNo={}", mask(to), subject, sessionNo);
+            log.info("邮件已发送 to={} subjectChars={} sessionNo={}",
+                    mask(to), subject == null ? 0 : subject.length(), sessionNo);
             return true;
         } catch (Exception e) {
             // 发信失败不改业务状态：消息已经落库、坐席那边也看得到，运营可以手工补一封
-            log.warn("邮件发送失败 to={} subject={} error={}", mask(to), subject, e.getMessage());
+            log.warn("邮件发送失败 to={} sessionNo={} error={}", mask(to), sessionNo, e.getMessage());
             return false;
         }
     }

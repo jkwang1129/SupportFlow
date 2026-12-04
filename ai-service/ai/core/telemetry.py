@@ -61,8 +61,15 @@ _SAFE_NUMERIC_TOKEN_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 _BEARER_VALUE_RE = re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._\-+/=]{6,}")
+_JWT_VALUE_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}\b")
+_SUPPORTFLOW_AUTH_RE = re.compile(
+    r"(?i)(X-SupportFlow-(?:Internal|AI|Customer|Usage)-Auth\s*[:=]\s*)([^\s\"']+)"
+)
 _API_KEY_VALUE_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
 _CN_PHONE_RE = re.compile(r"(?<!\d)(\+?86[-\s]?)?(1[3-9]\d)\d{4}(\d{4})(?!\d)")
+_CN_ID_RE = re.compile(r"(?<!\d)(\d{6})\d{8}(\d{3}[0-9Xx])(?!\d)")
+_CARD_RE = re.compile(r"(?<!\d)(\d{4})\d{8,11}(\d{4})(?!\d)")
+_EMAIL_RE = re.compile(r"\b([A-Za-z0-9._%+-]{1,64})@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 
 _OTEL_KIND_MAP: dict[str, OTelSpanKind] = {
     "INTERNAL": OTelSpanKind.INTERNAL,
@@ -137,13 +144,21 @@ def format_traceparent(trace_id: str, span_id: str, *, sampled: bool = True) -> 
 
 
 def mask_pii_text(text: str) -> str:
-    """Mask raw phone numbers and inline bearer/API credentials inside string values."""
+    """Mask raw phone numbers, emails, IDs, cards, JWTs, and bearer/API credentials inside string values."""
     if not text:
         return text
     masked = _BEARER_VALUE_RE.sub(r"\1 [REDACTED]", text)
+    masked = _SUPPORTFLOW_AUTH_RE.sub(r"\1[REDACTED]", masked)
+    masked = _JWT_VALUE_RE.sub("[REDACTED_JWT]", masked)
     masked = _API_KEY_VALUE_RE.sub(REDACTED_VALUE, masked)
+    masked = _CN_ID_RE.sub(r"\1********\2", masked)
+    masked = _CARD_RE.sub(r"\1********\2", masked)
     masked = _CN_PHONE_RE.sub(
         lambda m: f"{m.group(1) or ''}{m.group(2)}****{m.group(3)}",
+        masked,
+    )
+    masked = _EMAIL_RE.sub(
+        lambda m: f"{(m.group(1)[:2] if len(m.group(1)) > 2 else m.group(1)[:1])}***@{m.group(2)}",
         masked,
     )
     return masked

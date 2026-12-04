@@ -1,5 +1,6 @@
 package io.supportflow.realtime.ws;
 
+import io.supportflow.common.logging.LogSanitizer;
 import io.supportflow.realtime.security.RealtimePrincipal;
 import io.supportflow.realtime.security.RealtimeTokenParser;
 import org.slf4j.Logger;
@@ -58,19 +59,19 @@ public class AuthHandshakeInterceptor implements HandshakeInterceptor {
             attributes.put(PRINCIPAL_KEY, principal);
             return true;
         } catch (Exception e) {
-            warnOnce(token, request.getURI().toString(), e.getMessage());
+            warnOnce(token, LogSanitizer.stripQuery(request.getURI()), e.getMessage());
             response.setStatusCode(HttpStatus.UNAUTHORIZED);
             return false;
         }
     }
 
     /** 同一个令牌限流告警：第一次说清楚，之后不再刷屏。 */
-    private void warnOnce(String token, String uri, String reason) {
+    private void warnOnce(String token, String path, String reason) {
         String fingerprint = fingerprint(token);
         long now = System.currentTimeMillis();
         Long last = warnedAt.get(fingerprint);
         if (last != null && now - last < WARN_INTERVAL_MILLIS) {
-            log.debug("长连接鉴权失败（已限流） token={} uri={} reason={}", fingerprint, uri, reason);
+            log.debug("长连接鉴权失败（已限流） token={} path={} reason={}", fingerprint, path, reason);
             return;
         }
         warnedAt.put(fingerprint, now);
@@ -78,10 +79,10 @@ public class AuthHandshakeInterceptor implements HandshakeInterceptor {
         if (warnedAt.size() > 500) {
             warnedAt.entrySet().removeIf(entry -> now - entry.getValue() > WARN_INTERVAL_MILLIS);
         }
-        log.warn("长连接鉴权失败 uri={} reason={} token={}\n"
+        log.warn("长连接鉴权失败 path={} reason={} token={}\n"
                         + "  → 令牌无效或已过期。坐席端会在连续失败几次后确认登录态，"
                         + "确认过期就提示重新登录；同一条令牌 5 分钟内不再重复告警。",
-                uri, reason, fingerprint);
+                path, reason, fingerprint);
     }
 
     /**

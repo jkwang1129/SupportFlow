@@ -1,6 +1,7 @@
 package io.supportflow.customer.nativechannel;
 
 import io.supportflow.common.exception.BizException;
+import io.supportflow.common.util.Texts;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
@@ -63,7 +64,7 @@ public class NativeOutboundClient {
         payload.put("bizType", "customer-service");
         try {
             String response = transport.post(webhook, signedHeaders(secret, payload.toString()), payload.toString());
-            log.info("App 推送已发出 userId={} 响应={}", userId, preview(response));
+            log.info("App 推送已发出 userId={} responseChars={}", userId, response == null ? 0 : response.length());
             return true;
         } catch (Exception e) {
             log.warn("App 推送失败 userId={} error={}", userId, e.getMessage());
@@ -75,7 +76,7 @@ public class NativeOutboundClient {
     public boolean sendMail(String webhook, String secret, String to, String subject, String text,
                             String inReplyTo) {
         if (webhook == null || webhook.isBlank()) {
-            log.debug("邮件渠道没配发信地址，跳过发信 to={}", to);
+            log.debug("邮件渠道没配发信地址，跳过发信 to={}", Texts.maskEmail(to));
             return false;
         }
         ObjectNode payload = mapper.createObjectNode();
@@ -88,10 +89,11 @@ public class NativeOutboundClient {
         }
         try {
             String response = transport.post(webhook, signedHeaders(secret, payload.toString()), payload.toString());
-            log.info("邮件已交给网关投递 to={} 主题={} 响应={}", to, subject, preview(response));
+            log.info("邮件已交给网关投递 to={} subjectChars={} responseChars={}",
+                    Texts.maskEmail(to), subject == null ? 0 : subject.length(), response == null ? 0 : response.length());
             return true;
         } catch (Exception e) {
-            log.warn("邮件发送失败 to={} error={}", to, e.getMessage());
+            log.warn("邮件发送失败 to={} error={}", Texts.maskEmail(to), e.getMessage());
             return false;
         }
     }

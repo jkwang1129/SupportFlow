@@ -412,7 +412,12 @@ export class RealtimeClient {
 
   private nextClientMsgNo(): string {
     this.seq += 1
-    return `${Date.now()}-${this.seq}`
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+      return globalThis.crypto.randomUUID()
+    }
+    const bytes = new Uint8Array(16)
+    globalThis.crypto.getRandomValues(bytes)
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
   }
 
   private setState(state: RealtimeState): void {

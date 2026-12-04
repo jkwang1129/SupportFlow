@@ -2,9 +2,11 @@ package io.supportflow.customer.service.session;
 
 import io.supportflow.common.context.TenantContext;
 
+import io.supportflow.common.auth.InternalServiceAuth;
 import io.supportflow.common.auth.LoginUser;
 import io.supportflow.common.exception.BizException;
 import io.supportflow.common.id.SnowflakeIdGenerator;
+import io.supportflow.common.logging.LogSanitizer;
 import io.supportflow.common.web.RequestUtils;
 import io.supportflow.customer.dto.bot.BotProfile;
 import io.supportflow.customer.dto.bot.VisionResult;
@@ -57,6 +59,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
@@ -68,6 +71,7 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -502,7 +506,8 @@ public class SessionService {
             SessionMessage existing = sessionMessageMapper.selectByClientMsgNo(
                     tenantCode, session.getId(), normalizedClientMsgNo);
             if (existing != null) {
-                log.info("消息重复投递，直接复用已落库的消息 tenant={} sessionNo={} clientMsgNo={} msgNo={}",
+                verifyIdempotentReuse(existing, senderType, senderId, msgType, content, visibleTo);
+                log.info("消息重复投递，复用已落库的消息 tenant={} sessionNo={} clientMsgNo={} msgNo={}",
                         tenantCode, sessionNo, normalizedClientMsgNo, existing.getMsgNo());
                 return toMessageVO(existing);
             }
@@ -519,7 +524,10 @@ public class SessionService {
         if (normalizedClientMsgNo != null) {
             SessionMessage existing = sessionMessageMapper.selectByClientMsgNo(
                     tenantCode, session.getId(), normalizedClientMsgNo);
-            if (existing != null) return toMessageVO(existing);
+            if (existing != null) {
+                verifyIdempotentReuse(existing, senderType, senderId, msgType, content, visibleTo);
+                return toMessageVO(existing);
+            }
         }
         SessionMessage message = buildMessage(
                 tenantCode, session.getId(), senderType, senderId, msgType, content, visibleTo);
@@ -539,11 +547,11 @@ public class SessionService {
         // 有这条 seq，说明消息进了库，问题在推送；没有，说明请求压根没到这一层
         // （那就去实时网关看"收到上行消息"有没有打出来）。
         log.info("消息落库 tenant={} sessionNo={} seq={} msgNo={} senderType={} 可见范围={} "
-                        + "客户端消息号={} 长度={} 内容={}",
+                        + "客户端消息号={} 长度={} digest={}",
                 tenantCode, sessionNo, message.getSeq(), message.getMsgNo(), senderType,
                 visibleTo, normalizedClientMsgNo,
                 message.getContent() == null ? 0 : message.getContent().length(),
-                preview(message.getContent()));
+                LogSanitizer.digestPrefix(message.getContent()));
         // 计费口径：落库成功才算一条消息（并发重发被唯一索引挡掉的那条在上面已经返回，不重复计）
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
@@ -1747,5 +1755,31 @@ public class SessionService {
             return timestamp.toLocalDateTime();
         }
         return LocalDateTime.parse(String.valueOf(value).replace(' ', 'T'));
+    }
+
+    private static void verifyIdempotentReuse(
+            SessionMessage existing,
+            int senderType,
+            Long senderId,
+            int msgType,
+            String content,
+            int visibleTo
+    ) {
+        if (!Integer.valueOf(senderType).equals(existing.getSenderType())
+                || !Objects.equals(existing.getSenderId(), senderId)) {
+            throw new BizException(40301, "无权复用该客户端消息号");
+        }
+        int existingVisible = existing.getVisibleTo() == null ? VISIBLE_ALL : existing.getVisibleTo();
+        String existingDigest = contentSha256(existing.getContent());
+        String incomingDigest = contentSha256(content);
+        if (existingVisible != visibleTo
+                || !Integer.valueOf(msgType).equals(existing.getMsgType())
+                || !existingDigest.equals(incomingDigest)) {
+            throw new BizException(40901, "客户端消息号与原请求内容冲突");
+        }
+    }
+
+    private static String contentSha256(String content) {
+        return InternalServiceAuth.sha256Hex((content == null ? "" : content).getBytes(StandardCharsets.UTF_8));
     }
 }

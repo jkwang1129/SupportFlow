@@ -48,7 +48,7 @@ public class QaAiClient {
     public QaAiClient(
             @Value("${SUPPORTFLOW_AI_CUSTOMER_SECRET:}") String aiSecret,
             @Value("${supportflow.ai.qa-base-url:http://127.0.0.1:9100}") String baseUrl,
-            @Value("${supportflow.ai.log-payload:true}") boolean logPayload,
+            @Value("${supportflow.ai.log-payload:false}") boolean logPayload,
             BillingUsageCollector billingUsageCollector,
             CostGuardClient costGuardClient
     ) {
@@ -91,7 +91,7 @@ public class QaAiClient {
 
             String payload = objectMapper.writeValueAsString(body);
             if (logPayload) {
-                log.info("AI 质检请求参数 trace={} body={}", traceId, payload);
+                log.info("AI 质检请求摘要 trace={} payloadChars={}", traceId, payload.length());
             }
             HttpRequest httpRequest = HttpRequest.newBuilder()
                     .uri(URI.create(baseUrl + "/api/ai/v1/qa/evaluate"))
@@ -106,15 +106,16 @@ public class QaAiClient {
                     HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)
             );
             long cost = System.currentTimeMillis() - startedAt;
+            int responseChars = response.body() == null ? 0 : response.body().length();
             if (logPayload) {
-                log.info("AI 质检响应参数 trace={} status={} cost={}ms body={}",
-                        traceId, response.statusCode(), cost, response.body());
+                log.info("AI 质检响应摘要 trace={} status={} cost={}ms responseChars={}",
+                        traceId, response.statusCode(), cost, responseChars);
             }
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
-                log.warn("调用 AI 质检失败 trace={} tenant={} session={} status={} cost={}ms reason={}",
+                log.warn("调用 AI 质检失败 trace={} tenant={} session={} status={} cost={}ms responseChars={}",
                         traceId, request.tenantCode(), request.sessionName(),
-                        response.statusCode(), cost, safe(response.body()));
-                return fallback(request, "HTTP " + response.statusCode() + ": " + response.body());
+                        response.statusCode(), cost, responseChars);
+                return fallback(request, "HTTP " + response.statusCode());
             }
             ApiResponse<EvaluateResult> parsed = objectMapper.readValue(
                     response.body(),

@@ -90,8 +90,8 @@ async def asr(request: Request, trace_id: str = Depends(require_trace_id)) -> di
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
-        logger.exception("语音识别失败 trace=%s：%s", trace_id, exc)
-        raise HTTPException(status_code=500, detail=f"语音识别失败：{exc}") from exc
+        logger.error("语音识别失败 trace=%s errorType=%s", trace_id, type(exc).__name__)
+        raise HTTPException(status_code=500, detail="语音识别服务暂不可用") from exc
     result["costMs"] = int((time.perf_counter() - started) * 1000)
     logger.info("语音识别接口完成 trace=%s 可用=%s 文本=%d字",
                 trace_id, result.get("available"), len(result.get("text") or ""))
@@ -115,8 +115,8 @@ async def tts(body: TtsRequest, trace_id: str = Depends(require_trace_id)) -> Re
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
-        logger.exception("语音合成失败 trace=%s：%s", trace_id, exc)
-        raise HTTPException(status_code=500, detail=f"语音合成失败：{exc}") from exc
+        logger.error("语音合成失败 trace=%s errorType=%s", trace_id, type(exc).__name__)
+        raise HTTPException(status_code=500, detail="语音合成服务暂不可用") from exc
     if not result.get("available"):
         return Response(
             content=json.dumps(

@@ -1,6 +1,7 @@
 package io.supportflow.customer.nativechannel;
 
 import io.supportflow.common.context.TenantContext;
+import io.supportflow.common.util.Texts;
 import io.supportflow.customer.internal.TenantListClient;
 
 import io.supportflow.customer.dto.channel.MailInbound;
@@ -211,19 +212,18 @@ public class MailInboundPoller {
                             continue;
                         }
                         if (isOurOwnMail(message)) {
-                            log.info("[邮件进线] 跳过平台自己发出的邮件（Auto-Submitted / X-SupportFlow-Mail）| {}",
-                                    safeSubject(message));
+                            log.info("[邮件进线] 跳过平台自己发出的邮件（Auto-Submitted / X-SupportFlow-Mail）");
                             continue;
                         }
                         // 系统通知 / 退信 / 营销群发不是客户来信：不建会话、不建工单，
                         // 否则会以"发件人显示名"当客户名，堆进坐席的待接单列表。
                         if (isSystemOrBulkMail(message, from)) {
-                            log.info("[邮件进线] 跳过系统 / 营销类邮件（机器发件人或批量投递标记）| from={} subject={}",
-                                    from, safeSubject(message));
+                            log.info("[邮件进线] 跳过系统 / 营销类邮件（机器发件人或批量投递标记）| from={}",
+                                    Texts.maskEmail(from));
                             continue;
                         }
                         if (!matchesRecipient(message, recipient)) {
-                            log.info("[邮件进线] 跳过：收件人不是 {} | {}", recipient, safeSubject(message));
+                            log.info("[邮件进线] 跳过：收件人不是 {}", Texts.maskEmail(recipient));
                             continue;
                         }
                         // 不依赖"已读"标记：163 的 flags 经过 JavaMail 读出来恒为已读（实测），
@@ -245,12 +245,12 @@ public class MailInboundPoller {
                                 // 标记已读失败不影响建单（163 的标记操作也未必可靠）
                             }
                         }
-                        log.info("[邮件进线] ✅ 已建单 ticketNo={} 主题={} 发件人={}",
-                                result.ticketNo(), safeSubject(message), from);
+                        log.info("[邮件进线] ✅ 已建单 ticketNo={} 发件人={}",
+                                result.ticketNo(), Texts.maskEmail(from));
                     } catch (Exception e) {
                         // 单封失败不能拖垮整轮：剩下的邮件还要处理
-                        log.warn("[邮件进线] ❌ 单封处理失败 subject={} error={}",
-                                safeSubject(message), e.getMessage(), e);
+                        log.warn("[邮件进线] ❌ 单封处理失败 errorType={} error={}",
+                                e.getClass().getSimpleName(), e.getMessage());
                     }
                 }
             }

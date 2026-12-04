@@ -22,7 +22,7 @@ from .circuit_breaker import (
     CircuitBreakerOpenError,
     CircuitBreakerRegistry,
 )
-from .telemetry import start_span
+from .telemetry import mask_pii_text, start_span
 from .trace import get_trace_id
 
 logger = logging.getLogger(__name__)
@@ -503,22 +503,21 @@ class ModelGateway:
             len(prompt or ""),
         )
         if settings.llm_log_payload:
-            logger.info("LLM 生成入参 trace=%s prompt=%s", get_trace_id() or "-", prompt)
+            logger.info("LLM 生成入参 trace=%s prompt=%s", get_trace_id() or "-", mask_pii_text(prompt or ""))
         try:
             result = self.invoke(prompt, **kwargs)
         except Exception as exc:  # noqa: BLE001
             logger.error(
-                "LLM 生成失败 trace=%s provider=%s model=%s latencyMs=%d error=%s: %s",
+                "LLM 生成失败 trace=%s provider=%s model=%s latencyMs=%d error=%s",
                 get_trace_id() or "-",
                 self.provider,
                 self.model or "-",
                 int((time.perf_counter() - started) * 1000),
                 type(exc).__name__,
-                exc,
             )
             raise
         if settings.llm_log_payload:
-            logger.info("LLM 生成出参 trace=%s reply=%s", get_trace_id() or "-", result.content)
+            logger.info("LLM 生成出参 trace=%s reply=%s", get_trace_id() or "-", mask_pii_text(result.content or ""))
         logger.info(
             "LLM 生成完成 trace=%s provider=%s model=%s latencyMs=%d replyChars=%d tokens=%d",
             get_trace_id() or "-",

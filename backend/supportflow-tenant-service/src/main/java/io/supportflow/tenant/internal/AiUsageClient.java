@@ -58,7 +58,8 @@ public class AiUsageClient {
                     .build();
             HttpResponse<String> response = httpClient.send(AiRequestSigner.sign(request, aiSecret, "tenant", null), HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() != 200) {
-                log.warn("AI 用量接口返回 {}：{}", response.statusCode(), response.body());
+                int bodyChars = response.body() == null ? 0 : response.body().length();
+                log.warn("AI 用量接口返回 status={} responseChars={}", response.statusCode(), bodyChars);
                 return Map.of();
             }
             Map<String, Object> body = MAPPER.readValue(response.body(),

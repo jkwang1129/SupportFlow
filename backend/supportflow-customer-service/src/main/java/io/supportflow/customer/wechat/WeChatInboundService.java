@@ -4,6 +4,7 @@ import io.supportflow.common.context.TenantContext;
 
 import io.supportflow.common.exception.BizException;
 import io.supportflow.common.id.SnowflakeIdGenerator;
+import io.supportflow.common.logging.LogSanitizer;
 import io.supportflow.customer.dto.session.OpenCommand;
 import io.supportflow.customer.dto.session.OpenResult;
 import io.supportflow.customer.entity.ChannelKey;
@@ -138,8 +139,8 @@ public class WeChatInboundService {
         // 走核心链路：落库 → 实时质检 → 客服大脑（机器人接一轮）→ 事件广播（外部渠道推送）
         sessionService.appendMessage(config.getTenantCode(), bind.getSessionNo(), SessionService.SENDER_CUSTOMER,
                 null, SessionService.MSG_TYPE_TEXT, content, SessionService.VISIBLE_ALL, null);
-        log.info("公众号消息已进线 tenant={} appId={} openid={} 内容={}",
-                config.getTenantCode(), config.getAppId(), openid, preview(content));
+        log.info("公众号消息已进线 tenant={} appId={} openid={} chars={}",
+                config.getTenantCode(), config.getAppId(), LogSanitizer.maskId(openid), content.length());
     }
 
     private void handleEvent(WeChatChannelConfig config, String openid, String event, boolean simulated) {
@@ -151,7 +152,7 @@ public class WeChatInboundService {
                         ? "您好，欢迎关注！有什么可以帮您？直接在这里发消息就行。"
                         : config.getWelcomeText(), simulated);
                 log.info("公众号新关注 tenant={} openid={} customerNo={}",
-                        config.getTenantCode(), openid, bind.getCustomerNo());
+                        config.getTenantCode(), LogSanitizer.maskId(openid), bind.getCustomerNo());
             }
             case "unsubscribe" -> {
                 WeChatCustomerBind bind = bindMapper.selectOne(Wrappers.<WeChatCustomerBind>lambdaQuery()
@@ -164,7 +165,7 @@ public class WeChatInboundService {
                     bind.setUpdateTime(LocalDateTime.now());
                     bindMapper.updateById(bind);
                 }
-                log.info("公众号取消关注 appId={} openid={}", config.getAppId(), openid);
+                log.info("公众号取消关注 appId={} openid={}", config.getAppId(), LogSanitizer.maskId(openid));
             }
             default -> log.debug("忽略公众号事件 appId={} event={}", config.getAppId(), event);
         }
@@ -256,13 +257,15 @@ public class WeChatInboundService {
     /** 主动推一条客服消息（关注欢迎语、非文本提示等） */
     private void push(WeChatChannelConfig config, String openid, String content, boolean simulated) {
         if (simulated || openid == null || openid.startsWith(SIMULATED_OPENID_PREFIX)) {
-            log.info("模拟推送（不调微信）appId={} content={}", config.getAppId(), preview(content));
+            log.info("模拟推送（不调微信）appId={} chars={}",
+                    config.getAppId(), content == null ? 0 : content.length());
             return;
         }
         try {
             apiClient.sendCustomText(tokenService.token(config), openid, content);
         } catch (Exception e) {
-            log.warn("微信客服消息推送失败 appId={} openid={} error={}", config.getAppId(), openid, e.getMessage());
+            log.warn("微信客服消息推送失败 appId={} openid={} error={}",
+                    config.getAppId(), LogSanitizer.maskId(openid), e.getMessage());
         }
     }
 

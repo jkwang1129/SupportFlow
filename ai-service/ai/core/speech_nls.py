@@ -117,16 +117,15 @@ class NlsTokenCache:
         async with httpx.AsyncClient(timeout=settings.speech_timeout) as client:
             response = await client.post(url)
         if response.status_code >= 400:
-            logger.error("NLS CreateToken 失败 status=%d body=%s",
-                         response.status_code, response.text[:400])
-            raise RuntimeError(f"阿里云语音换 token 失败：HTTP {response.status_code}"
-                               f" {response.text[:200]}")
+            logger.error("NLS CreateToken 失败 status=%d bodyChars=%d",
+                         response.status_code, len(response.text or ""))
+            raise RuntimeError(f"阿里云语音换 token 失败：HTTP {response.status_code}")
         body = response.json()
         token = ((body or {}).get("Token") or {}).get("Id")
         expire_at = ((body or {}).get("Token") or {}).get("ExpireTime")
         if not token:
-            logger.error("NLS CreateToken 返回里没有 Token.Id：%s", str(body)[:400])
-            raise RuntimeError(f"阿里云语音换 token 失败：{str(body)[:200]}")
+            logger.error("NLS CreateToken 返回缺少 Token.Id bodyChars=%d", len(str(body)))
+            raise RuntimeError("阿里云语音换 token 失败：响应缺少 Token.Id")
         self._token = str(token)
         # ExpireTime 是秒级时间戳；拿不到就按 1 小时兜底（保守，宁可早点换）
         self._expire_at = float(expire_at) if expire_at else time.time() + 3600
@@ -181,18 +180,18 @@ async def recognize(audio: bytes, *, audio_format: str = "wav", sample_rate: int
             content=audio)
     cost_ms = int((time.perf_counter() - started) * 1000)
     if response.status_code >= 400:
-        logger.error("NLS ASR 失败 tenant=%s status=%d bytes=%d body=%s",
-                     tenant_code or "-", response.status_code, len(audio), response.text[:400])
-        raise RuntimeError(f"语音识别失败：HTTP {response.status_code} {response.text[:200]}")
+        logger.error("NLS ASR 失败 tenant=%s status=%d bytes=%d bodyChars=%d",
+                     tenant_code or "-", response.status_code, len(audio), len(response.text or ""))
+        raise RuntimeError(f"语音识别失败：HTTP {response.status_code}")
     body = response.json()
     status = int((body or {}).get("status") or 0)
     if status != NLS_OK:
-        logger.error("NLS ASR 返回错误 tenant=%s status=%s message=%s",
-                     tenant_code or "-", status, (body or {}).get("message"))
-        raise RuntimeError(f"语音识别失败：{status} {(body or {}).get('message') or ''}")
+        logger.error("NLS ASR 返回错误 tenant=%s status=%s",
+                     tenant_code or "-", status)
+        raise RuntimeError(f"语音识别失败：status={status}")
     text = str((body or {}).get("result") or "").strip()
-    logger.info("NLS ASR 完成 tenant=%s bytes=%d 文本=%d字 cost=%dms：%s",
-                tenant_code or "-", len(audio), len(text), cost_ms, text[:60])
+    logger.info("NLS ASR 完成 tenant=%s bytes=%d textChars=%d cost=%dms",
+                tenant_code or "-", len(audio), len(text), cost_ms)
     return {"available": True, "text": text, "duration_ms": cost_ms}
 
 
@@ -235,10 +234,9 @@ async def synthesize(text: str, *, voice: str = "", audio_format: str = "",
     # 成功返回音频字节；失败返回 JSON（status != 20000000）——靠 Content-Type + 首字节判断，
     # 不能只看 HTTP 状态码，NLS 的错误也是 200
     if response.status_code >= 400 or "application/json" in content_type:
-        detail = response.text[:300]
-        logger.error("NLS TTS 失败 tenant=%s status=%d body=%s",
-                     tenant_code or "-", response.status_code, detail)
-        raise RuntimeError(f"语音合成失败：{detail}")
+        logger.error("NLS TTS 失败 tenant=%s status=%d bodyChars=%d",
+                     tenant_code or "-", response.status_code, len(response.text or ""))
+        raise RuntimeError(f"语音合成失败：HTTP {response.status_code}")
     audio = response.content
     if not audio:
         raise RuntimeError("语音合成返回了空音频")

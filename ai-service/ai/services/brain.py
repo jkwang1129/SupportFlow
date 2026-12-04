@@ -656,8 +656,8 @@ def decide_escalation(
         reason = str(model.get("reason") or "").strip() or "模型判断需要人工介入"
         if signal:
             return True, f"模型判断需要人工介入：{reason}", "model"
-        logger.info("模型建议转人工，但问题里没有可核对的依据（未提及人工/客服/投诉等），按普通咨询处理 "
-                    "tenant_question=%s reason=%s", question[:30], reason)
+        logger.info("模型建议转人工，但问题里没有可核对的话面依据（未提及人工/客服/投诉等），按普通咨询处理 "
+                    "questionChars=%d reasonChars=%d", len(question or ""), len(reason or ""))
     if bool(setting.get("transfer_on_anger", True)) and EMOTION_RANK.get(emotion, 0) >= EMOTION_RANK[EMOTION_ANGRY]:
         return True, f"客户情绪{emotion}，自动转人工避免激化", "emotion"
     limit = int(setting.get("transfer_after_unresolved") or 0)
