@@ -23,7 +23,8 @@ class SecurityHygieneTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "compose.yaml").write_text("services:\n  app:\n    image: foo/bar:latest\n", encoding="utf-8")
-            (root / "secret.py").write_text('KEY = "-----BEGIN RSA PRIVATE KEY-----"\n', encoding="utf-8")
+            pem_marker = "-----BEGIN " + "RSA PRIVATE KEY-----"
+            (root / "secret.py").write_text(f'KEY = "{pem_marker}"\n', encoding="utf-8")
             (root / "backend/deploy/migrations/sql").mkdir(parents=True)
             (root / "backend/deploy/migrations/manifest.json").write_text(json.dumps({"format": 1, "migrations": []}), encoding="utf-8")
             sql_file = root / "backend/deploy/migrations/sql/customer_db_999_unregistered.sql"

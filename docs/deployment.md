@@ -31,7 +31,7 @@
 ## 3. Feature Flag 渐进放量建议
 
 1. 初始阶段保持所有 `SUPPORTFLOW_BOT_RUNTIME_*` 与 `SUPPORTFLOW_AI_*_ENABLED` 为默认 `false`，验证基础多租户认证、WebSocket、RAG 与计费通路。
-2. 选择试点租户配置 `SUPPORTFLOW_BOT_RUNTIME_SHADOW_ADMISSION_ENABLED=true` 或租户白名单 `SUPPORTFLOW_BOT_RUNTIME_DISPATCH_TENANT` 与 `SUPPORTFLOW_AI_UNIFIED_AGENT_HOST_TENANTS`。
+2. 选择试点租户配置 `SUPPORTFLOW_BOT_RUNTIME_SHADOW_ADMISSION_ENABLED=true` 或租户白名单 `SUPPORTFLOW_BOT_RUNTIME_DISPATCH_TENANT` 与 `SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_TENANTS`。
 3. 观察 `agent_event_outbox` `HELD` 积压及 `/api/internal/metrics/prometheus` 指标稳定后再扩大租户范围。
 
 ## 4. 安全回滚规程
