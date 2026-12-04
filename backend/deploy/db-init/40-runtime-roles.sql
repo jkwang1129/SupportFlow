@@ -16,6 +16,23 @@ DO $$ BEGIN
    RAISE EXCEPTION 'Agent runtime capability must be non-login, non-owner and non-administrative';
  END IF;
 END $$;
+-- The replay capability can execute the nonce function after versioned migrations,
+-- but holds no permissions on application rows. Legacy installations can provision it on upgrade.
+\getenv replay_pw SUPPORTFLOW_INTERNAL_REPLAY_DB_PASSWORD
+\if :{?replay_pw}
+SELECT 1/(CASE WHEN length(:'replay_pw') >= 24 THEN 1 ELSE 0 END);
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='supportflow_nonce') THEN
+        CREATE ROLE supportflow_nonce NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+    END IF;
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname='supportflow_nonce'
+        AND (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication
+             OR EXISTS (SELECT FROM pg_auth_members WHERE member=pg_roles.oid))) THEN
+        RAISE EXCEPTION 'Nonce credential must be a restricted database identity';
+    END IF;
+END $$;
+SELECT format('ALTER ROLE supportflow_nonce LOGIN PASSWORD %L', :'replay_pw') \gexec
+\endif
 \getenv user_pw SUPPORTFLOW_USER_DB_PASSWORD
 \getenv tenant_pw SUPPORTFLOW_TENANT_DB_PASSWORD
 \getenv customer_pw SUPPORTFLOW_CUSTOMER_DB_PASSWORD

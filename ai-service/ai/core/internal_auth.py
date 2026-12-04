@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import re
 import time
 
@@ -10,7 +9,7 @@ from fastapi import FastAPI, Request
 from starlette.responses import JSONResponse
 
 from ..config import Settings
-from .runtime_auth import RuntimeAuthMiddleware, AUTHORIZED
+from .runtime_auth import RuntimeAuthMiddleware, AUTHORIZED, matches as _matches
 
 
 _HEADER = "X-SupportFlow-AI-Auth"
@@ -76,7 +75,16 @@ def install_internal_auth(app: FastAPI, settings: Settings) -> None:
         caller: getattr(settings, f"{caller}_secret").get_secret_value().encode("utf-8")
         for caller in ("gateway", "customer", "ops", "tenant")
     }
-    configured = [key for key in secrets.values() if len(key) >= 32]
+    secondary = {
+        caller: getattr(settings, f"{caller}_secondary_secret").get_secret_value().encode("utf-8")
+        for caller in secrets
+    }
+    configured = []
+    for caller in secrets:
+        alternate = secondary[caller]
+        if alternate and len(alternate) < 32:
+            raise ValueError("AI secondary service credential is too short")
+        configured.extend({key for key in (secrets[caller], alternate) if len(key) >= 32})
     if len(configured) != len(set(configured)):
         raise ValueError("AI callers must use distinct service credentials")
     prefix = settings.api_prefix
@@ -106,7 +114,7 @@ def install_internal_auth(app: FastAPI, settings: Settings) -> None:
         now = int(time.time())
         if (
             len(key) < 32 or not now < int(expires) <= now + 35
-            or not hmac.compare_digest(signature, hmac.digest(key, canonical.encode(), "sha256").hex())
+            or not _matches(signature, canonical, key, secondary[caller])
         ):
             return JSONResponse({"detail": "Invalid AI service credential"}, status_code=401)
         operation = path[len(prefix):]
@@ -132,4 +140,4 @@ def install_internal_auth(app: FastAPI, settings: Settings) -> None:
 
     # Outer ASGI layer bounds/caches the raw body without relying on private
     # Request attributes. Old v1 signatures cannot authorize runtime operations.
-    app.add_middleware(RuntimeAuthMiddleware, prefix=prefix, secrets=secrets)
+    app.add_middleware(RuntimeAuthMiddleware, prefix=prefix, secrets=secrets, secondary=secondary)

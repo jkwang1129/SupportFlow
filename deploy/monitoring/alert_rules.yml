@@ -1,0 +1,43 @@
+groups:
+  - name: supportflow
+    rules:
+      - alert: SupportFlowTargetDown
+        expr: up{job=~"supportflow-.*"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "SupportFlow metrics target unavailable"
+      - alert: SupportFlowAiHighErrorRate
+        expr: |
+          sum(rate(supportflow_ai_http_requests_total{status=~"5.."}[5m]))
+            / clamp_min(sum(rate(supportflow_ai_http_requests_total[5m])), 0.001) > 0.001
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SupportFlow AI 5xx ratio exceeded 0.1%"
+      - alert: SupportFlowRagLatency
+        expr: |
+          histogram_quantile(0.95, sum by (le) (
+            rate(supportflow_ai_http_request_duration_seconds_bucket{route="/api/ai/v1/rag/ask"}[5m])
+          )) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SupportFlow RAG p95 exceeded 5 seconds"
+      - alert: SupportFlowAiCircuitOpen
+        expr: supportflow_ai_circuit_breaker_state == 2
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "SupportFlow model provider circuit open"
+      - alert: SupportFlowTraceExportDrops
+        expr: increase(supportflow_ai_langfuse_events_total{status="dropped"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "SupportFlow Trace exporter dropped events"

@@ -1147,6 +1147,17 @@ public class SessionService {
      */
     @Transactional
     public EscalateResult escalateToHuman(String tenantCode, String sessionNo, String reason, String notice) {
+        return escalateToHuman(tenantCode, sessionNo, reason, notice, true);
+    }
+
+    /** The Runtime writer commits the queue transition in the same transaction as its receipt. */
+    @Transactional
+    public void queueDurableAgentHandoff(String tenantCode, String sessionNo) {
+        escalateToHuman(tenantCode, sessionNo, "智能客服转人工", null, false);
+    }
+
+    private EscalateResult escalateToHuman(String tenantCode, String sessionNo, String reason, String notice,
+                                           boolean routeImmediately) {
         Session session = requireSession(tenantCode, sessionNo);
         if (Integer.valueOf(STATUS_CLOSED).equals(session.getStatus())) {
             return EscalateResult.EMPTY;
@@ -1163,7 +1174,7 @@ public class SessionService {
         if (alreadyTransferred) {
             log.info("机器人转人工已记录过，跳过重复处理 tenant={} sessionNo={} 原原因={}",
                     tenantCode, sessionNo, session.getBotTransferReason());
-            routeQuietly(tenantCode, sessionNo);
+            if (routeImmediately) routeQuietly(tenantCode, sessionNo);
             // 已经在队列里：再试一次分配，把结果告诉调用方（客户可能还在等）
             return new EscalateResult(null, currentAgentId(tenantCode, sessionNo));
         }
@@ -1193,7 +1204,7 @@ public class SessionService {
         }
         log.info("机器人转人工 tenant={} sessionNo={} 原因={}", tenantCode, sessionNo, remark);
         // 转完立刻试一次自动分配；分不到就留在队列里，等坐席认领或 10 秒兜底调度
-        routeQuietly(tenantCode, sessionNo);
+        if (routeImmediately) routeQuietly(tenantCode, sessionNo);
         return new EscalateResult(noticeVO, currentAgentId(tenantCode, sessionNo));
     }
 

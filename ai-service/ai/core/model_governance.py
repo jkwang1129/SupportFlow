@@ -5,14 +5,19 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import logging
 import re
 import threading
 import time
 from typing import Any
+from uuid import UUID, uuid4
+
+import psycopg
 
 from ..config import get_settings
 from .chat_transport import ModelCallFailure
 
+logger = logging.getLogger(__name__)
 _TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,15}")
 
 
@@ -42,28 +47,35 @@ class GovernancePermit:
     window_minute: datetime | None
     reserved_tokens: int
     use_pg: bool = False
+    lease_id: UUID | None = None
     _settled: bool = False
     _slot_released: bool = False
 
     def settle(self, actual_tokens: int | None = None) -> None:
         """Finalize actual token count for the current minute window and release concurrency."""
-        if not self._settled:
-            self._settled = True
-            if actual_tokens is not None and int(actual_tokens) >= 0:
-                self.governance._settle_tokens(
-                    self.tenant_code,
-                    self.window_minute,
-                    self.reserved_tokens,
-                    int(actual_tokens),
-                    use_pg=self.use_pg,
-                )
-        self.release()
+        try:
+            if not self._settled:
+                self._settled = True
+                if actual_tokens is not None and int(actual_tokens) >= 0:
+                    self.governance._settle_tokens(
+                        self.tenant_code, self.window_minute, self.reserved_tokens,
+                        int(actual_tokens), use_pg=self.use_pg,
+                    )
+        except psycopg.Error:
+            # The upstream answer is available. Retain its conservative reservation.
+            self.governance._log_unavailable("settlement")
+        finally:
+            self.release()
 
     def release(self) -> None:
         """Release active concurrency slot without dropping already recorded attempts."""
         if not self._slot_released:
             self._slot_released = True
-            self.governance._release_concurrency(self.tenant_code)
+            if self.use_pg:
+                if self.lease_id is not None:
+                    self.governance._release_pg(self.tenant_code, self.lease_id)
+            else:
+                self.governance._release_concurrency(self.tenant_code)
 
     def __enter__(self) -> GovernancePermit:
         return self
@@ -123,13 +135,28 @@ class ModelGovernance:
             else:
                 self._in_flight[tenant] = active - 1
 
+    @staticmethod
+    def _log_unavailable(operation: str) -> None:
+        logger.warning("Model governance persistence unavailable operation=%s", operation)
+
+    def _release_pg(self, tenant: str, lease_id: UUID) -> None:
+        try:
+            with self._pg_connect() as conn:
+                conn.execute("SELECT pg_catalog.set_config('app.tenant_code', %s, true)", (tenant,))
+                conn.execute("DELETE FROM agent_model_gateway_lease WHERE tenant_code = %s AND lease_id = %s",
+                             (tenant, lease_id))
+        except psycopg.Error:
+            self._log_unavailable("lease_release")
+
     def _acquire_pg(
         self,
         tenant: str,
         estimated_tokens: int,
         settings_rpm: int,
         settings_tpm: int,
-    ) -> datetime:
+        settings_concurrency: int,
+        lease_seconds: int,
+    ) -> tuple[datetime, UUID | None]:
         tokens = max(0, int(estimated_tokens))
         with self._pg_connect() as conn:
             conn.execute("SELECT pg_catalog.set_config('app.tenant_code', %s, true)", (tenant,))
@@ -138,13 +165,34 @@ class ModelGovernance:
                 (tenant,),
             )
             quota = conn.execute(
-                "SELECT rpm_limit, tpm_limit FROM agent_model_quota WHERE tenant_code = %s",
+                "SELECT rpm_limit, tpm_limit, max_active_steps FROM agent_model_quota WHERE tenant_code = %s",
                 (tenant,),
             ).fetchone()
             db_rpm = int(quota["rpm_limit"]) if quota and quota.get("rpm_limit") is not None else 0
             db_tpm = int(quota["tpm_limit"]) if quota and quota.get("tpm_limit") is not None else 0
             eff_rpm = db_rpm if db_rpm > 0 else settings_rpm
             eff_tpm = db_tpm if db_tpm > 0 else settings_tpm
+            db_concurrency = int(quota["max_active_steps"]) if quota else 0
+            concurrency = min(db_concurrency, settings_concurrency) if db_concurrency and settings_concurrency else (
+                db_concurrency or settings_concurrency
+            )
+            lease_id = None
+            conn.execute(
+                "DELETE FROM agent_model_gateway_lease WHERE tenant_code = %s AND expires_at <= clock_timestamp()",
+                (tenant,),
+            )
+            if concurrency > 0:
+                occupied = conn.execute(
+                    "SELECT count(*) AS total FROM agent_model_gateway_lease WHERE tenant_code = %s", (tenant,)
+                ).fetchone()["total"]
+                if occupied >= concurrency:
+                    raise ModelRateLimitError("MODEL_CONCURRENCY_LIMITED")
+                lease_id = uuid4()
+                conn.execute(
+                    """INSERT INTO agent_model_gateway_lease (tenant_code, lease_id, expires_at)
+                       VALUES (%s, %s, clock_timestamp() + make_interval(secs => %s))""",
+                    (tenant, lease_id, lease_seconds),
+                )
 
             now_row = conn.execute(
                 "SELECT date_trunc('minute', clock_timestamp() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS win"
@@ -174,7 +222,7 @@ class ModelGovernance:
                 (tenant, window_minute, tokens),
             )
             conn.commit()
-            return window_minute
+            return window_minute, lease_id
 
     def _acquire_memory(
         self,
@@ -241,22 +289,23 @@ class ModelGovernance:
             if bucket is not None:
                 bucket[1] = max(0, bucket[1] + delta)
 
-    def acquire(self, tenant_code: str | None, *, estimated_tokens: int = 0) -> GovernancePermit:
+    def acquire(self, tenant_code: str | None, *, estimated_tokens: int = 0,
+                lease_seconds: int = 180) -> GovernancePermit:
         """Reserve concurrency and minute rate-window capacity for one tenant attempt."""
         tenant = _valid_tenant(tenant_code)
         rpm, tpm, max_conc = self._limits()
         reserved = max(0, int(estimated_tokens))
+        if tenant and self._pg_connect is not None:
+            try:
+                window_minute, lease_id = self._acquire_pg(tenant, reserved, rpm, tpm,
+                                                          max_conc, max(1, int(lease_seconds)))
+            except psycopg.Error:
+                self._log_unavailable("admission")
+                raise ModelCallFailure("MODEL_GOVERNANCE_UNAVAILABLE", retryable=True,
+                                       status_code=503, attempted=False) from None
+            return GovernancePermit(self, tenant, window_minute, reserved, use_pg=True, lease_id=lease_id)
         self._acquire_concurrency(tenant, max_conc)
         try:
-            if tenant and self._pg_connect is not None:
-                window_minute = self._acquire_pg(tenant, reserved, rpm, tpm)
-                return GovernancePermit(
-                    governance=self,
-                    tenant_code=tenant,
-                    window_minute=window_minute,
-                    reserved_tokens=reserved,
-                    use_pg=True,
-                )
             window_minute = self._acquire_memory(tenant, reserved, rpm, tpm) if tenant else None
             return GovernancePermit(
                 governance=self,

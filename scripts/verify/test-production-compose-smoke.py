@@ -1,0 +1,349 @@
+"""Run SupportFlow's production Compose stack against disposable data and a local model."""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Lock
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+SERVICES = ('user-service', 'tenant-service', 'customer-service', 'billing-service',
+            'ops-service', 'realtime-service', 'gateway', 'ai-service', 'frontend')
+ADMIN_EMAIL = 'compose-admin@example.test'
+
+
+def synthetic_model() -> None:
+    received_alerts = []
+    alerts_lock = Lock()
+
+    class ModelHandler(BaseHTTPRequestHandler):
+        def respond(self, value):
+            payload = json.dumps(value).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_GET(self):
+            if self.path != '/received-alerts':
+                self.send_error(404)
+                return
+            with alerts_lock:
+                self.respond(received_alerts)
+
+        def do_POST(self):
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 0 < size <= 1_000_000:
+                self.send_error(400)
+                return
+            body = json.loads(self.rfile.read(size))
+            if self.path == '/test-alert-webhook':
+                with alerts_lock:
+                    received_alerts.extend(
+                        {'status': alert['status'], 'name': alert['labels']['alertname'],
+                         'instance': alert['labels'].get('instance')}
+                        for alert in body['alerts']
+                    )
+                self.respond({})
+            elif self.path == '/v1/chat/completions':
+                self.respond({
+                    'choices': [{'message': {'role': 'assistant', 'content': 'Local acceptance reply'},
+                                 'finish_reason': 'stop'}],
+                    'usage': {'prompt_tokens': 12, 'completion_tokens': 6, 'total_tokens': 18},
+                })
+            else:
+                self.send_error(404)
+
+        def log_message(self, *_):
+            return
+
+    with ThreadingHTTPServer(('0.0.0.0', 9088), ModelHandler) as server:
+        server.serve_forever()
+
+
+def test_environment() -> dict[str, str]:
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith(('SUPPORTFLOW_', 'LANGFUSE_', 'COMPOSE_'))}
+    for line in (ROOT / '.env.example').read_text(encoding='utf-8').splitlines():
+        key, separator, _ = line.partition('=')
+        if separator and re.fullmatch(r'SUPPORTFLOW_[A-Z0-9_]+', key):
+            if key.endswith(('_SECRET', '_PASSWORD', '_ACCESS_KEY', '_SECRET_KEY')) and not key.endswith('_SECONDARY_SECRET'):
+                environment[key] = secrets.token_hex(24)
+    environment.update(
+        SUPPORTFLOW_GATEWAY_PORT='0', SUPPORTFLOW_FRONTEND_PORT='0',
+        SUPPORTFLOW_AI_QWEN_BASE_URL='http://synthetic-model:9088/v1',
+        SUPPORTFLOW_AI_QWEN_API_KEY=secrets.token_hex(24),
+        SUPPORTFLOW_AI_LLM_DEFAULT_PROVIDER='mock',
+        SUPPORTFLOW_AI_EMBEDDING_PROVIDER='local',
+    )
+    return environment
+
+
+def write_override(path: Path, project: str, image_project: str | None, monitoring: bool) -> None:
+    model_script = '/app/scripts/verify/smoke.py'
+    services = {
+        'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
+        'user-service': {'environment': {'SUPPORTFLOW_CAPTCHA_DEBUG': 'true',
+                                         'SUPPORTFLOW_REGISTER_CODE_DEBUG': 'true'}},
+        'frontend': {'networks': ['supportflow-internal', 'smoke-edge']},
+        'gateway': {'networks': ['supportflow-internal', 'smoke-edge']},
+        'synthetic-model': {
+            'image': f'{image_project or project}-ai-service',
+            'healthcheck': {'disable': True},
+            'command': ['python', model_script, '--synthetic-model'],
+            'volumes': [{'type': 'bind', 'source': str(Path(__file__).resolve()),
+                         'target': model_script, 'read_only': True}],
+            'networks': ['supportflow-internal'],
+        },
+    }
+    if image_project:
+        for name in (*SERVICES, 'db-migrate', 'ai-worker', 'ai-approval-worker'):
+            image_service = 'ai-service' if name.endswith('worker') else name
+            services.setdefault(name, {})['image'] = f'{image_project}-{image_service}'
+    if monitoring:
+        services['prometheus'] = {'ports': ['127.0.0.1::9090'], 'networks': ['supportflow-internal', 'smoke-edge']}
+        services['synthetic-model']['ports'] = ['127.0.0.1::9088']
+        services['synthetic-model']['networks'].append('smoke-edge')
+    path.write_text(json.dumps({
+        'services': services,
+        'networks': {'supportflow-internal': {'internal': True}, 'smoke-edge': {}},
+    }), encoding='utf-8')
+
+
+def run(project: str, directory: Path, image_project: str | None, monitoring: bool) -> dict:
+    # Values are passed by environment. Compose never reads the workspace's .env.
+    env_file = directory / 'empty.env'
+    env_file.touch()
+    override = directory / 'override.json'
+    write_override(override, project, image_project, monitoring)
+    environment = test_environment()
+    compose = ['docker', 'compose', '--project-name', project, '--env-file', str(env_file),
+               '-f', str(ROOT / 'compose.production.yaml')]
+    if monitoring:
+        config = directory / 'test-alertmanager.yaml'
+        config.write_text(
+            'route:\n  receiver: smoke\n  group_by: [alertname, instance]\n  group_wait: 1s\n  group_interval: 2s\n'
+            'receivers:\n  - name: smoke\n    webhook_configs:\n      - send_resolved: true\n'
+            '        url: http://synthetic-model:9088/test-alert-webhook\n',
+            encoding='utf-8',
+        )
+        environment['SUPPORTFLOW_ALERTMANAGER_CONFIG'] = config.as_posix()
+        compose.extend(['-f', str(ROOT / 'compose.monitoring.yaml')])
+    compose.extend(['-f', str(override)])
+
+    def docker(*args, profile=None, **kwargs):
+        selected = [] if profile is None else ['--profile', profile]
+        if monitoring:
+            selected.extend(['--profile', 'monitoring'])
+        return subprocess.run([*compose, *selected, *args], cwd=ROOT, env=environment,
+                              check=True, text=True, encoding='utf-8', **kwargs)
+
+    def port(service, container_port):
+        address = docker('port', service, str(container_port), capture_output=True).stdout.strip()
+        return int(address.rsplit(':', 1)[1])
+
+    # Reuse the browser-facing login, enrollment and WebSocket fixture.
+    sys.path.insert(0, str(ROOT / 'scripts' / 'security'))
+    import acceptance_client as client
+    import httpx
+    import psycopg
+
+    admin_password = secrets.token_urlsafe(28) + 'A9'
+    up = ('up', '-d', '--wait', '--wait-timeout', '200', '--no-build')
+    try:
+        if not image_project:
+            docker('build')
+        docker(*up)
+        frontend_port = port('frontend', 8080)
+        database_port = port('postgres', 5432)
+        client.client.close()
+        with closing(httpx.Client(base_url=f'http://127.0.0.1:{frontend_port}/api',
+                                  timeout=45, trust_env=False)) as client.client:
+            client.ws_base = f'ws://127.0.0.1:{frontend_port}/ws/realtime'
+            for service in ('user', 'tenant', 'customer', 'billing', 'ops', 'realtime', 'ai'):
+                assert client.client.get(f'/{service}/internal').status_code == 404
+                assert client.client.get(f'/{service}/internal/acceptance-boundary').status_code == 404
+            subprocess.run(
+                [sys.executable, '-c',
+                 'import getpass,runpy,sys; value=sys.stdin.readline().strip(); '
+                 'getpass.getpass=lambda _: value; '
+                 'runpy.run_path("scripts/create-platform-admin.py",run_name="__main__")',
+                 '--email', ADMIN_EMAIL],
+                input=admin_password + '\n', cwd=ROOT, check=True, text=True,
+                env={**environment, 'SUPPORTFLOW_DB_PORT': str(database_port),
+                     'SUPPORTFLOW_DB_HOST': '127.0.0.1', 'SUPPORTFLOW_DB_USER': 'supportflow',
+                     'SUPPORTFLOW_USER_DB': 'user_db', 'PYTHONPATH': str(ROOT / 'scripts')},
+            )
+            admin = client.login(ADMIN_EMAIL, admin_password)
+            tenant = client.enroll(admin, 'compose')
+            tenant_code = client.api('GET', '/user/auth/me', tenant)['tenantCode']
+            control = client.enroll(admin, 'control')
+            control_code = client.api('GET', '/user/auth/me', control)['tenantCode']
+
+            def channel_for(token):
+                channel = client.api('POST', '/customer/channels', token,
+                                     data={'name': 'Compose acceptance fixture', 'channelType': 1})
+                if channel['status'] != 1:
+                    channel = client.api('POST', f"/customer/channels/{channel['id']}/status",
+                                         token, data={'enabled': True})
+                return channel
+
+            tenant_channel, control_channel = channel_for(tenant), channel_for(control)
+            visitor_tokens = []
+
+            def ask(channel, text):
+                visitor = client.open_visitor(channel['appKey'], 'Compose visitor')
+                visitor_tokens.append(visitor['visitorToken'])
+                with client.socket(visitor['visitorToken']) as ws:
+                    client.recv(ws, 'CONNECTED')
+                    client.message(ws, visitor['sessionNo'], text, secrets.token_hex(12))
+                    reply = client.recv(ws, 'MESSAGE',
+                                        lambda event: event.get('data', {}).get('senderType') == 3)['data']
+                assert reply['content']
+                return visitor['sessionNo']
+
+            legacy = ask(tenant_channel, "你好")
+            environment.update(
+                SUPPORTFLOW_AI_RUNTIME_API_ENABLED='true',
+                SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_ENABLED='true',
+                SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_TENANTS=tenant_code,
+                SUPPORTFLOW_BOT_DURABLE_REPLY_ENABLED='true',
+                SUPPORTFLOW_BOT_DURABLE_REPLY_TENANTS=tenant_code,
+                SUPPORTFLOW_BOT_RUNTIME_DISPATCH_ENABLED='true',
+                SUPPORTFLOW_BOT_RUNTIME_SOURCE_ENABLED='true',
+                SUPPORTFLOW_BOT_RUNTIME_RESULT_ENABLED='true',
+                SUPPORTFLOW_BOT_RUNTIME_DISPATCH_TENANT=tenant_code,
+                SUPPORTFLOW_RUNTIME_WORKER_TENANT=tenant_code,
+            )
+            if image_project:
+                docker('up', '-d', '--wait', '--wait-timeout', '200', '--no-build', profile='runtime')
+            else:
+                docker('up', '-d', '--wait', '--wait-timeout', '200', '--build', profile='runtime')
+            durable = ask(tenant_channel, "你好")
+            handoff = ask(tenant_channel, "请转人工客服")
+            excluded = ask(control_channel, "你好")
+            dsn = {'host': '127.0.0.1', 'port': database_port, 'user': 'supportflow',
+                   'password': environment['SUPPORTFLOW_DB_PASSWORD']}
+            with psycopg.connect(dbname='customer_db', **dsn) as customer:
+                rows = customer.execute(
+                    'SELECT session_no, run_id FROM agent_event_outbox WHERE tenant_code=%s AND session_no IN (%s, %s)',
+                    (tenant_code, legacy, durable),
+                ).fetchall()
+                assert len(rows) == 1 and rows[0][0] == durable and rows[0][1]
+                run_id = rows[0][1]
+                changed = customer.execute(
+                    """SELECT s.bot_transfer_reason, r.operation, r.schema_version
+                         FROM session s JOIN agent_event_outbox e
+                           ON e.tenant_code = s.tenant_code AND e.session_id = s.id
+                         JOIN agent_result_receipt r ON r.tenant_code = e.tenant_code AND r.run_id = e.run_id
+                        WHERE s.tenant_code = %s AND s.session_no = %s""",
+                    (tenant_code, handoff),
+                ).fetchone()
+                assert changed and changed[0] and changed[1:] == ('session.handoff', 'handoff-v1')
+                assert customer.execute(
+                    'SELECT count(*) FROM agent_result_receipt WHERE tenant_code=%s AND run_id=%s',
+                    (tenant_code, run_id),
+                ).fetchone()[0] == 1
+                assert customer.execute(
+                    'SELECT count(*) FROM agent_event_outbox WHERE tenant_code=%s AND session_no=%s',
+                    (control_code, excluded),
+                ).fetchone()[0] == 0
+                traces = customer.execute(
+                    """SELECT run_id, trace_id, traceparent FROM agent_event_outbox
+                       WHERE tenant_code=%s AND session_no IN (%s,%s) ORDER BY run_id""",
+                    (tenant_code, durable, handoff),
+                ).fetchall()
+                assert len(traces) == 2 and all(
+                    re.fullmatch(r'00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}', row[2] or '') for row in traces
+                )
+            with psycopg.connect(dbname='ai_db', **dsn) as runtime:
+                runtime_run_ids = [row[0] for row in traces]
+                for _ in range(40):
+                    states = runtime.execute(
+                        'SELECT state FROM agent_run WHERE tenant_code=%s AND run_id=ANY(%s)',
+                        (tenant_code, runtime_run_ids),
+                    ).fetchall()
+                    if states == [('SUCCEEDED',), ('SUCCEEDED',)]:
+                        break
+                    time.sleep(0.25)
+                else:
+                    raise AssertionError('Durable run did not reach SUCCEEDED')
+                assert runtime.execute(
+                    'SELECT run_id,trace_id,traceparent FROM agent_run WHERE tenant_code=%s AND run_id=ANY(%s) ORDER BY run_id',
+                    (tenant_code, runtime_run_ids),
+                ).fetchall() == traces
+            docker('stop', 'ai-worker', profile='runtime')
+            environment.update(
+                SUPPORTFLOW_AI_RUNTIME_API_ENABLED='false',
+                SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_ENABLED='false',
+                SUPPORTFLOW_BOT_DURABLE_REPLY_ENABLED='false',
+                SUPPORTFLOW_BOT_RUNTIME_SOURCE_ENABLED='false',
+                SUPPORTFLOW_BOT_RUNTIME_RESULT_ENABLED='false',
+                SUPPORTFLOW_BOT_RUNTIME_DISPATCH_ENABLED='false',
+            )
+            docker(*up, 'ai-service', 'customer-service')
+            rolled_back = ask(tenant_channel, "你好")
+            with psycopg.connect(dbname='customer_db', **dsn) as customer:
+                assert customer.execute(
+                    'SELECT count(*) FROM agent_event_outbox WHERE tenant_code=%s AND session_no=%s',
+                    (tenant_code, rolled_back),
+                ).fetchone()[0] == 0
+                assert customer.execute(
+                    'SELECT count(*) FROM agent_result_receipt WHERE tenant_code=%s AND run_id=ANY(%s)',
+                    (tenant_code, runtime_run_ids),
+                ).fetchone()[0] == 2
+            frontend_logs = docker('logs', '--no-color', 'frontend', capture_output=True).stdout
+            assert all(token not in frontend_logs for token in visitor_tokens)
+        result = {'stack': 'production_compose', 'provider': 'local_synthetic',
+                  'legacy_reply': True, 'durable_reply': True, 'durable_handoff': True, 'committed_reply_receipts': 1,
+                  'runtime_terminal_state': 'SUCCEEDED', 'excluded_tenant_remained_on_legacy': True,
+                  'websocket_tokens_absent_from_frontend_access_logs': True, 'matching_runtime_trace_receipts': 2,
+                  'flag_rollback_legacy_reply_with_durable_receipts_preserved': True}
+        if monitoring:
+            from fixtures.compose_monitoring_fixture import verify_notifications
+            result['monitoring'] = verify_notifications(docker, port('prometheus', 9090), port('synthetic-model', 9088))
+        return result
+    except Exception:
+        logs = docker('logs', '--no-color', '--tail', '28', capture_output=True, profile='runtime').stdout
+        for key, value in environment.items():
+            if key.startswith('SUPPORTFLOW_') and len(value) >= 24 and key.endswith(('_PASSWORD', '_SECRET', '_KEY')):
+                logs = logs.replace(value, '[redacted]')
+        logs = re.sub(r'(?i)([?&]token=)[^&\s"]+', r'\1[redacted]', logs)
+        print(logs, file=sys.stderr)
+        raise
+    finally:
+        docker('down', '--volumes', '--remove-orphans', profile='runtime')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path)
+    parser.add_argument('--image-project', help='Use images built locally by this Compose project')
+    parser.add_argument('--monitoring', action='store_true', help='Exercise Prometheus and a local Alertmanager webhook')
+    options = parser.parse_args()
+    if options.image_project and not re.fullmatch(r'[a-z0-9][a-z0-9_-]+', options.image_project):
+        parser.error('Invalid image project name')
+    with TemporaryDirectory(prefix='supportflow-compose-smoke-') as directory:
+        result = run('supportflow-smoke-' + secrets.token_hex(5), Path(directory), options.image_project, options.monitoring)
+    report = json.dumps(result, indent=2) + '\n'
+    if options.output:
+        options.output.parent.mkdir(parents=True, exist_ok=True)
+        options.output.write_text(report, encoding='utf-8')
+    print(report, end='')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--synthetic-model']:
+        synthetic_model()
+    else:
+        main()

@@ -28,10 +28,12 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def main() -> int:
     plans = load_plan()
+    upgrading = {"customer_db", "ai_db", "ops_db"}
+    verified_upgrades = []
     with disposable_postgres() as (connect, environment):
-        # 1. Apply N-1 versions of customer_db and ai_db (omitting latest 017/018)
+        # 1. Apply the predecessor for each database changed by this release.
         for db_name, plan in plans.items():
-            subset = plan[:-1] if db_name in ("customer_db", "ai_db") else plan
+            subset = plan[:-1] if db_name in upgrading else plan
             with connect(db_name) as conn:
                 res = run_plan(conn, subset)
                 assert res["applied"] == [m.version for m in subset]
@@ -61,11 +63,12 @@ def main() -> int:
                 (pre_run_id, pre_event_id),
             )
 
-        # 3. Upgrade to latest schema N (customer_db 017 + ai_db 018)
-        for db_name in ("customer_db", "ai_db"):
+        # 3. Upgrade each of the changed databases to its current schema.
+        for db_name in sorted(upgrading):
             with connect(db_name) as conn:
                 up = run_plan(conn, plans[db_name])
                 assert up["applied"] == [plans[db_name][-1].version]
+                verified_upgrades.append(f"{db_name}_{up['applied'][0]}")
 
         # 4. Provision least-privilege runtime roles (N schema)
         passwords = {
@@ -136,7 +139,7 @@ def main() -> int:
                 (post_run_id, post_event_id),
             )
 
-    print(json.dumps({"rollback_compatibility": "ok", "verified_upgrades": ["customer_db_017", "ai_db_018"]}))
+    print(json.dumps({"rollback_compatibility": "ok", "verified_upgrades": verified_upgrades}))
     return 0
 
 

@@ -8,6 +8,10 @@ import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.HandlerMapping;
 
 import java.time.Clock;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.function.Function;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -27,6 +31,7 @@ public class InternalServiceAccessInterceptor implements HandlerInterceptor {
 
     private final String targetService;
     private final Map<String, String> callerSecrets;
+    private final Map<String, String> secondarySecrets;
     private final InternalReplayCache replayCache;
     private final Set<String> excludedPathPrefixes;
     private final Clock clock;
@@ -47,15 +52,40 @@ public class InternalServiceAccessInterceptor implements HandlerInterceptor {
             Set<String> excludedPathPrefixes,
             Clock clock
     ) {
+        this(targetService, callerSecrets, replayCache, excludedPathPrefixes, clock, key -> null);
+    }
+
+    public InternalServiceAccessInterceptor(
+            String targetService, Map<String, String> callerSecrets, InternalReplayCache replayCache,
+            Set<String> excludedPathPrefixes, Function<String, String> configuration
+    ) {
+        this(targetService, callerSecrets, replayCache, excludedPathPrefixes, Clock.systemUTC(), configuration);
+    }
+
+    private InternalServiceAccessInterceptor(
+            String targetService, Map<String, String> callerSecrets, InternalReplayCache replayCache,
+            Set<String> excludedPathPrefixes, Clock clock, Function<String, String> configuration
+    ) {
         this.targetService = targetService;
         this.callerSecrets = Map.copyOf(callerSecrets);
         this.replayCache = replayCache;
         this.excludedPathPrefixes = excludedPathPrefixes == null ? Set.of() : Set.copyOf(excludedPathPrefixes);
         this.clock = clock;
 
-        List<String> configured = this.callerSecrets.values().stream()
-                .filter(InternalServiceAuth::usable)
-                .toList();
+        List<String> configured = new ArrayList<>(callerSecrets.values().stream().filter(InternalServiceAuth::usable).toList());
+        Map<String, String> secondary = new HashMap<>();
+        for (var entry : callerSecrets.entrySet()) {
+            String name = "SUPPORTFLOW_" + targetService.toUpperCase(Locale.ROOT) + "_"
+                    + entry.getKey().toUpperCase(Locale.ROOT) + "_SECONDARY_SECRET";
+            String candidate = configuration.apply(name);
+            if (candidate == null || candidate.isBlank() || candidate.equals(entry.getValue())) continue;
+            if (!InternalServiceAuth.usable(candidate) || !InternalServiceAuth.usable(entry.getValue())) {
+                throw new IllegalArgumentException("Invalid internal service rotation configuration for " + targetService);
+            }
+            secondary.put(entry.getKey(), candidate);
+            configured.add(candidate);
+        }
+        this.secondarySecrets = Map.copyOf(secondary);
         if (new HashSet<>(configured).size() != configured.size()) {
             throw new IllegalArgumentException("Internal service caller secrets for " + targetService + " must be distinct");
         }
@@ -136,6 +166,10 @@ public class InternalServiceAccessInterceptor implements HandlerInterceptor {
                 body,
                 clock
         );
+        if (!valid && secondarySecrets.containsKey(parsed.caller())) {
+            valid = InternalServiceAuth.verify(parsed, secondarySecrets.get(parsed.caller()), targetService,
+                    endpoint.scope(), tenant, request.getMethod(), path, request.getQueryString(), body, clock);
+        }
         if (!valid) {
             response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
             return false;
@@ -159,9 +193,16 @@ public class InternalServiceAccessInterceptor implements HandlerInterceptor {
         }
 
         boolean requireReplay = endpoint.replayProtected() || MUTATING_METHODS.contains(request.getMethod());
-        if (requireReplay && !replayCache.tryConsume(parsed.caller(), parsed.target(), parsed.nonce(), parsed.expiresAt())) {
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            return false;
+        if (requireReplay) {
+            try {
+                if (!replayCache.tryConsume(parsed.caller(), parsed.target(), parsed.nonce(), parsed.expiresAt())) {
+                    response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+                    return false;
+                }
+            } catch (InternalReplayCache.Unavailable unavailable) {
+                response.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+                return false;
+            }
         }
 
         request.setAttribute(InternalCallerContext.REQUEST_ATTRIBUTE, new InternalCallerContext(

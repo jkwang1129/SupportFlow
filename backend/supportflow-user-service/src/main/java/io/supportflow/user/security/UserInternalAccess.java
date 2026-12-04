@@ -7,6 +7,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.core.Ordered;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -24,7 +25,8 @@ public class UserInternalAccess implements WebMvcConfigurer {
 
     public UserInternalAccess(
             @Value("${SUPPORTFLOW_USER_TENANT_SECRET:}") String tenantSecret,
-            @Value("${SUPPORTFLOW_USER_CUSTOMER_SECRET:}") String customerSecret
+            @Value("${SUPPORTFLOW_USER_CUSTOMER_SECRET:}") String customerSecret,
+            Environment environment
     ) {
         this.interceptor = new InternalServiceAccessInterceptor(
                 "user",
@@ -32,8 +34,8 @@ public class UserInternalAccess implements WebMvcConfigurer {
                         "TENANT", tenantSecret,
                         "CUSTOMER", customerSecret
                 ),
-                new InternalReplayCache(),
-                Set.of()
+                InternalReplayCache.configured(environment),
+                Set.of(), environment::getProperty
         );
     }
 

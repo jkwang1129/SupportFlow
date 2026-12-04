@@ -1,0 +1,24 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+rule_files:
+  - /etc/prometheus/alert_rules.yml
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: [alertmanager:9093]
+scrape_configs:
+  - job_name: supportflow-java
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets:
+          - gateway:9090
+          - user-service:9091
+          - tenant-service:9092
+          - customer-service:9093
+          - billing-service:9094
+          - ops-service:9095
+          - realtime-service:9096
+  - job_name: supportflow-ai
+    static_configs:
+      - targets: [ai-metrics-proxy:9191]

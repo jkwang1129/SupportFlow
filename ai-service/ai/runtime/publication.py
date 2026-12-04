@@ -7,7 +7,7 @@ import asyncio
 import re
 from uuid import UUID
 
-from .reply import arguments_hash
+from .reply import arguments_hash, reply_operation
 from .result import ResultClient, receipt_reference
 from .ticket_loop import TicketReadLoop
 from .tools import ToolIdentity
@@ -37,12 +37,14 @@ class TicketReplyHandler:
             raise ValueError('Configured receipt SDK required')
         self.loop, self.results, self.receipts = loop, result_client, receipt_client or result_client
 
-    def _lookup(self, context, source, snapshot, digest, key):
+    def _lookup(self, context, source, snapshot, digest, key, version='reply-v1'):
         def read():
             receipt = asyncio.run(self.receipts.receipt(source, context.lease.run_id,
                                   expected_snapshot_id=snapshot, expected_hash=digest))
-            return {'outcome': 'not-observed'} if receipt is None else receipt_reference(receipt, source, context.lease.run_id, snapshot, digest)
-        return context.step(key, 'TOOL', 'READ', dict(operation='session.reply.receipt', version='reply-v1',
+            if receipt is None:
+                return {'outcome': 'not-observed'}
+            return receipt_reference(receipt, source, context.lease.run_id, snapshot, digest, version=version)
+        return context.step(key, 'TOOL', 'READ', dict(operation=reply_operation(version) + '.receipt', version=version,
                                                       resource_ref=source.principal_ref, input_ref=str(snapshot), arguments_sha256=digest), read)
 
     def __call__(self, context):
@@ -62,12 +64,14 @@ class TicketReplyHandler:
             previous = completed[0]
             intent = previous['intent_ref']
             if (type(intent) is not dict or set(intent) != {'operation', 'version', 'resource_ref', 'input_ref', 'arguments_sha256'}
-                    or intent['operation'] != 'session.reply' or intent['version'] != 'reply-v1' or intent['resource_ref'] != source.principal_ref
+                    or intent['version'] not in ('reply-v1', 'handoff-v1')
+                    or intent['operation'] != reply_operation(intent['version']) or intent['resource_ref'] != source.principal_ref
                     or not isinstance(intent['arguments_sha256'], str)
                     or not re.fullmatch('[0-9a-f]{64}', intent['arguments_sha256'])):
                 raise PermanentFailure('REPLY_CHECKPOINT_INVALID')
             snapshot = _snapshot(intent['input_ref'])
-            found = self._lookup(context, source, snapshot, intent['arguments_sha256'], 'committed-reply-check')
+            found = self._lookup(context, source, snapshot, intent['arguments_sha256'],
+                                 'committed-reply-check', intent['version'])
             if found.get('outcome') != 'reply-committed' or found != previous['result_ref']:
                 raise PermanentFailure('REPLY_CHECKPOINT_INVALID')
             return found
@@ -77,18 +81,20 @@ class TicketReplyHandler:
         text = prepared.value.get('text') or prepared.value.get('summary')
         if not isinstance(text, str) or not text.strip():
             raise PermanentFailure('REPLY_CHECKPOINT_INVALID')
-        digest = arguments_hash(source, identity.run_id, snapshot, text)
-        intent = dict(operation='session.reply', version='reply-v1', resource_ref=source.principal_ref,
+        version = 'handoff-v1' if prepared.value.get('need_human') is True else 'reply-v1'
+        digest = arguments_hash(source, identity.run_id, snapshot, text, version=version)
+        intent = dict(operation=reply_operation(version), version=version, resource_ref=source.principal_ref,
                       input_ref=str(snapshot), arguments_sha256=digest)
 
         def publish():
             try:
-                receipt = asyncio.run(self.results.reply(source, context.lease, snapshot, text))
-                return receipt_reference(receipt, source, identity.run_id, snapshot, digest)
+                kwargs = {} if version == 'reply-v1' else {'version': version}
+                receipt = asyncio.run(self.results.reply(source, context.lease, snapshot, text, **kwargs))
+                return receipt_reference(receipt, source, identity.run_id, snapshot, digest, version=version)
             except TransientFailure:
                 # A timeout/5xx can follow an actual commit. One separately
                 # reserved READ may prove it; absence is never proof of no effect.
-                found = self._lookup(context, source, snapshot, digest, 'uncertain-reply-check')
+                found = self._lookup(context, source, snapshot, digest, 'uncertain-reply-check', version)
                 if found.get('outcome') == 'reply-committed':
                     return found
                 raise TransientFailure('REPLY_COMMIT_UNCONFIRMED') from None

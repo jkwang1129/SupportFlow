@@ -26,9 +26,18 @@ def unique_object(pairs):
     return result
 
 
+def matches(signature, canonical, primary, secondary=b''):
+    message = canonical.encode()
+    valid = hmac.compare_digest(signature, hmac.digest(primary, message, 'sha256').hex())
+    if len(secondary) >= 32 and secondary != primary:
+        valid |= hmac.compare_digest(signature, hmac.digest(secondary, message, 'sha256').hex())
+    return valid
+
+
 class RuntimeAuthMiddleware:
-    def __init__(self, app, *, prefix, secrets):
+    def __init__(self, app, *, prefix, secrets, secondary=None):
         self.app, self.prefix, self.secrets = app, prefix, secrets
+        self.secondary = secondary or {}
 
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http' or not scope['path'].startswith(self.prefix + '/ai/v1/runtime/'):
@@ -59,8 +68,7 @@ class RuntimeAuthMiddleware:
         query = scope.get('query_string', b'').decode('ascii', errors='replace')
         canonical = '\n'.join((AUDIENCE, caller, expires, scope['method'], raw_path, query, tenant,
                                hashlib.sha256(body).hexdigest()))
-        expected = hmac.digest(key, canonical.encode(), 'sha256').hex()
-        if not hmac.compare_digest(signature, expected):
+        if not matches(signature, canonical, key, self.secondary.get(caller, b'')):
             return await reject(401, 'Invalid runtime service credential')
         path = scope['path'][len(self.prefix):]
         allowed = ((scope['method'] == 'POST' and path == '/ai/v1/runtime/runs') or

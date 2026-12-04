@@ -1,6 +1,7 @@
 package io.supportflow.gateway.security;
 
 import io.supportflow.gateway.config.TenantGuardProperties;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
 import javax.crypto.Mac;
@@ -26,9 +27,21 @@ import java.util.regex.Pattern;
 public class JwtTenantParser {
 
     private final byte[] secret;
+    private final byte[] secondary;
 
     public JwtTenantParser(TenantGuardProperties properties) {
+        this(properties, "");
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public JwtTenantParser(TenantGuardProperties properties,
+                           @Value("${SUPPORTFLOW_JWT_SECONDARY_SECRET:}") String secondarySecret) {
         this.secret = properties.getJwtSecret().getBytes(StandardCharsets.UTF_8);
+        this.secondary = secondarySecret == null || secondarySecret.isBlank() || properties.getJwtSecret().equals(secondarySecret)
+                ? null : secondarySecret.getBytes(StandardCharsets.UTF_8);
+        if (secondary != null && secondary.length < 32) {
+            throw new IllegalArgumentException("Secondary JWT key is too short");
+        }
     }
 
     /** 解析结果：验签失败返回 null（调用方按"未认证"处理，不在这里抛异常） */
@@ -105,10 +118,20 @@ public class JwtTenantParser {
         if (macAlgorithm == null) {
             return false;
         }
-        Mac mac = Mac.getInstance(macAlgorithm);
-        mac.init(new SecretKeySpec(secret, macAlgorithm));
-        byte[] expected = mac.doFinal(signingInput.getBytes(StandardCharsets.UTF_8));
-        return MessageDigest.isEqual(expected, Base64.getUrlDecoder().decode(signature));
+        byte[] input = signingInput.getBytes(StandardCharsets.UTF_8);
+        byte[] signed = Base64.getUrlDecoder().decode(signature);
+        return matches(macAlgorithm, secret, input, signed)
+                || (secondary != null && matches(macAlgorithm, secondary, input, signed));
+    }
+
+    private static boolean matches(String algorithm, byte[] key, byte[] input, byte[] signature) throws Exception {
+        int bits = Integer.parseInt(algorithm.substring("HmacSHA".length()));
+        if (key.length * 8 < bits) {
+            return false;
+        }
+        Mac mac = Mac.getInstance(algorithm);
+        mac.init(new SecretKeySpec(key, algorithm));
+        return MessageDigest.isEqual(mac.doFinal(input), signature);
     }
 
     public record ParsedToken(String tenantCode, String userId, String userName, long userType, long expireAt) {

@@ -44,7 +44,7 @@ services:
     volumes:
       - attachments-data:/data
     healthcheck:
-      test: [CMD-SHELL, 'exec 3<>/dev/tcp/127.0.0.1/9000']
+      test: [CMD, curl, -fsS, -o, /dev/null, 'http://127.0.0.1:9000/health']
       interval: 5s
       timeout: 3s
       retries: 20

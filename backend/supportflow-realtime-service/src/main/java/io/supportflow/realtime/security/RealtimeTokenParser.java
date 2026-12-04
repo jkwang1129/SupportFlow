@@ -2,13 +2,11 @@ package io.supportflow.realtime.security;
 
 import io.supportflow.common.exception.BizException;
 import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.security.Keys;
+import io.supportflow.common.auth.JwtKeyRing;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
-import javax.crypto.SecretKey;
-import java.nio.charset.StandardCharsets;
 
 /**
  * 长连接令牌解析：坐席令牌（登录颁发）与访客令牌（渠道密钥换取）共用一把密钥。
@@ -25,10 +23,16 @@ public class RealtimeTokenParser {
     /** 用户类型：企业账号 */
     private static final int USER_TYPE_ENTERPRISE = 2;
 
-    private final SecretKey secretKey;
+    private final JwtKeyRing jwt;
 
-    public RealtimeTokenParser(@Value("${supportflow.auth.jwt-secret}") String secret) {
-        this.secretKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+    public RealtimeTokenParser(String secret) {
+        this(secret, "");
+    }
+
+    @Autowired
+    public RealtimeTokenParser(@Value("${supportflow.auth.jwt-secret}") String secret,
+                          @Value("${SUPPORTFLOW_JWT_SECONDARY_SECRET:}") String secondarySecret) {
+        this.jwt = new JwtKeyRing(secret, secondarySecret);
     }
 
     /**
@@ -40,11 +44,7 @@ public class RealtimeTokenParser {
         }
         Claims claims;
         try {
-            claims = Jwts.parser()
-                    .verifyWith(secretKey)
-                    .build()
-                    .parseSignedClaims(token)
-                    .getPayload();
+            claims = jwt.verify(token);
         } catch (Exception e) {
             throw new BizException(40100, "访问令牌无效或已过期");
         }

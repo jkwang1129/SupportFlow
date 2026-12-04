@@ -1,0 +1,6 @@
+# Default is local inspection. For delivery, mount a reviewed config with a test receiver.
+route:
+  receiver: inspect-locally
+  group_by: [alertname, instance]
+receivers:
+  - name: inspect-locally

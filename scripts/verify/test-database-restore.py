@@ -96,10 +96,12 @@ def seed(connect):
 def projection(connect):
     with connect('customer_db') as database:
         outbox = database.execute(
-            'SELECT tenant_code,event_id,run_id,message_id,state,attempts FROM agent_event_outbox ORDER BY tenant_code').fetchall()
+            """SELECT tenant_code,event_id,run_id,message_id,state,attempts FROM agent_event_outbox
+               WHERE tenant_code IN ('RESTORE_A','RESTORE_B') ORDER BY tenant_code""").fetchall()
     with connect('ai_db') as database:
         runs = database.execute(
-            'SELECT tenant_code,source_event_id,run_id,message_id,state,model_calls FROM agent_run ORDER BY tenant_code').fetchall()
+            """SELECT tenant_code,source_event_id,run_id,message_id,state,model_calls FROM agent_run
+               WHERE tenant_code IN ('RESTORE_A','RESTORE_B') ORDER BY tenant_code""").fetchall()
         usages = database.execute('SELECT * FROM agent_model_usage ORDER BY tenant_code,run_id,step_no').fetchall()
         quotas = database.execute('SELECT * FROM agent_model_quota ORDER BY tenant_code').fetchall()
         token_reservations = database.execute(
@@ -166,11 +168,15 @@ def main(argv=None):
                         help='also restore the RustFS attachment bucket')
     parser.add_argument('--with-services', action='store_true',
                         help='exercise Java and AI reads against the restored target')
+    parser.add_argument('--scale', type=int, default=0,
+                        help='synthetic workload multiplier (1 = 50k messages, 10k runs, 5k vectors, 200 objects)')
+    parser.add_argument('--output', type=Path, default=ROOT / '.local/verification/database-restore-drill.json')
     args = parser.parse_args(argv)
-    if args.with_services and not args.with_attachments:
-        parser.error('--with-services requires --with-attachments')
-    path = ROOT / '.local/verification/database-restore-drill.json'
-    path.unlink(missing_ok=True)
+    if not 0 <= args.scale <= 10:
+        parser.error('--scale must be between 0 and 10')
+    if (args.with_services or args.scale) and not args.with_attachments:
+        parser.error('--with-services and --scale require --with-attachments')
+    workload = None
     with ExitStack() as stack:
         source, source_env = stack.enter_context(disposable_postgres(initialize=False))
         target, target_env = stack.enter_context(disposable_postgres(initialize=False))
@@ -187,6 +193,10 @@ def main(argv=None):
             target_bucket, storage_env, target_rustfs = stack.enter_context(disposable_rustfs())
             object_archive = stack.enter_context(TemporaryFile())
             seed_attachments(source, source_bucket)
+            if args.scale:
+                from restore_workload_fixture import seed_workload, verify_workload
+                workload = seed_workload(source, source_bucket, args.scale)
+                verify_workload(source, workload)
             expected_refs = live_references(source)
             expected_knowledge = restored_knowledge(source)
             assert len(expected_refs) == 4 and len(expected_knowledge) == 1 and expected_knowledge[0][-1] == 0
@@ -198,7 +208,7 @@ def main(argv=None):
         backup_started = perf_counter()
         if args.with_attachments:
             records = backup_objects(source_bucket, BUCKET, object_archive, page_size=2)
-            assert len(records) == 5
+            assert len(records) == 5 + (workload['objects'] if workload else 0)
             verify_references(expected_refs, records)
         roles = pg(source_env, 'pg_dumpall', '--roles-only', '--no-role-passwords', '-w').stdout
         assert all(value.encode() not in roles for value in source_passwords.values()) and b' PASSWORD ' not in roles
@@ -232,6 +242,8 @@ def main(argv=None):
             restored_refs = live_references(target)
             assert restored_refs == expected_refs and restored_knowledge(target) == expected_knowledge
             matched_references = verify_references(restored_refs, records)
+        if workload:
+            verify_workload(target, workload)
         restore_and_verify_ms = round((perf_counter() - restore_started) * 1000, 3)
         assert projection(source) == expected_projection
 
@@ -268,6 +280,9 @@ def main(argv=None):
             }
             report['combined_backup_ms'] = backup_ms
             report['combined_restore_and_verify_ms'] = restore_and_verify_ms
+        if workload:
+            report['synthetic_workload'] = workload
+            report['quiesced_snapshot_rows_preserved'] = True
         if args.with_services:
             report['services'] = verify_restored_services(target, target_env, passwords, storage_env, records,
                                                           expected_projection[1], rustfs=target_rustfs)
@@ -278,8 +293,9 @@ def main(argv=None):
             verify_objects(target_bucket, BUCKET, records)
             report['schema_version'] = 'supportflow-restore-drill-v4'
             report['services']['post_repair_persistence_verified'] = True
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
+            report['combined_restore_and_service_verification_ms'] = round((perf_counter() - restore_started) * 1000, 3)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')
     print(json.dumps(report), flush=True)
 
 

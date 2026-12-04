@@ -32,6 +32,8 @@ supportflow:
   ai:
     # AI 服务内部接口地址：租户 AI 配额要拿"今日真实调用次数"（ai_usage_record 在 ai_db，归 AI 服务）
     internal-base-url: ${SUPPORTFLOW_AI_INTERNAL_URL:http://127.0.0.1:9100}
+  ops:
+    internal-base-url: ${SUPPORTFLOW_OPS_INTERNAL_URL:http://127.0.0.1:9095}
 
 management:
   endpoint:

@@ -33,6 +33,7 @@ from .circuit_breaker import (
     default_circuit_breaker_registry,
     is_transient_failure,
 )
+from .db import connect
 from .model_governance import GovernancePermit, ModelGovernance, ModelRateLimitError
 from .telemetry import mask_pii_text, start_span
 from .trace import get_trace_id
@@ -332,7 +333,10 @@ class ModelGateway:
             return 0
         messages = payload.get("messages")
         if isinstance(messages, Sequence):
-            return sum(_estimate_text_tokens(str(m.get("content") or "")) + 4 for m in messages if isinstance(m, Mapping))
+            input_tokens = sum(_estimate_text_tokens(str(m.get("content") or "")) + 4
+                               for m in messages if isinstance(m, Mapping))
+            output_limit = payload.get("max_tokens")
+            return input_tokens + (max(0, output_limit) if type(output_limit) is int else 0)
         inputs = payload.get("input")
         if isinstance(inputs, Sequence) and not isinstance(inputs, (str, bytes)):
             return sum(_estimate_text_tokens(str(item)) for item in inputs)
@@ -366,6 +370,8 @@ class ModelGateway:
         circuit_breaker: CircuitBreaker | None = None,
         sender_kwargs: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if type(timeout) not in (int, float) or not .05 <= timeout <= 300:
+            raise ModelCallFailure("MODEL_CONFIGURATION_INVALID", attempted=False)
         provider_key = self._provider_key(chosen)
         max_attempts, backoff_base = self._retry_policy(allow_retry)
         est_tokens = self._estimate_payload_tokens(payload)
@@ -374,7 +380,9 @@ class ModelGateway:
         for attempt in range(max_attempts):
             breaker = self._resolve_breaker(provider_key, explicit=circuit_breaker)
             started = time.perf_counter()
-            permit: GovernancePermit = self.governance.acquire(tenant_code, estimated_tokens=est_tokens)
+            permit: GovernancePermit = self.governance.acquire(
+                tenant_code, estimated_tokens=est_tokens, lease_seconds=int(timeout) + 30,
+            )
             try:
                 with start_span(
                     "model.invoke",
@@ -815,4 +823,11 @@ class ModelGateway:
 
 
 LLMGateway = ModelGateway
-gateway = LLMGateway(circuit_breakers=default_circuit_breaker_registry)
+def _governance_connection():
+    return connect(connect_timeout=2, options='-c lock_timeout=2000 -c statement_timeout=5000')
+
+
+gateway = LLMGateway(
+    circuit_breakers=default_circuit_breaker_registry,
+    governance=ModelGovernance(pg_connect=_governance_connection if get_settings().model_governance_postgres else None),
+)

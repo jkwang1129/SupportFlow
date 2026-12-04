@@ -7,6 +7,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.core.Ordered;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -26,7 +27,8 @@ public class TenantInternalAccess implements WebMvcConfigurer {
             @Value("${SUPPORTFLOW_TENANT_BILLING_SECRET:}") String billingSecret,
             @Value("${SUPPORTFLOW_TENANT_CUSTOMER_SECRET:}") String customerSecret,
             @Value("${SUPPORTFLOW_TENANT_GATEWAY_SECRET:}") String gatewaySecret,
-            @Value("${SUPPORTFLOW_TENANT_USER_SECRET:}") String userSecret
+            @Value("${SUPPORTFLOW_TENANT_USER_SECRET:}") String userSecret,
+            Environment environment
     ) {
         this.interceptor = new InternalServiceAccessInterceptor(
                 "tenant",
@@ -36,8 +38,8 @@ public class TenantInternalAccess implements WebMvcConfigurer {
                         "GATEWAY", gatewaySecret,
                         "USER", userSecret
                 ),
-                new InternalReplayCache(),
-                Set.of()
+                InternalReplayCache.configured(environment),
+                Set.of(), environment::getProperty
         );
     }
 

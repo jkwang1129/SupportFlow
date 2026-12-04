@@ -3,6 +3,7 @@ import argparse
 import logging
 import re
 import signal
+from pathlib import Path
 from threading import Event
 from uuid import uuid4
 
@@ -218,11 +219,15 @@ def main(argv=None):
                         help='Publish generated replies back to customer-service via TicketReplyHandler')
     parser.add_argument('--unified-host', action='store_true',
                         help='Run unified Workflow + Agent Loop + Human Handoff host')
+    parser.add_argument('--ready-file', type=Path, help='Publish successful poll and lease heartbeat times')
     parser.add_argument('--once', action='store_true', help='Run at most one due task and exit')
     args = parser.parse_args(argv)
     if args.approved_tickets_only and args.prompt_version is not None:
         parser.error('--prompt-version requires --provider')
+    marker = args.ready_file
     try:
+        if marker is not None:
+            marker.unlink(missing_ok=True)
         settings = get_settings()
         owner = 'ticket-worker:' + uuid4().hex
         worker = (build_approval_worker(settings, args.tenant, owner=owner) if args.approved_tickets_only
@@ -237,6 +242,8 @@ def main(argv=None):
         if args.once:
             worker.run_once(args.tenant)
             return 0
+        if marker is not None:
+            worker.on_progress = marker.touch
         stop = Event()
 
         def stop_polling(*_):
@@ -246,9 +253,12 @@ def main(argv=None):
         signal.signal(signal.SIGINT, stop_polling)
         worker.run_forever(stop, poll_seconds=1)
         return 0
-    except (ValueError, RuntimeError, psycopg.Error) as failure:
+    except (ValueError, RuntimeError, OSError, psycopg.Error) as failure:
         logger.error('Ticket worker stopped errorType=%s', type(failure).__name__)
         return 1
+    finally:
+        if marker is not None:
+            marker.unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

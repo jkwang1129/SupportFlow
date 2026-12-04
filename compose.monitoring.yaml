@@ -1,0 +1,40 @@
+# Merge with compose.production.yaml and explicitly enable the monitoring profile.
+services:
+  ai-metrics-proxy:
+    profiles: [monitoring]
+    image: python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    user: "65534:65534"
+    read_only: true
+    environment:
+      SUPPORTFLOW_AI_OPS_SECRET: ${SUPPORTFLOW_AI_OPS_SECRET:?Set SUPPORTFLOW_AI_OPS_SECRET}
+    command: [python, -B, /metrics_proxy.py]
+    volumes:
+      - ./scripts/monitoring/ai-metrics-proxy.py:/metrics_proxy.py:ro
+    depends_on:
+      ai-service:
+        condition: service_healthy
+    networks: [supportflow-internal]
+
+  prometheus:
+    profiles: [monitoring]
+    image: prom/prometheus@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+    volumes:
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus-data:/prometheus
+    networks: [supportflow-internal]
+
+  alertmanager:
+    profiles: [monitoring]
+    image: prom/alertmanager@sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba
+    volumes:
+      - type: bind
+        source: ${SUPPORTFLOW_ALERTMANAGER_CONFIG:-./deploy/monitoring/alertmanager.yml}
+        target: /etc/alertmanager/alertmanager.yml
+        read_only: true
+      - alertmanager-data:/alertmanager
+    networks: [supportflow-internal]
+
+volumes:
+  prometheus-data:
+  alertmanager-data:

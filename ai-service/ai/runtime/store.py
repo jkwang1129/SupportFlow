@@ -13,6 +13,7 @@ from .types import (RunInput, Limits, Lease, tenant_code, identifier, fingerprin
                     RuntimeConflict, LostLease, BudgetExceeded, ModelCapacityBusy, ModelTokenQuotaExceeded,
                     ModelCostRejected, QueueFull, ActionDenied)
 from .payloads import SCHEMAS, StepPayload, encode as encode_payload, decode as decode_payload
+from .reply import reply_operation
 from .model_usage import MODEL_OPERATIONS, payload_usage, summarize as summarize_model_usage
 from .usage_pricing import parse_price_book
 
@@ -174,10 +175,18 @@ class RuntimeStore:
             'SELECT * FROM agent_step WHERE tenant_code=%s AND run_id=%s AND step_no=%s FOR SHARE',
             (run['tenant_code'], run['run_id'], audit['step_no']),
         ).fetchone()
+        is_session_operation = audit_table == 'agent_reply_reconciliation'
+        if is_session_operation and operation is None:
+            checkpoint = step and step['intent_ref']
+            try:
+                version = checkpoint['version']
+                operation = reply_operation(version)
+            except (TypeError, KeyError, ValueError):
+                raise RuntimeConflict('Reply reconciliation ledger is inconsistent') from None
         intent = dict(operation=operation, version=version, resource_ref=run['principal_ref'],
                       input_ref=str(audit['snapshot_id']), arguments_sha256=audit['arguments_sha256'])
         expected = intent.copy()
-        if operation == 'session.reply':
+        if is_session_operation:
             expected.update(outcome='reply-committed', business_ref='message:' + str(audit['message_id']),
                             resource_ref=audit['message_no'])
         else:
@@ -205,18 +214,18 @@ class RuntimeStore:
             return self._confirmed_reconciliation(connection, run, operation, version, audit_table)
 
     def reply_reconciliation(self, tenant, run_id):
-        return self._read_reconciliation(tenant, run_id, 'session.reply', 'reply-v1', 'agent_reply_reconciliation')
+        return self._read_reconciliation(tenant, run_id, None, None, 'agent_reply_reconciliation')
 
     def ticket_reconciliation(self, tenant, run_id):
         return self._read_reconciliation(tenant, run_id, 'ticket.create', 'ticket-create-v1', 'agent_ticket_reconciliation')
 
     def confirm_reply_commit(self, candidate, receipt, operator_ref):
-        from .reconciliation import ReplyRecoveryCandidate
+        from .reconciliation import HandoffRecoveryCandidate, ReplyRecoveryCandidate
         from .result import receipt_reference
-        if type(candidate) is not ReplyRecoveryCandidate:
+        if type(candidate) not in (ReplyRecoveryCandidate, HandoffRecoveryCandidate):
             raise ValueError('Typed reply recovery observation required')
         result = receipt_reference(receipt, candidate.source, candidate.run_id,
-                                   candidate.snapshot_id, candidate.arguments_sha256)
+                                   candidate.snapshot_id, candidate.arguments_sha256, version=candidate.version)
         facts = dict(message_id=receipt.message_id, message_no=receipt.message_no, message_seq=receipt.sequence)
         return self._confirm_commit(candidate, result, facts, operator_ref, 'agent_reply_reconciliation')
 
@@ -392,6 +401,10 @@ class RuntimeStore:
     def authorize_reply(self, tenant, run_id, source_event_id, owner, fence, snapshot_id, arguments_hash):
         return self._authorize_action(tenant, run_id, source_event_id, owner, fence, snapshot_id, arguments_hash, 'session.reply', 'reply-v1')
 
+    def authorize_handoff(self, tenant, run_id, source_event_id, owner, fence, snapshot_id, arguments_hash):
+        return self._authorize_action(tenant, run_id, source_event_id, owner, fence, snapshot_id, arguments_hash,
+                                      'session.handoff', 'handoff-v1')
+
     def authorize_ticket_create(self, tenant, run_id, source_event_id, owner, fence, snapshot_id, arguments_hash,
                                 *, require_approval=False):
         return self._authorize_action(tenant, run_id, source_event_id, owner, fence, snapshot_id, arguments_hash,
@@ -399,7 +412,8 @@ class RuntimeStore:
 
     def _authorize_action(self, tenant, run_id, source_event_id, owner, fence, snapshot_id, arguments_hash, operation, version,
                           *, require_approval=False):
-        if (operation, version) not in (('session.reply', 'reply-v1'), ('ticket.create', 'ticket-create-v1')):
+        if (operation, version) not in (('session.reply', 'reply-v1'), ('session.handoff', 'handoff-v1'),
+                                        ('ticket.create', 'ticket-create-v1')):
             raise ValueError('Unsupported action authority operation')
         identifier(owner)
         if type(fence) is not int or fence < 1 or not isinstance(arguments_hash, str) or len(arguments_hash) != 64 or any(c not in '0123456789abcdef' for c in arguments_hash):

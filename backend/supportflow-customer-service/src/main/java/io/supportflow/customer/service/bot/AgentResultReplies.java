@@ -17,7 +17,13 @@ import java.util.UUID;
 /** Explicit transaction-scoped writer. No scheduler or external callback is enabled here. */
 public final class AgentResultReplies {
     public record Receipt(UUID runId, UUID eventId, UUID snapshotId, String argumentsSha256,
-                          long messageId, String messageNo, long sequence) { }
+                          long messageId, String messageNo, long sequence, String operation, String version) {
+        public Receipt(UUID runId, UUID eventId, UUID snapshotId, String argumentsSha256,
+                       long messageId, String messageNo, long sequence) {
+            this(runId, eventId, snapshotId, argumentsSha256, messageId, messageNo, sequence,
+                    "session.reply", "reply-v1");
+        }
+    }
     private record Target(long id, String no) { }
     private final JdbcTemplate jdbc;
     private final AgentSourceSnapshots snapshots;
@@ -47,7 +53,8 @@ public final class AgentResultReplies {
         if (eventId==null || runId==null) throw new IllegalArgumentException("Result references required");
         var rows = jdbc.query("SELECT * FROM agent_result_receipt WHERE tenant_code=? AND run_id=?", (row, index) ->
                 new Receipt(row.getObject("run_id", UUID.class), row.getObject("event_id", UUID.class), row.getObject("snapshot_id", UUID.class),
-                        row.getString("arguments_sha256"), row.getLong("message_id"), row.getString("message_no"), row.getLong("message_seq")),
+                        row.getString("arguments_sha256"), row.getLong("message_id"), row.getString("message_no"), row.getLong("message_seq"),
+                        row.getString("operation"), row.getString("schema_version")),
                 tenant,runId);
         if (rows.isEmpty()) return null;
         var result = rows.getFirst();
@@ -57,7 +64,7 @@ public final class AgentResultReplies {
     public Receipt append(AgentActionPermit permit, AgentReplyArguments reply) {
         if (reply==null) throw new IllegalArgumentException("Reply arguments required");
         requireScope(reply.tenant());
-        if (permit == null || permit.request().operation()!=AgentActionPermit.Operation.SESSION_REPLY
+        if (permit == null || permit.request().operation()!=reply.operation()
                 || !permit.request().tenant().equals(reply.tenant()) || !permit.request().runId().equals(reply.runId())
                 || !permit.request().eventId().equals(reply.eventId()) || !permit.request().snapshotId().equals(reply.snapshotId())
                 || !permit.request().argumentsSha256().equals(reply.argumentsSha256())) throw conflict();
@@ -91,12 +98,15 @@ public final class AgentResultReplies {
         if (!reply.content().equals(saved.content()) || !Integer.valueOf(SessionService.SENDER_BOT).equals(saved.senderType())
                 || saved.senderId()!=null || !Integer.valueOf(1).equals(saved.msgType()) || !Integer.valueOf(SessionService.VISIBLE_ALL).equals(saved.visibleTo())
                 || !Long.valueOf(session.getFirst().id()).equals(saved.sessionId()) || saved.seq()==null || saved.seq()<=0) throw conflict();
+        if (reply.operation() == AgentActionPermit.Operation.SESSION_HANDOFF) {
+            sessions.queueDurableAgentHandoff(reply.tenant(), session.getFirst().no());
+        }
         jdbc.update("""
                 INSERT INTO agent_result_receipt(tenant_code,run_id,event_id,snapshot_id,arguments_sha256,operation,schema_version,
                    step_key,step_no,fence,message_id,message_no,message_seq)
-                VALUES(?,?,?,?,?,'session.reply','reply-v1',?,?,?,?,?,?)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """, reply.tenant(), reply.runId(), reply.eventId(), reply.snapshotId(), reply.argumentsSha256(),
-                permit.stepKey(), permit.stepNo(), permit.request().fence(), Long.parseLong(saved.msgId()), saved.msgNo(), saved.seq());
+                reply.operation().wire(), reply.operation().schemaVersion(), permit.stepKey(), permit.stepNo(), permit.request().fence(), Long.parseLong(saved.msgId()), saved.msgNo(), saved.seq());
         // If another listener or DB operation consumed the short window, the
         // message, receipt, sequence and afterCommit effects must all roll back.
         validNow(permit);
@@ -104,7 +114,7 @@ public final class AgentResultReplies {
             events.publishEvent(new AgentReplyPublishedEvent(reply.tenant(), session.getFirst().no(), saved));
         }
         return new Receipt(reply.runId(), reply.eventId(), reply.snapshotId(), reply.argumentsSha256(),
-                Long.parseLong(saved.msgId()), saved.msgNo(), saved.seq());
+                Long.parseLong(saved.msgId()), saved.msgNo(), saved.seq(), reply.operation().wire(), reply.operation().schemaVersion());
     }
 
     private void validNow(AgentActionPermit permit) {

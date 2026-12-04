@@ -281,6 +281,68 @@
             }
           }
         },
+        "agent_model_gateway_lease": {
+          "columns": {
+            "expires_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "lease_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "uuid"
+            },
+            "tenant_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            }
+          },
+          "constraints": {
+            "agent_model_gateway_lease_pkey": "PRIMARY KEY (tenant_code, lease_id)"
+          },
+          "indexes": {
+            "agent_model_gateway_lease_expiry": {
+              "definition": "CREATE INDEX agent_model_gateway_lease_expiry ON public.agent_model_gateway_lease USING btree (tenant_code, expires_at)",
+              "valid": true
+            },
+            "agent_model_gateway_lease_pkey": {
+              "definition": "CREATE UNIQUE INDEX agent_model_gateway_lease_pkey ON public.agent_model_gateway_lease USING btree (tenant_code, lease_id)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": true,
+            "forced": true,
+            "policies": {
+              "agent_model_gateway_lease_guard": {
+                "check": "((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text))",
+                "command": "*",
+                "permissive": false,
+                "roles": [
+                  "supportflow_agent_runtime"
+                ],
+                "using": "((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text))"
+              },
+              "agent_model_gateway_lease_tenant": {
+                "check": "((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text))",
+                "command": "*",
+                "permissive": true,
+                "roles": [
+                  "supportflow_agent_runtime"
+                ],
+                "using": "((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text))"
+              }
+            }
+          }
+        },
         "agent_model_quota": {
           "columns": {
             "daily_cost_limit_picos": {
@@ -4621,9 +4683,8 @@
             "agent_result_receipt_arguments_sha256_check": "CHECK ((arguments_sha256 ~ '^[0-9a-f]{64}$'::text))",
             "agent_result_receipt_fence_check": "CHECK ((fence > 0))",
             "agent_result_receipt_message_seq_check": "CHECK ((message_seq > 0))",
-            "agent_result_receipt_operation_check": "CHECK (((operation)::text = 'session.reply'::text))",
+            "agent_result_receipt_operation_version_check": "CHECK (((((operation)::text = 'session.reply'::text) AND ((schema_version)::text = 'reply-v1'::text)) OR (((operation)::text = 'session.handoff'::text) AND ((schema_version)::text = 'handoff-v1'::text))))",
             "agent_result_receipt_pkey": "PRIMARY KEY (tenant_code, run_id)",
-            "agent_result_receipt_schema_version_check": "CHECK (((schema_version)::text = 'reply-v1'::text))",
             "agent_result_receipt_step_key_check": "CHECK (((step_key)::text ~ '^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$'::text))",
             "agent_result_receipt_step_no_check": "CHECK (((step_no >= 1) AND (step_no <= 100)))",
             "agent_result_receipt_tenant_code_check": "CHECK ((((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text) AND (upper((tenant_code)::text) <> 'PLATFORM'::text)))",
@@ -11812,7 +11873,9 @@
     "ops_db": {
       "database": "ops_db",
       "format": 1,
-      "functions": {},
+      "functions": {
+        "supportflow_consume_internal_nonce(digest text, expiry bigint)": "CREATE OR REPLACE FUNCTION public.supportflow_consume_internal_nonce(digest text, expiry bigint)\n RETURNS boolean\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\nDECLARE\n    current_time_utc timestamptz := clock_timestamp();\n    signed_expiry timestamptz;\n    accepted boolean;\nBEGIN\n    IF digest IS NULL OR digest !~ '^[a-f0-9]{64}$' OR expiry IS NULL THEN RETURN false; END IF;\n    signed_expiry := to_timestamp(expiry);\n    IF signed_expiry <= current_time_utc - interval '5 seconds'\n       OR signed_expiry > current_time_utc + interval '60 seconds' THEN RETURN false; END IF;\n\n    INSERT INTO public.internal_nonce_receipt(nonce_sha256, keep_until)\n        VALUES(digest, signed_expiry + interval '10 seconds')\n        ON CONFLICT(nonce_sha256) DO NOTHING;\n    accepted := FOUND;\n    DELETE FROM public.internal_nonce_receipt\n        WHERE nonce_sha256 IN (SELECT nonce_sha256 FROM public.internal_nonce_receipt\n            WHERE keep_until < current_time_utc ORDER BY keep_until LIMIT 128 FOR UPDATE SKIP LOCKED);\n    RETURN accepted;\nEND\n$function$\n"
+      },
       "tables": {
         "announcement": {
           "columns": {
@@ -12600,6 +12663,43 @@
             },
             "idx_data_export_status_time": {
               "definition": "CREATE INDEX idx_data_export_status_time ON public.data_export USING btree (status, request_time DESC)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": false,
+            "forced": false,
+            "policies": {}
+          }
+        },
+        "internal_nonce_receipt": {
+          "columns": {
+            "keep_until": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "nonce_sha256": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "text"
+            }
+          },
+          "constraints": {
+            "internal_nonce_digest_check": "CHECK ((nonce_sha256 ~ '^[a-f0-9]{64}$'::text))",
+            "internal_nonce_receipt_pkey": "PRIMARY KEY (nonce_sha256)"
+          },
+          "indexes": {
+            "internal_nonce_receipt_expiry": {
+              "definition": "CREATE INDEX internal_nonce_receipt_expiry ON public.internal_nonce_receipt USING btree (keep_until)",
+              "valid": true
+            },
+            "internal_nonce_receipt_pkey": {
+              "definition": "CREATE UNIQUE INDEX internal_nonce_receipt_pkey ON public.internal_nonce_receipt USING btree (nonce_sha256)",
               "valid": true
             }
           },
@@ -15239,6 +15339,14 @@
       {
         "checksum": "eb08362b3fe72813f3ed62db43c955c46c0367906b4d870d507fd31cb6bba2a5",
         "version": "018"
+      },
+      {
+        "checksum": "10a07e399c5b1127dff744fc36d2da07a95994947b2e1ef2a7238faea2973480",
+        "version": "019"
+      },
+      {
+        "checksum": "bfa4d06dd689013d1e5ffccfd0c9481163093050c46b63f1a15d15ce59a33823",
+        "version": "020"
       }
     ],
     "billing_db": [
@@ -15319,12 +15427,20 @@
       {
         "checksum": "56ba8f9d523c1cc89ef7796028f7a305eb8c8d1033da48afc47f0f4e47c93f2a",
         "version": "017"
+      },
+      {
+        "checksum": "c2caaa801bd4e37f80d8c0a6b64661f3ca99357f1ed485c8e277731d8151f73f",
+        "version": "018"
       }
     ],
     "ops_db": [
       {
         "checksum": "bae043c383afbda6738ac7a412a7f44694935f65c35e7e49bbf7e56621d20c3e",
         "version": "001"
+      },
+      {
+        "checksum": "70811f68139bfa1ac425876a47d6d21e18c4ce98e74c33867b4b7cf5f7e2b8f1",
+        "version": "002"
       }
     ],
     "tenant_db": [

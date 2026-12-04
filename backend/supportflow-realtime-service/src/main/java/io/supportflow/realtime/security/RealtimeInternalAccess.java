@@ -7,6 +7,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.core.Ordered;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -23,12 +24,12 @@ public class RealtimeInternalAccess implements WebMvcConfigurer {
 
     private final InternalServiceAccessInterceptor interceptor;
 
-    public RealtimeInternalAccess(@Value("${SUPPORTFLOW_REALTIME_CUSTOMER_SECRET:}") String customerSecret) {
+    public RealtimeInternalAccess(@Value("${SUPPORTFLOW_REALTIME_CUSTOMER_SECRET:}") String customerSecret, Environment environment) {
         this.interceptor = new InternalServiceAccessInterceptor(
                 "realtime",
                 Map.of("CUSTOMER", customerSecret),
-                new InternalReplayCache(),
-                Set.of("/api/realtime/internal/ticket-notices/")
+                InternalReplayCache.configured(environment),
+                Set.of("/api/realtime/internal/ticket-notices/"), environment::getProperty
         );
     }
 

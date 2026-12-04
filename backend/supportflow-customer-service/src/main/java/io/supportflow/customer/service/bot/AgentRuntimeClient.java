@@ -172,7 +172,11 @@ public final class AgentRuntimeClient implements AutoCloseable {
 
     /** Call outside the customer write transaction. Never retries a write or invents a new Run. */
     public AgentActionPermit authorizeReply(AgentActionPermit.Request action) {
-        return authorize(action,AgentActionPermit.Operation.SESSION_REPLY,false);
+        if (action.operation() != AgentActionPermit.Operation.SESSION_REPLY
+                && action.operation() != AgentActionPermit.Operation.SESSION_HANDOFF) {
+            throw new IllegalArgumentException("Invalid session result action");
+        }
+        return authorize(action, action.operation(), false);
     }
 
     public AgentActionPermit authorizeTicketCreate(AgentActionPermit.Request action) {

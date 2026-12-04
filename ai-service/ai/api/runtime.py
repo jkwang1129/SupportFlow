@@ -132,14 +132,14 @@ class ActionRequest(BaseModel):
     fence: StrictInt = Field(gt=0, le=9223372036854775807)
     snapshot_id: StrictStr = Field(min_length=36, max_length=36)
     arguments_sha256: StrictStr = Field(pattern=r'^[0-9a-f]{64}$')
-    operation: Literal['session.reply', 'ticket.create'] = 'session.reply'
-    version: Literal['reply-v1', 'ticket-create-v1'] = 'reply-v1'
+    operation: Literal['session.reply', 'session.handoff', 'ticket.create'] = 'session.reply'
+    version: Literal['reply-v1', 'handoff-v1', 'ticket-create-v1'] = 'reply-v1'
     require_approval: StrictBool = False
 
     @model_validator(mode='after')
     def operation_version_pair(self):
         if (self.operation, self.version) not in (
-                ('session.reply', 'reply-v1'), ('ticket.create', 'ticket-create-v1')):
+                ('session.reply', 'reply-v1'), ('session.handoff', 'handoff-v1'), ('ticket.create', 'ticket-create-v1')):
             raise ValueError('Unsupported action operation/version pair')
         if self.require_approval and self.operation != 'ticket.create':
             raise ValueError('Approval-bound action requires ticket creation')
@@ -221,7 +221,12 @@ def authorize(run_id: UUID, body: ActionRequest, request: Request, store=Depends
     if body.operation == 'ticket.create' and not get_settings().runtime_ticket_actions_enabled:
         raise HTTPException(503, 'Ticket action authority is disabled')
     try:
-        authorize = store.authorize_reply if body.operation == 'session.reply' else store.authorize_ticket_create
+        if body.operation == 'session.reply':
+            authorize = store.authorize_reply
+        elif body.operation == 'session.handoff':
+            authorize = store.authorize_handoff
+        else:
+            authorize = store.authorize_ticket_create
         approval_policy = {'require_approval': True} if body.require_approval else {}
         grant = authorize(tenant, run_id, body.source_event_id, body.owner, body.fence, body.snapshot_id, body.arguments_sha256,
                           **approval_policy)

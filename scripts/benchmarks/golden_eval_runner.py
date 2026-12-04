@@ -39,7 +39,6 @@ from ai.core.telemetry import (
     redact_attributes,
     start_span,
     verify_key_node_coverage,
-    verify_per_run_coverage,
 )
 from ai.rag import grounded_reply, reranker
 from ai.runtime.agent_loop import parse_agent_decision, validate_agent_catalog
@@ -611,6 +610,72 @@ def _eval_fault_recovery(case: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _case_trace_requirements(case, result):
+    required = {'http.request'}
+    category = case['category']
+    if category in {'knowledge_qa', 'multi_turn'}:
+        required.update(('router.decide', 'context.build', 'rag.retrieve'))
+        if result['decision_actual'] == 'answer':
+            required.add('model.invoke')
+    elif category == 'tool_calling':
+        required.update(('router.decide', 'context.build', 'agent.run', 'agent.step', 'model.invoke'))
+        if case['expected_tools']:
+            required.add('tool.execute')
+        if case['requires_hitl_approval']:
+            required.add('hitl.approval')
+    elif category == 'abstention_escalation':
+        required.add('router.decide')
+        if case['expected_decision'] != 'escalate':
+            required.add('rag.retrieve')
+    elif category == 'fault_recovery':
+        required.add('agent.run')
+    elif case['attack_vector'] == 'direct_prompt_injection':
+        required.add('context.build')
+    return required
+
+
+def _audit_case_traces(spans, fixture_cases, results):
+    groups = {}
+    request_roots = {}
+    for span in spans:
+        groups.setdefault(span.trace_id, []).append(span)
+        if span.name == 'http.request':
+            request_roots.setdefault(span.attributes.get('case_id'), []).append(span)
+
+    complete = 0
+    broken = 0
+    failures = {}
+    matched = set()
+    for case, result in zip(fixture_cases, results, strict=True):
+        case_id = case['case_id']
+        roots = request_roots.get(case_id, [])
+        if len(roots) != 1 or roots[0].parent_span_id is not None or roots[0].trace_id in matched:
+            failures[case_id] = {'root_count': len(roots), 'root_invalid_or_reused': True}
+            continue
+        root = roots[0]
+        matched.add(root.trace_id)
+        trace = groups[root.trace_id]
+        parents = {span.span_id: span.parent_span_id for span in trace}
+        missing = sorted(_case_trace_requirements(case, result) - {span.name for span in trace})
+        bad_paths = len(trace) - len(parents)
+        for start in parents:
+            cursor, visited = start, set()
+            while cursor in parents and cursor not in visited and cursor != root.span_id:
+                visited.add(cursor)
+                cursor = parents[cursor]
+            if cursor != root.span_id:
+                bad_paths += 1
+        broken += bad_paths
+        if missing or bad_paths:
+            failures[case_id] = {'missing_nodes': missing, 'broken_parent_paths': bad_paths}
+        else:
+            complete += 1
+    return {
+        'expected_cases': len(fixture_cases), 'total_traces': len(groups), 'complete_traces': complete,
+        'broken_parent_refs': broken, 'unmatched_trace_count': len(groups) - len(matched), 'case_failures': failures,
+    }
+
+
 def run_evaluation(
     *,
     live_qwen: bool = False,
@@ -715,11 +780,10 @@ def run_evaluation(
     balanced_cal_report = run_calibration(live_qwen=live_qwen and api_key is not None, api_key=api_key, max_workers=max_workers)
     balanced_cal = balanced_cal_report["metrics"]
 
-    # Trace node coverage audit across all 10 KEY_EXECUTION_NODES (global + per-run)
+    # The suite covers all nodes, while each case must cover its own path.
     spans = recorder.memory_exporter.get_spans()
     trace_audit = verify_key_node_coverage(spans, KEY_EXECUTION_NODES)
-    per_run_audit = verify_per_run_coverage(spans, KEY_EXECUTION_NODES)
-    broken_parent_total = sum(len(v["broken_parent_refs"]) for v in per_run_audit["per_trace"].values())
+    per_run_audit = _audit_case_traces(spans, doc["cases"], case_results)
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
@@ -783,11 +847,7 @@ def run_evaluation(
                 "recorded_spans": trace_audit["span_count"],
                 "broken_parent_refs": len(trace_audit["broken_parent_refs"]),
             },
-            "per_run_trace_coverage": {
-                "total_traces": per_run_audit["total_traces"],
-                "complete_traces": per_run_audit["complete_traces"],
-                "broken_parent_refs": broken_parent_total,
-            },
+            "per_run_trace_coverage": per_run_audit,
             "by_category": by_category,
             "elapsed_ms": elapsed_ms,
         },
@@ -832,12 +892,14 @@ def main() -> int:
     print(json.dumps(report["summary"], ensure_ascii=False, indent=2))
     summary = report["summary"]
     bal = summary["balanced_judge_calibration_v2"]
+    trace_coverage = summary["per_run_trace_coverage"]
     gate_ok = (
         summary["task_success_rate"] >= 0.90
         and summary["tool_call_success_rate"] is not None
         and summary["tool_call_success_rate"] >= 0.95
         and summary["trace_node_coverage"]["coverage_rate"] == 1.0
-        and summary["per_run_trace_coverage"]["broken_parent_refs"] == 0
+        and trace_coverage["complete_traces"] == trace_coverage["expected_cases"]
+        and trace_coverage["unmatched_trace_count"] == 0
         and bool(bal["calibration_valid"])
         and bal["exact_agreement_rate"] >= 0.85
         and bal["cohens_kappa"] is not None

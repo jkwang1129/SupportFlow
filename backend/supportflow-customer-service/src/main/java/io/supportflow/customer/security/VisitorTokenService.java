@@ -5,12 +5,11 @@ import io.supportflow.customer.dto.session.VisitorIdentity;
 import io.supportflow.customer.dto.session.VisitorPrincipal;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.security.Keys;
+import io.supportflow.common.auth.JwtKeyRing;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import javax.crypto.SecretKey;
-import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.Date;
@@ -39,16 +38,22 @@ public class VisitorTokenService {
     private static final long DEFAULT_EXPIRE_SECONDS = 12 * 3600L;
     private static final long DEFAULT_IDENTITY_EXPIRE_SECONDS = 30 * 24 * 3600L;
 
-    private final SecretKey secretKey;
+    private final JwtKeyRing jwt;
     private final long expireSeconds;
     private final long identityExpireSeconds;
 
+    public VisitorTokenService(String secret, long expireSeconds, long identityExpireSeconds) {
+        this(secret, "", expireSeconds, identityExpireSeconds);
+    }
+
+    @Autowired
     public VisitorTokenService(
             @Value("${supportflow.auth.jwt-secret}") String secret,
+            @Value("${SUPPORTFLOW_JWT_SECONDARY_SECRET:}") String secondarySecret,
             @Value("${supportflow.auth.visitor-expire-seconds:43200}") long expireSeconds,
             @Value("${supportflow.auth.visitor-identity-expire-seconds:2592000}") long identityExpireSeconds
     ) {
-        this.secretKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+        this.jwt = new JwtKeyRing(secret, secondarySecret);
         this.expireSeconds = expireSeconds > 0 ? expireSeconds : DEFAULT_EXPIRE_SECONDS;
         this.identityExpireSeconds = identityExpireSeconds > 0
                 ? identityExpireSeconds
@@ -65,7 +70,7 @@ public class VisitorTokenService {
                 .claim("sno", sessionNo)
                 .issuedAt(now)
                 .expiration(new Date(now.getTime() + expireSeconds * 1000L))
-                .signWith(secretKey)
+                .signWith(jwt.signingKey())
                 .compact();
     }
 
@@ -82,7 +87,7 @@ public class VisitorTokenService {
                 .claim("typ", TYPE_VISITOR_IDENTITY)
                 .issuedAt(now)
                 .expiration(new Date(now.getTime() + identityExpireSeconds * 1000L))
-                .signWith(secretKey)
+                .signWith(jwt.signingKey())
                 .compact();
     }
 
@@ -95,11 +100,7 @@ public class VisitorTokenService {
             return null;
         }
         try {
-            Claims claims = Jwts.parser()
-                    .verifyWith(secretKey)
-                    .build()
-                    .parseSignedClaims(token)
-                    .getPayload();
+            Claims claims = jwt.verify(token);
             Integer type = claims.get("typ", Integer.class);
             if (type == null || type != TYPE_VISITOR_IDENTITY) {
                 return null;
@@ -124,11 +125,7 @@ public class VisitorTokenService {
      */
     public VisitorPrincipal parseToken(String token) {
         try {
-            Claims claims = Jwts.parser()
-                    .verifyWith(secretKey)
-                    .build()
-                    .parseSignedClaims(token)
-                    .getPayload();
+            Claims claims = jwt.verify(token);
             if (!Integer.valueOf(TYPE_VISITOR).equals(claims.get("typ", Integer.class))
                     || claims.get("sno", String.class) == null
                     || claims.get("tnt", String.class) == null) {

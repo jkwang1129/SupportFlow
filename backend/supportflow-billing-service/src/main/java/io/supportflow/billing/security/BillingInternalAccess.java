@@ -7,6 +7,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.core.Ordered;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -23,12 +24,12 @@ public class BillingInternalAccess implements WebMvcConfigurer {
 
     private final InternalServiceAccessInterceptor interceptor;
 
-    public BillingInternalAccess(@Value("${SUPPORTFLOW_BILLING_TENANT_SECRET:}") String tenantSecret) {
+    public BillingInternalAccess(@Value("${SUPPORTFLOW_BILLING_TENANT_SECRET:}") String tenantSecret, Environment environment) {
         this.interceptor = new InternalServiceAccessInterceptor(
                 "billing",
                 Map.of("TENANT", tenantSecret),
-                new InternalReplayCache(),
-                Set.of("/api/billing/internal/usage/")
+                InternalReplayCache.configured(environment),
+                Set.of("/api/billing/internal/usage/"), environment::getProperty
         );
     }
 

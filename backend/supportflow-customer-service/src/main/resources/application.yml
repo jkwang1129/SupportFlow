@@ -38,12 +38,15 @@ supportflow:
   auth:
     jwt-secret: ${SUPPORTFLOW_JWT_SECRET}
   tenant:
+    internal-base-url: ${SUPPORTFLOW_TENANT_INTERNAL_URL:http://127.0.0.1:9092}
     # 行级安全兜底：每次借出数据库连接时把当前登录租户写进 app.tenant_code，
     # 配合 schema/customer_db_rls.sql 的 RLS 策略（漏写 WHERE tenant_code 也查不到别人的数据）。
     # 关掉它系统照常运行，但就只剩"应用层自觉过滤"这一道防线了。
     rls-enabled: ${SUPPORTFLOW_TENANT_RLS_ENABLED:true}
   user:
     internal-base-url: ${SUPPORTFLOW_USER_INTERNAL_URL:http://127.0.0.1:9091}
+  realtime:
+    base-url: ${SUPPORTFLOW_REALTIME_INTERNAL_URL:http://127.0.0.1:9096}
   ops:
     # ops-service 内部接口地址：导出审批（申请 / 校验 / 下载前消费）与开放 API 密钥校验
     # 都走它。与 user / billing 两处保持同一套写法，本地起临时实例时可以直接用环境变量指过去。

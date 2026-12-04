@@ -7,6 +7,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.env.Environment;
 import org.springframework.core.Ordered;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -28,7 +29,8 @@ public class OpsInternalAccess implements WebMvcConfigurer {
             @Value("${SUPPORTFLOW_OPS_CUSTOMER_SECRET:}") String customerSecret,
             @Value("${SUPPORTFLOW_OPS_BILLING_SECRET:}") String billingSecret,
             @Value("${SUPPORTFLOW_OPS_GATEWAY_SECRET:}") String gatewaySecret,
-            @Value("${SUPPORTFLOW_OPS_OPS_SECRET:}") String opsSecret
+            @Value("${SUPPORTFLOW_OPS_OPS_SECRET:}") String opsSecret,
+            Environment environment
     ) {
         this.interceptor = new InternalServiceAccessInterceptor(
                 "ops",
@@ -40,8 +42,8 @@ public class OpsInternalAccess implements WebMvcConfigurer {
                         "GATEWAY", gatewaySecret,
                         "OPS", opsSecret
                 ),
-                new InternalReplayCache(),
-                Set.of()
+                InternalReplayCache.configured(environment),
+                Set.of(), environment::getProperty
         );
     }
 

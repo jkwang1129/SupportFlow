@@ -48,8 +48,8 @@ def _attach_reply_publisher(ctx):
                     source_event_id=str(INPUT.source_event_id),
                     run_id=str(RUN),
                     snapshot_id=body['snapshot_id'],
-                    schema_version='reply-v1',
-                    operation='session.reply',
+                    schema_version=body['version'],
+                    operation='session.handoff' if body['version'] == 'handoff-v1' else 'session.reply',
                     arguments_sha256=body['arguments_sha256'],
                     message_id='501',
                     message_no='M501',
@@ -164,6 +164,8 @@ def test_unified_host_routes_dispute_to_human_handoff_without_tools_and_publishe
     assert len(published) == 1
     assert '转接人工' in published[0]['content']
     assert ref['outcome'] == 'reply-committed'
+    assert ref['operation'] == 'session.handoff'
+    assert published[0]['version'] == 'handoff-v1'
 
 
 def test_unified_host_pauses_hitl_ticket_proposal_without_premature_publish():

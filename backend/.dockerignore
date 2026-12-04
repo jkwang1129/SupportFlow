@@ -1,0 +1,11 @@
+**
+!pom.xml
+!supportflow-*/
+!supportflow-*/pom.xml
+!supportflow-*/src/
+!supportflow-*/src/**
+**/target
+**/target/**
+**/.env*
+**/*.pem
+**/*.key

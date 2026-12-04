@@ -5,7 +5,16 @@ from uuid import UUID
 from .types import RunInput
 
 
-def arguments_hash(value: RunInput, run_id: UUID, snapshot_id: UUID, content: str):
+def reply_operation(version: str) -> str:
+    if version == 'reply-v1':
+        return 'session.reply'
+    if version == 'handoff-v1':
+        return 'session.handoff'
+    raise ValueError('Unsupported session result version')
+
+
+def arguments_hash(value: RunInput, run_id: UUID, snapshot_id: UUID, content: str, *, version='reply-v1'):
+    operation = reply_operation(version)
     if not isinstance(content, str) or not content or len(content) > 8192 or '\0' in content:
         raise ValueError('Invalid reply text')
     # Match Java Character.isWhitespace rather than Python's wider isspace
@@ -21,6 +30,7 @@ def arguments_hash(value: RunInput, run_id: UUID, snapshot_id: UUID, content: st
         raise ValueError('Reply exceeds UTF-8 byte limit')
     run, snapshot = UUID(str(run_id)), UUID(str(snapshot_id))
     digest = hashlib.sha256(body).hexdigest()
-    canonical = '\n'.join(('supportflow-session-reply:v1', value.tenant, str(run),
+    domain = 'supportflow-session-handoff:v1' if operation == 'session.handoff' else 'supportflow-session-reply:v1'
+    canonical = '\n'.join((domain, value.tenant, str(run),
                           str(value.source_event_id), str(snapshot), digest))
     return hashlib.sha256(canonical.encode()).hexdigest()

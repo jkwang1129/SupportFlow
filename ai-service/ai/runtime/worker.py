@@ -199,6 +199,7 @@ class RuntimeWorker:
         self.approval_mode = approval_mode
         self._slot = Lock()
         self._last_tenant = None
+        self.on_progress = None
 
     def run_once(self, tenant):
         if self.tenant is not None and self.tenant != tenant:
@@ -220,6 +221,8 @@ class RuntimeWorker:
                 while not stopped.wait(self.lease_seconds / 3):
                     try:
                         self.store.heartbeat(lease, lease_seconds=self.lease_seconds)
+                        if self.on_progress is not None:
+                            self.on_progress()
                     except Exception:
                         # Do not log DSNs/provider payloads. Stop trusting this
                         # worker even when the cause is a transient DB outage.
@@ -312,5 +315,8 @@ class RuntimeWorker:
         if not isinstance(poll_seconds, (int, float)) or isinstance(poll_seconds, bool) or not 0.05 <= poll_seconds <= 5:
             raise ValueError('Invalid polling interval')
         while not stop.is_set():
-            if self.tick() is None:
+            result = self.tick()
+            if self.on_progress is not None:
+                self.on_progress()
+            if result is None:
                 stop.wait(poll_seconds)

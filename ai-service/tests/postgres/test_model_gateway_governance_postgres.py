@@ -119,3 +119,20 @@ def test_unused_reservation_release_refunds_budget_and_rejects_settled(store):
     # Settled reservation cannot be released
     with pytest.raises(psycopg.errors.RaiseException, match="already-settled"):
         store.release_unused_reservation("TENANT_A", r2["run_id"], step2["step_no"], "LATE_RELEASE")
+
+def test_separate_gateway_instances_share_tenant_concurrency(store):
+    with admin() as conn:
+        conn.execute(
+            """INSERT INTO agent_model_quota(tenant_code, max_active_steps)
+               VALUES ('TENANT_A', 1), ('TENANT_B', 1)"""
+        )
+    first = ModelGovernance(pg_connect=_runtime_connect)
+    second = ModelGovernance(pg_connect=_runtime_connect)
+
+    with first.acquire("TENANT_A", estimated_tokens=30):
+        with pytest.raises(ModelRateLimitError, match="MODEL_CONCURRENCY_LIMITED"):
+            second.acquire("TENANT_A", estimated_tokens=30)
+        with second.acquire("TENANT_B", estimated_tokens=30) as other_tenant:
+            assert other_tenant.lease_id
+    with second.acquire("TENANT_A", estimated_tokens=30) as admitted:
+        assert admitted.lease_id

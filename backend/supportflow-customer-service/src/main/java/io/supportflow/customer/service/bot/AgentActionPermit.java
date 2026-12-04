@@ -17,6 +17,7 @@ public final class AgentActionPermit {
 
     public enum Operation {
         SESSION_REPLY("session.reply", "reply-v1"),
+        SESSION_HANDOFF("session.handoff", "handoff-v1"),
         TICKET_CREATE("ticket.create", "ticket-create-v1");
 
         private final String wire;

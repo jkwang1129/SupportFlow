@@ -7,6 +7,7 @@ import psycopg
 import pytest
 
 from ai.runtime.publication import TicketReplyHandler
+from ai.runtime.reply import reply_operation
 from ai.runtime.result import ResultClient
 from ai.runtime.worker import RuntimeWorker
 from ai.runtime.types import Limits
@@ -47,7 +48,7 @@ def setup(store, mode='normal', limits=None, actions=None):
             if not committed:
                 return response({'code': 40403, 'message': 'not observed', 'data': None}, status=404)
         body = posted[0]
-        return response(dict(code=0, message='ok', data=dict(schema_version='reply-v1', operation='session.reply', tenant_code=source.tenant,
+        return response(dict(code=0, message='ok', data=dict(schema_version=body['version'], operation=reply_operation(body['version']), tenant_code=source.tenant,
                                                              source_event_id=str(source.source_event_id), run_id=str(row['run_id']), snapshot_id=body['snapshot_id'], arguments_sha256=body['arguments_sha256'],
                                                              message_id='123', message_no='BOT_MSG_1', seq='2')))
     handler = TicketReplyHandler(loop, ResultClient('http://customer.test',

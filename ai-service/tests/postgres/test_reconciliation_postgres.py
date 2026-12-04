@@ -74,6 +74,26 @@ def test_absence_does_not_change_hold_or_repost_and_following_event_remains_bloc
     assert store.claim_next(source.tenant, 'next-worker') is None
 
 
+def test_handoff_confirmation_only_uses_the_versioned_receipt_and_is_idempotent(store):
+    source, row, handler, calls, posted, *_ = setup(store, 'cancel')
+    prepare = handler.loop.prepare
+
+    def prepare_handoff(context):
+        prepared = prepare(context)
+        return replace(prepared, value={**prepared.value, 'need_human': True})
+
+    handler.loop.prepare = prepare_handoff
+    before = worker(store, handler).run_once(source.tenant)
+    assert before['error_code'] == 'SIDE_EFFECT_UNKNOWN'
+    assert posted[0]['version'] == 'handoff-v1'
+    reconciler = ReplyReconciler(store, handler.results, 'operator:handoff-recovery')
+    audit = reconciler.reconcile(source.tenant, row['run_id'])
+    assert reconciler.reconcile(source.tenant, row['run_id']) == audit
+    after = store.get(source.tenant, row['run_id'])
+    assert after['state'] == 'FAILED' and after['error_code'] == 'SIDE_EFFECT_CONFIRMED'
+    assert after['result_ref']['operation'] == 'session.handoff' and calls == ['POST', 'GET'] and count() == 1
+
+
 def test_lookup_outage_preserves_unknown_without_extra_post(store):
     source, before, handler, calls = held(store, 'lookup_down')
     with pytest.raises(TransientFailure):

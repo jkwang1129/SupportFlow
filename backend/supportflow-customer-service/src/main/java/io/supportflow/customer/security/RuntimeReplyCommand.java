@@ -28,7 +28,12 @@ public record RuntimeReplyCommand(AgentReplyArguments reply, AgentActionPermit.R
 
         String rawSnapshot = text(root, "snapshot_id");
         UUID snapshot = UUID.fromString(rawSnapshot);
-        if (!snapshot.toString().equals(rawSnapshot) || !"reply-v1".equals(text(root, "version"))) {
+        var operation = switch (text(root, "version")) {
+            case "reply-v1" -> AgentActionPermit.Operation.SESSION_REPLY;
+            case "handoff-v1" -> AgentActionPermit.Operation.SESSION_HANDOFF;
+            default -> throw invalid();
+        };
+        if (!snapshot.toString().equals(rawSnapshot)) {
             throw invalid();
         }
 
@@ -42,7 +47,8 @@ public record RuntimeReplyCommand(AgentReplyArguments reply, AgentActionPermit.R
                 call.runId(),
                 call.eventId(),
                 snapshot,
-                text(root, "content")
+                text(root, "content"),
+                operation
         );
         var action = new AgentActionPermit.Request(
                 call.tenant(),
@@ -51,7 +57,8 @@ public record RuntimeReplyCommand(AgentReplyArguments reply, AgentActionPermit.R
                 text(root, "owner"),
                 fence.longValue(),
                 snapshot,
-                text(root, "arguments_sha256")
+                text(root, "arguments_sha256"),
+                operation
         );
         if (!reply.argumentsSha256().equals(action.argumentsSha256())) {
             throw invalid();

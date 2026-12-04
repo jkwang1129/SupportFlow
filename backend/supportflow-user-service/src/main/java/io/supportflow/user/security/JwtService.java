@@ -5,12 +5,11 @@ import io.supportflow.common.auth.LoginUser;
 import io.supportflow.common.exception.BizException;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.security.Keys;
+import io.supportflow.common.auth.JwtKeyRing;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import javax.crypto.SecretKey;
-import java.nio.charset.StandardCharsets;
 import java.util.Date;
 import java.util.UUID;
 
@@ -20,14 +19,20 @@ import java.util.UUID;
 @Service
 public class JwtService {
 
-    private final SecretKey secretKey;
+    private final JwtKeyRing jwt;
     private final long expireSeconds;
 
+    public JwtService(String secret, long expireSeconds) {
+        this(secret, "", expireSeconds);
+    }
+
+    @Autowired
     public JwtService(
             @Value("${supportflow.auth.jwt-secret}") String secret,
+            @Value("${SUPPORTFLOW_JWT_SECONDARY_SECRET:}") String secondarySecret,
             @Value("${supportflow.auth.jwt-expire-seconds:7200}") long expireSeconds
     ) {
-        this.secretKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+        this.jwt = new JwtKeyRing(secret, secondarySecret);
         this.expireSeconds = expireSeconds;
     }
 
@@ -46,7 +51,7 @@ public class JwtService {
                 .claim("tnt", user.tenantCode() == null ? "" : user.tenantCode())
                 .issuedAt(now)
                 .expiration(expireAt)
-                .signWith(secretKey)
+                .signWith(jwt.signingKey())
                 .compact();
     }
 
@@ -55,11 +60,7 @@ public class JwtService {
      */
     public LoginUser parseToken(String token) {
         try {
-            Claims claims = Jwts.parser()
-                    .verifyWith(secretKey)
-                    .build()
-                    .parseSignedClaims(token)
-                    .getPayload();
+            Claims claims = jwt.verify(token);
             return new LoginUser(
                     Long.parseLong(claims.getSubject()),
                     claims.get("uno", String.class),

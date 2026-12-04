@@ -16,9 +16,13 @@ class Settings(BaseSettings):
     debug: bool = False
     api_prefix: str = "/api"
     gateway_secret: SecretStr = SecretStr("")
+    gateway_secondary_secret: SecretStr = SecretStr("")
     customer_secret: SecretStr = SecretStr("")
+    customer_secondary_secret: SecretStr = SecretStr("")
     ops_secret: SecretStr = SecretStr("")
+    ops_secondary_secret: SecretStr = SecretStr("")
     tenant_secret: SecretStr = SecretStr("")
+    tenant_secondary_secret: SecretStr = SecretStr("")
     # Receiver is opt-in until Java delivery/result integration is accepted.
     runtime_api_enabled: bool = False
     runtime_ticket_actions_enabled: bool = False
@@ -95,6 +99,7 @@ class Settings(BaseSettings):
 
     # ModelGateway 熔断、重试与租户限流治理参数
     ai_circuit_breaker_enabled: bool = True
+    model_governance_postgres: bool = False
     ai_retry_max_attempts: int = Field(default=2, ge=1, le=5)
     ai_retry_backoff_base_seconds: float = Field(default=0.25, ge=0.0, le=5.0)
     ai_tenant_rpm_limit: int = Field(default=0, ge=0, le=1000000)

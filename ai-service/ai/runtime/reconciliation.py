@@ -77,6 +77,21 @@ class ReplyRecoveryCandidate(_RecoveryCandidate):
     operation = 'session.reply'
     version = 'reply-v1'
 
+    @classmethod
+    def from_rows(cls, run, steps):
+        if cls is ReplyRecoveryCandidate and any(
+            step.get('effect') == 'WRITE' and isinstance(step.get('intent_ref'), dict)
+            and step['intent_ref'].get('operation') == 'session.handoff' for step in steps
+        ):
+            return HandoffRecoveryCandidate.from_rows(run, steps)
+        return super().from_rows(run, steps)
+
+
+@dataclass(frozen=True)
+class HandoffRecoveryCandidate(ReplyRecoveryCandidate):
+    operation = 'session.handoff'
+    version = 'handoff-v1'
+
 
 @dataclass(frozen=True)
 class TicketRecoveryCandidate(_RecoveryCandidate):

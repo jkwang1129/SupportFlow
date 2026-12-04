@@ -23,6 +23,8 @@ supportflow:
   tenant:
     # tenant-service 内部接口：支付成功后把套餐与到期时间写回租户（设计文档 §"租户开通"）
     internal-base-url: ${SUPPORTFLOW_TENANT_INTERNAL_URL:http://127.0.0.1:9092}
+  ops:
+    internal-base-url: ${SUPPORTFLOW_OPS_INTERNAL_URL:http://127.0.0.1:9095}
   billing:
     # 月度自动出账：每月 1 号 00:10 给所有活跃租户结上一个自然月的账
     #   秒 分 时 日 月 周：0 10 0 1 * ? = 每月 1 日 00:10
