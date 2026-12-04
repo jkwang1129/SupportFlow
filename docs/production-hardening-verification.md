@@ -41,7 +41,17 @@
   - 已完成全部 18 个 WP 的源码现状审计并记录至 `docs/production-hardening-progress.md`
 
 ### Phase 1 — 安全与多租户边界（WP-01 ~ WP-03）
-- *待实施后写入真实命令、输出摘要、通过/失败/跳过数与限制。*
+- **核验时间**: 2026-12-04
+- **提交范围**: `b1051acd02dc2ed82c8b8fde166a62e270ce7852` (WP-01)、`9b74bea4b7b00630cfeb6a2f1ab3255f75c4a6d5` (WP-02)、`d3be66fb315eb93f5a54180c1ce3eb3e4cfcbf80` (WP-03)
+- **Level 1 单元测试与构建**:
+  - Java 9 模块全量验证（JDK 25.0.3）: `mvn -B -f backend/pom.xml verify` → `BUILD SUCCESS`；WP-03 最终调整后重跑 `mvn -B -f backend/pom.xml -pl supportflow-customer-service -am verify` → `BUILD SUCCESS`（`supportflow-common`: 5 passed; `supportflow-customer-service`: 350 run / 193 PostgreSQL 集成测试由 Level 2 执行，0 failures, 0 errors）。
+  - 运行环境与隔离配置测试: `ai-service\.venv\Scripts\python.exe scripts\security\unit_runtime_env.py` → `3/3 OK`。
+  - Python 单元测试: `pytest tests/unit -q`（`ai-service/.venv`）→ `1318 passed, 6 skipped in 27.56s`。
+  - 前端构建与类型检查: `npm --prefix frontend run build`（`vue-tsc -b && vite build`）→ 通过（`8.00s`）。
+- **Level 2 真实 PostgreSQL 17 集成验证**:
+  - `ai-service\.venv\Scripts\python.exe scripts/verify/test-customer-rls.py --with-ai` → Java `184 passed, 0 failures, 0 errors, 0 skipped`（含 `SessionMessagePostgresTest` 幂等身份/可见性/内容冲突校验、`AgentResultRepliesPostgresTest`、`AgentTicketCreationsPostgresTest`、`AgentShadowAdmissionPostgresTest`）+ Python AI RLS `37 passed in 6.83s`。
+- **Level 3 真实跨服务安全联调**:
+  - `ai-service\.venv\Scripts\python.exe scripts/verify/test-security-flow.py` → 全部三个场景（`FRESH DEFAULT`、`LEGACY UPGRADE`、`FRESH CLI INIT`）通过：Gateway 拦截全部 `/api/*/internal/**` 与 `/actuator/gateway` 返回 `404`、签名跨服务调用成功、14 项 `cost_guard` 校验通过、真实 WebSocket 同 `sessionNo` 跨租户隔离与断线 `SYNC` 补拉（含内部备注不可见）通过、受限非超管角色与 schema 历史防篡改通过。
 
 ### Phase 2 — 可靠性与 Durable Execution（WP-04 ~ WP-06）
 - *待实施后写入。*

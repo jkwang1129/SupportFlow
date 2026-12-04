@@ -10,9 +10,9 @@
 
 | 任务编号 | Phase | 名称 | 优先级 | 完成状态 | Git Commit SHA | 实际业务入口 |
 |---|---|---|---|---|---|---|
-| WP-01 | Phase 1 | 统一内部接口认证与授权 | P0 | `NOT_STARTED` | - | Gateway `TenantGuardFilter` + 6 个 Java 服务 `/api/*/internal/**` + AI 内部鉴权 |
-| WP-02 | Phase 1 | WebSocket 全链路租户隔离 | P0 | `NOT_STARTED` | - | `supportflow-realtime-service` `/ws/realtime`、`ConnectionRegistry`、`RealtimeWebSocketHandler` |
-| WP-03 | Phase 1 | 消息幂等安全与敏感数据保护 | P0/P1 | `NOT_STARTED` | - | `SessionService#appendMessage` + Java/Python 日志与 Telemetry 脱敏 |
+| WP-01 | Phase 1 | 统一内部接口认证与授权 | P0 | `VERIFIED` | `b1051acd02dc2ed82c8b8fde166a62e270ce7852` | Gateway `TenantGuardFilter` + 6 个 Java 服务 `/api/*/internal/**` + AI 内部鉴权 |
+| WP-02 | Phase 1 | WebSocket 全链路租户隔离 | P0 | `VERIFIED` | `9b74bea4b7b00630cfeb6a2f1ab3255f75c4a6d5` | `supportflow-realtime-service` `/ws/realtime`、`ConnectionRegistry`、`RealtimeWebSocketHandler` |
+| WP-03 | Phase 1 | 消息幂等安全与敏感数据保护 | P0/P1 | `VERIFIED` | `d3be66fb315eb93f5a54180c1ce3eb3e4cfcbf80` | `SessionService#appendMessage` + Java/Python 日志与 Telemetry 脱敏 |
 | WP-04 | Phase 2 | 完善 Outbox HELD 管理与补偿 | P1 | `NOT_STARTED` | - | `AgentEventOutbox`、`AgentDispatchSchedule`、Outbox 运维管理与核销接口 |
 | WP-05 | Phase 2 | 默认客服链路持久化 | P1 | `NOT_STARTED` | - | `SessionService#scheduleBotReply` -> 持久化 Outbox -> `RuntimeWorker` -> 结果发布 |
 | WP-06 | Phase 2 | 计费用量事件可靠性 | P1 | `NOT_STARTED` | - | `BillingUsageCollector`、`usage_events`、`BillingUsageOutbox`、`UsageMeterService` |
@@ -50,14 +50,22 @@
   - `backend/supportflow-ops-service/src/main/java/io/supportflow/ops/controller/InternalSecurityController.java:40-126`
   - `backend/supportflow-realtime-service/src/main/java/io/supportflow/realtime/controller/PresenceController.java:79-157`
   - `backend/supportflow-user-service/src/main/resources/application.yml:30`
-- **修改方案**: 待 Phase 1 实施。
-- **涉及文件**: 待记录。
+- **修改方案**:
+  1. 在 Gateway `TenantGuardFilter` 统一拦截所有 `/api/*/internal/**` 与 `/api/*/internal` 并返回 `404`；收窄 Gateway Actuator 暴露端点（移除 `gateway`）与默认空 `jwtSecret`；关闭 `user-service` 默认 `captcha-debug`。
+  2. 在 `supportflow-common` 实现 `InternalServiceAuth`（`X-SupportFlow-Internal-Auth` HMAC-SHA256 绑定调用方、目标服务、租户、方法、路径、请求体哈希、时间戳、Nonce 与 Scope）、`InternalReplayCache`、`InternalBodyHashFilter` 与 `InternalServiceAccessInterceptor`（fail-closed：未声明注解的 `/internal/` 返回 `404`，区分独立 Caller 密钥与平台/租户范围）。
+  3. 为 5 个下游服务的 9 个内部 Controller 配置 `*InternalAccess` 与 `@InternalServiceEndpoint`，并全量签名 12+ 个跨服务 HTTP Client 及 AI 内部鉴权校验（收紧 `gateway` 路由白名单）。
+- **涉及文件**:
+  - `backend/supportflow-common/.../auth/{InternalServiceAuth,InternalReplayCache,InternalCallerContext,InternalServiceEndpoint,InternalBodyHashFilter,InternalServiceAccessInterceptor}.java`、`AuditLogClient.java`
+  - `backend/supportflow-gateway/.../{TenantGuardFilter,TenantGuardProperties,TenantQuotaCache,TenantUsageReporter}.java`、`application.yml`
+  - `backend/supportflow-{user,tenant,billing,ops,realtime}-service` 各 `*InternalAccess`、`*InternalController`、客户端签名类及 `*AuthTest.java`
+  - `backend/supportflow-customer-service/.../internal/{CostGuardClient,RealtimeNotifyClient,SecurityOpsClient,TenantListClient,UserNameClient,UserRoleClient}.java`
+  - `ai-service/ai/core/internal_auth.py`、`ai-service/tests/unit/test_internal_auth.py`、`scripts/security/{unit_runtime_env,acceptance_runtime,cost_guard,test_core}.py`、`scripts/{lib/local_env,setup-local-env}.py`
 - **数据库迁移**: 无。
-- **测试结果**: 待运行。
+- **测试结果**: Level 1 Java 9 模块 `mvn verify` 通过；`unit_runtime_env.py` 3/3 通过；`pytest tests/unit` 1318 通过 / 6 跳过；Level 3 `scripts/verify/test-security-flow.py` 全三场景通过（含 6 组网关 `/api/*/internal/**` 404、`/actuator/gateway` 404、`cost_guard` 14 项检查）。
 - **实际业务入口**: Gateway 路由过滤器与各服务内部控制器。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **剩余风险**: 当前 `InternalReplayCache` 为单实例内存有界缓存（100k）；多实例部署下的分布式防重放将在 Phase 6 多实例协调时统一评估与加固。
+- **Git Commit SHA**: `b1051acd02dc2ed82c8b8fde166a62e270ce7852`
+- **完成状态**: `VERIFIED`
 
 ### WP-02：WebSocket 全链路租户隔离
 - **任务编号**: WP-02
@@ -67,14 +75,19 @@
   - `backend/supportflow-realtime-service/src/main/java/io/supportflow/realtime/ws/ConnectionRegistry.java:56-68,87-98,166-175`
   - `backend/supportflow-realtime-service/src/main/java/io/supportflow/realtime/ws/RealtimeWebSocketHandler.java:78,116,435,453-502,654-658,767-783,806-831,884-901`
   - `backend/supportflow-realtime-service/src/main/java/io/supportflow/realtime/ws/IdleConnectionMonitor.java:40`
-- **修改方案**: 待 Phase 1 实施。
-- **涉及文件**: 待记录。
+- **修改方案**:
+  1. 引入复合键 `SessionKey(tenantCode, sessionNo)` 重构 `ConnectionRegistry.sessionSubscribers` 与 `RealtimeWebSocketHandler.offlineVisitors`，在订阅、广播、认领同步与重连补拉链路严格核验租户归属与访客会话绑定。
+  2. `CONNECTED` 帧改为按租户统计连接数；`saveAndBroadcast` 与 `notifyMessage` 按 `visibleTo`（`visibleTo=2` 仅坐席可见）过滤访客；修复 `IdleConnectionMonitor` 先关连接再触发离线清理；支持可配置 `SUPPORTFLOW_WS_ALLOWED_ORIGINS`。
+- **涉及文件**:
+  - `backend/supportflow-realtime-service/src/main/java/io/supportflow/realtime/ws/{SessionKey,ConnectionRegistry,IdleConnectionMonitor,RealtimeWebSocketHandler,WebSocketConfig}.java`、`config/RealtimeProperties.java`、`application.yml`
+  - `backend/supportflow-common/src/main/java/io/supportflow/common/logging/LogSanitizer.java`
+  - `backend/supportflow-realtime-service/src/test/java/io/supportflow/realtime/ws/WebSocketTenantIsolationTest.java`
 - **数据库迁移**: 无。
-- **测试结果**: 待运行。
+- **测试结果**: `WebSocketTenantIsolationTest`（同 `sessionNo` 双租户全链路隔离）通过；Level 3 `scripts/verify/test-security-flow.py` 真实 WebSocket 访客/坐席隔离、断线重连 `SYNC` 与内部备注隔离全三场景通过。
 - **实际业务入口**: `ws://*/ws/realtime` 与 `PresenceController` 下行广播。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **剩余风险**: 单实例内存会话注册表，多实例横向扩展需黏性会话或集中状态协调（将在 Phase 6 评估）。
+- **Git Commit SHA**: `9b74bea4b7b00630cfeb6a2f1ab3255f75c4a6d5`
+- **完成状态**: `VERIFIED`
 
 ### WP-03：消息幂等安全与敏感数据保护
 - **任务编号**: WP-03
@@ -90,14 +103,21 @@
   - `backend/supportflow-customer-service/src/main/java/io/supportflow/customer/nativechannel/{NativeOutboundClient.java,MailInboundPoller.java,MailOutboundSender.java}`
   - `backend/supportflow-customer-service/src/main/java/io/supportflow/customer/internal/QaAiClient.java:51,93-95,109-117`
   - `ai-service/ai/services/brain.py:659-660`, `ai-service/ai/core/speech_nls.py:120,128,184,194-195,239`, `ai-service/ai/core/telemetry.py:55-66,139-196`, `ai-service/ai/core/logging_config.py:20-42`
-- **修改方案**: 待 Phase 1 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 无（保留现有唯一索引，强化服务层校验；如有必要再评估迁移）。
-- **测试结果**: 待运行。
+- **修改方案**:
+  1. 在 `SessionService#appendMessage` 锁前与锁后双次校验 `verifyIdempotentReuse`：发送方身份不匹配拒绝访问（`40301`），消息类型/可见范围/SHA-256 摘要冲突返回 `40901` 且绝不回传原消息；在 `AgentResultReplies` 与 `AgentTicketCreations` 将幂等 key 被占冲突映射为 `40903`/`40906`；前端 `realtime.ts` 改用 `crypto.randomUUID()`。
+  2. 全栈落实现敏感日志与遥测脱敏：Java 侧使用 `LogSanitizer` 脱敏邮箱、手机号、query `?token=`、邀请码及消息正文；`QaAiClient` 默认关闭 `log-payload`；Python 侧新增 `SensitiveDataFilter` 并扩展 `telemetry.py` 脱敏邮箱/身份证号/卡号/JWT/`X-SupportFlow-*` 凭证。
+- **涉及文件**:
+  - `backend/supportflow-customer-service/src/main/java/io/supportflow/customer/service/session/SessionService.java`、`service/bot/{AgentResultReplies,AgentTicketCreations}.java`、`internal/QaAiClient.java`、`wechat/WeChatInboundService.java`、`nativechannel/{MailInboundPoller,MailOutboundSender,NativeOutboundClient}.java`
+  - `backend/supportflow-customer-service/src/test/java/io/supportflow/customer/config/{SessionMessagePostgresTest,AgentShadowAdmissionPostgresTest}.java`
+  - `backend/supportflow-realtime-service/.../AuthHandshakeInterceptor.java`、`AuthHandshakeInterceptorTest.java`、`backend/supportflow-user-service/.../MemberMailService.java`、`backend/supportflow-tenant-service/.../AiUsageClient.java`、`backend/supportflow-common/.../LogSanitizerTest.java`
+  - `frontend/src/utils/realtime.ts`
+  - `ai-service/ai/{api/speech,core/llm_gateway,core/logging_config,core/speech_nls,core/telemetry,services/brain}.py`、`ai-service/tests/unit/test_logging_redaction.py`
+- **数据库迁移**: 无（保留现有唯一索引，强化服务层校验）。
+- **测试结果**: Level 1 Java `LogSanitizerTest`、`AuthHandshakeInterceptorTest` 通过，前端 `vue-tsc -b && vite build` 通过，Python `test_logging_redaction.py` 及全量单测（1318 通过 / 6 跳过）通过；Level 2 `scripts/verify/test-customer-rls.py --with-ai`（184 条真实 PG17 测试含 `SessionMessagePostgresTest` 幂等隔离校验 + 37 条 Python AI RLS 测试）全部通过。
 - **实际业务入口**: `SessionService#appendMessage`、实时消息处理与全栈日志链路。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **剩余风险**: 业务端自定义日志仍需人工规范遵守 `LogSanitizer`；第三方 SDK 原生输出仅在 Logger Handler 层脱敏。
+- **Git Commit SHA**: `d3be66fb315eb93f5a54180c1ce3eb3e4cfcbf80`
+- **完成状态**: `VERIFIED`
 
 ### WP-04：完善 Outbox HELD 管理与补偿
 - **任务编号**: WP-04
