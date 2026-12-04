@@ -25,8 +25,13 @@ def _snapshot(value):
 
 
 class TicketReplyHandler:
-    def __init__(self, loop: TicketReadLoop, result_client: ResultClient, *, receipt_client=None):
-        if not isinstance(loop, TicketReadLoop) or not isinstance(result_client, ResultClient):
+    def __init__(self, loop, result_client: ResultClient, *, receipt_client=None):
+        has_host_loop = (
+            hasattr(loop, 'prepare')
+            and callable(loop.prepare)
+            and (hasattr(loop, 'model') or hasattr(loop, 'model_tenant'))
+        )
+        if not (isinstance(loop, TicketReadLoop) or has_host_loop) or not isinstance(result_client, ResultClient):
             raise ValueError('Explicit verified-report loop and result SDK required')
         if receipt_client is not None and not isinstance(receipt_client, ResultClient):
             raise ValueError('Configured receipt SDK required')
@@ -44,7 +49,8 @@ class TicketReplyHandler:
         context.check_active()
         identity = ToolIdentity.from_context(context)
         source = identity.source
-        if self.loop.model.profile.tenant != source.tenant:
+        bound_tenant = self.loop.model.profile.tenant if hasattr(self.loop, 'model') else self.loop.model_tenant
+        if bound_tenant != source.tenant:
             raise PermanentFailure('MODEL_PROFILE_DENIED')
         # A committed write is a past business fact. Confirm it without rebuilding
         # model context or trying to send a potentially changed report a second time.
@@ -68,7 +74,9 @@ class TicketReplyHandler:
 
         prepared = self.loop.prepare(context)
         snapshot = _snapshot(prepared.value['source_snapshot_id'])
-        text = prepared.value['text']
+        text = prepared.value.get('text') or prepared.value.get('summary')
+        if not isinstance(text, str) or not text.strip():
+            raise PermanentFailure('REPLY_CHECKPOINT_INVALID')
         digest = arguments_hash(source, identity.run_id, snapshot, text)
         intent = dict(operation='session.reply', version='reply-v1', resource_ref=source.principal_ref,
                       input_ref=str(snapshot), arguments_sha256=digest)

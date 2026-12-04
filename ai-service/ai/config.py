@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     runtime_approval_review_enabled: bool = False
     runtime_canonical_planner_history: bool = False
     runtime_ticket_proposal_enabled: bool = False
+    runtime_unified_host_enabled: bool = False
+    runtime_unified_host_tenants: str = ""
+    runtime_max_run_tokens: int = Field(default=0, ge=0, le=500000)
+    context_engine_enabled: bool = False
     runtime_ticket_mcp_url: str = ""
     runtime_ticket_mcp_secret: SecretStr = SecretStr("")
     customer_runtime_url: str = 'http://127.0.0.1:9093'
@@ -135,6 +139,16 @@ class Settings(BaseSettings):
     def rerank_key(self) -> str:
         """重排模型用哪个密钥：优先专用 rag_rerank_api_key，否则复用向量或千问密钥。"""
         return self.rag_rerank_api_key or self.embedding_api_key or self.qwen_api_key
+
+    def is_unified_host_tenant(self, tenant: str) -> bool:
+        """是否对指定租户启用统一 Workflow + Agent Loop 混合 Runtime Host。"""
+        if not self.runtime_unified_host_enabled or not tenant or tenant.upper() == "PLATFORM":
+            return False
+        raw = (self.runtime_unified_host_tenants or "").strip()
+        if not raw or raw == "*":
+            return True
+        allowed = {item.strip() for item in raw.split(",") if item.strip()}
+        return tenant in allowed
 
     # 知识库：切片参数与数据源（切片存在 customer_db，和文档表同库，租户隔离靠 tenant_code）
     kb_database_url: str = "postgresql://supportflow_kb@127.0.0.1:5432/customer_db"

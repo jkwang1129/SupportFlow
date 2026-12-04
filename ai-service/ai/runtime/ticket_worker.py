@@ -1,6 +1,7 @@
-"""Run one tenant's ticket read loop or approved ticket executions."""
+"""Run one tenant's ticket read loop, unified hybrid agent host, or approved ticket executions."""
 import argparse
 import logging
+import re
 import signal
 from threading import Event
 from uuid import uuid4
@@ -10,29 +11,158 @@ import psycopg
 from ..config import get_settings
 from ..core.llm_chat import provider_conf
 from ..core.schema_guard import runtime_missing
+from .agent_loop import AGENT_PROMPTS, AGENT_STABLE_PROMPT, CustomerAgentLoop
 from .approvals import TicketApprovals
 from .customer_tools import current_message_tool, ticket_status_tool
-from .models import ChatProfile, RuntimeChatClient
+from .embeddings import EmbeddingProfile, RuntimeEmbeddingClient
+from .intent_router import IntentRouter, KNOWN_TOOLS
+from .knowledge import KnowledgeClient, MODEL_PATTERN
+from .knowledge_tools import knowledge_search_tool
 from .mcp_ticket import McpTicketClient
+from .models import ChatProfile, RuntimeChatClient
+from .profile_tools import (
+    CustomerProfileClient,
+    SessionHistoryClient,
+    customer_profile_tool,
+    session_history_tool,
+)
 from .publication import TicketReplyHandler
 from .result import ResultClient
 from .source import SourceClient
 from .store import RuntimeStore
+from .ticket_creation import TicketCreationClient
 from .ticket_loop import TicketReadLoop
 from .ticket_prompts import STABLE_PROMPT, TICKET_PROMPTS
-from .ticket_creation import TicketCreationClient
 from .ticket_write_tool import ticket_create_tool
 from .tickets import TicketClient
 from .tools import ToolExecutor, ToolRegistry
 from .types import tenant_code
+from .unified_host import UnifiedAgentHost
 from .worker import RuntimeWorker
 
 PROVIDERS = ('qwen', 'deepseek')
+ALL_READ_SCOPES = frozenset({'ticket:read', 'customer:profile:read', 'session:history:read', 'knowledge:read'})
 logger = logging.getLogger(__name__)
 
 
-def build_worker(settings, tenant, provider, *, owner, prompt_version=STABLE_PROMPT, publish_reply=False):
+def _mcp_client(settings, secret):
+    mcp_secret = settings.runtime_ticket_mcp_secret.get_secret_value()
+    if settings.runtime_ticket_mcp_url or mcp_secret:
+        if secret == mcp_secret:
+            raise ValueError('MCP and customer credentials must be distinct')
+        return McpTicketClient(settings.runtime_ticket_mcp_url, mcp_secret)
+    return None
+
+
+def _embedding_client(settings, tenant):
+    embed_key = settings.embedding_key()
+    if not embed_key or len(embed_key) < 16:
+        return None
+    label = f'{settings.embedding_provider}:{settings.embedding_model}'
+    if not re.fullmatch(MODEL_PATTERN, label):
+        return None
+    profile = EmbeddingProfile(
+        tenant=tenant,
+        profile_ref=f'knowledge-embed-{settings.embedding_provider}-v1',
+        provider=settings.embedding_provider,
+        model=settings.embedding_model,
+        base_url=settings.embedding_base_url,
+        api_key=embed_key,
+    )
+    return RuntimeEmbeddingClient(profile)
+
+
+def build_unified_worker(
+    settings,
+    tenant,
+    provider,
+    *,
+    owner,
+    prompt_version=AGENT_STABLE_PROMPT,
+    publish_reply=True,
+    workflow_fn=None,
+):
     tenant_code(tenant)
+    if not settings.runtime_api_enabled:
+        raise ValueError('Runtime receiver must be explicitly enabled')
+    if provider not in PROVIDERS:
+        raise ValueError('An explicit supported provider is required')
+    resolved_prompt = AGENT_STABLE_PROMPT if prompt_version not in AGENT_PROMPTS else prompt_version
+    config = provider_conf(provider, getattr(settings, provider + '_api_key'),
+                           getattr(settings, provider + '_base_url'), getattr(settings, provider + '_model'))
+    profile = ChatProfile(tenant=tenant, profile_ref='unified-agent-' + provider + '-v1',
+                          prompt_version=resolved_prompt, **config)
+    base = settings.customer_runtime_url
+    secret = settings.customer_secret.get_secret_value()
+    mcp = _mcp_client(settings, secret)
+    source_client = SourceClient(base, secret)
+    access = ToolExecutor(ToolRegistry([current_message_tool(source_client)]), frozenset({'session:read'}))
+    ticket_client = TicketClient(base, secret)
+    profile_client = CustomerProfileClient(base, secret)
+    history_client = SessionHistoryClient(base, secret)
+    knowledge_client = KnowledgeClient(base, secret)
+    embedding_client = _embedding_client(settings, tenant)
+    store = RuntimeStore()
+    approvals = TicketApprovals(store) if settings.runtime_ticket_proposal_enabled else None
+    transport_hash = mcp.definition_hash() if mcp is not None else None
+    available_names = [
+        name for name in KNOWN_TOOLS
+        if name != 'search_knowledge' or embedding_client is not None
+    ]
+    router = IntentRouter(available_tools=available_names)
+    model = RuntimeChatClient(profile)
+
+    def make_loop(context) -> CustomerAgentLoop:
+        tools = [
+            ticket_status_tool(ticket_client, mcp_client=mcp),
+            customer_profile_tool(profile_client),
+            session_history_tool(history_client),
+        ]
+        if embedding_client is not None:
+            tools.append(knowledge_search_tool(context, source_client, knowledge_client, embedding_client))
+        executor = ToolExecutor(ToolRegistry(tools), ALL_READ_SCOPES)
+        return CustomerAgentLoop(
+            access,
+            executor,
+            model,
+            canonical_history=settings.runtime_canonical_planner_history,
+            transport_hash=transport_hash,
+            approvals=approvals,
+        )
+
+    host = UnifiedAgentHost(
+        access,
+        router,
+        make_loop,
+        model_tenant=tenant,
+        workflow_fn=workflow_fn,
+    )
+    handler = TicketReplyHandler(host, ResultClient(base, secret)) if publish_reply else host
+    return RuntimeWorker(store, {'runtime-v1': handler}, owner, tenant=tenant, approval_mode='without_approval')
+
+
+def build_worker(
+    settings,
+    tenant,
+    provider,
+    *,
+    owner,
+    prompt_version=STABLE_PROMPT,
+    publish_reply=False,
+    unified_host: bool | None = None,
+):
+    tenant_code(tenant)
+    use_unified = settings.is_unified_host_tenant(tenant) if unified_host is None else bool(unified_host)
+    if use_unified:
+        resolved = AGENT_STABLE_PROMPT if prompt_version == STABLE_PROMPT else prompt_version
+        return build_unified_worker(
+            settings,
+            tenant,
+            provider,
+            owner=owner,
+            prompt_version=resolved,
+            publish_reply=publish_reply,
+        )
     if not settings.runtime_api_enabled:
         raise ValueError('Runtime receiver must be explicitly enabled')
     if provider not in PROVIDERS:
@@ -43,12 +173,7 @@ def build_worker(settings, tenant, provider, *, owner, prompt_version=STABLE_PRO
                           prompt_version=prompt_version, **config)
     base = settings.customer_runtime_url
     secret = settings.customer_secret.get_secret_value()
-    mcp_secret = settings.runtime_ticket_mcp_secret.get_secret_value()
-    mcp = None
-    if settings.runtime_ticket_mcp_url or mcp_secret:
-        if secret == mcp_secret:
-            raise ValueError('MCP and customer credentials must be distinct')
-        mcp = McpTicketClient(settings.runtime_ticket_mcp_url, mcp_secret)
+    mcp = _mcp_client(settings, secret)
     access = ToolExecutor(ToolRegistry([current_message_tool(
         SourceClient(base, secret))]), frozenset({'session:read'}))
     tools = ToolExecutor(ToolRegistry([ticket_status_tool(TicketClient(
@@ -83,10 +208,12 @@ def main(argv=None):
     mode.add_argument('--provider', choices=PROVIDERS)
     mode.add_argument('--approved-tickets-only', action='store_true',
                       help='Execute existing approved ticket proposals')
-    parser.add_argument('--prompt-version', choices=tuple(TICKET_PROMPTS),
+    parser.add_argument('--prompt-version', choices=tuple(dict.fromkeys((*TICKET_PROMPTS, *AGENT_PROMPTS))),
                         help='Prompt for newly bound read tasks; defaults to the stable version')
     parser.add_argument('--publish-reply', action='store_true',
                         help='Publish generated replies back to customer-service via TicketReplyHandler')
+    parser.add_argument('--unified-host', action='store_true',
+                        help='Run unified Workflow + Agent Loop + Human Handoff host')
     parser.add_argument('--once', action='store_true', help='Run at most one due task and exit')
     args = parser.parse_args(argv)
     if args.approved_tickets_only and args.prompt_version is not None:
@@ -96,8 +223,10 @@ def main(argv=None):
         owner = 'ticket-worker:' + uuid4().hex
         worker = (build_approval_worker(settings, args.tenant, owner=owner) if args.approved_tickets_only
                   else build_worker(settings, args.tenant, args.provider, owner=owner,
-                                    prompt_version=args.prompt_version or STABLE_PROMPT,
-                                    publish_reply=args.publish_reply))
+                                    prompt_version=args.prompt_version or (
+                                        AGENT_STABLE_PROMPT if args.unified_host else STABLE_PROMPT),
+                                    publish_reply=args.publish_reply,
+                                    unified_host=True if args.unified_host else None))
         if runtime_missing():
             logger.error('Ticket worker schema or role is unavailable')
             return 1
