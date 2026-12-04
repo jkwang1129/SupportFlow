@@ -78,7 +78,23 @@
    - Level 1 (`pytest tests/unit -q`, `ai-service/.venv/Scripts/python.exe`): `1333 passed, 6 skipped` in 35.87s（含 `tests/unit/test_context_engine_integration.py`，验证 7 工具 `DEFAULT_TOOL_ALLOWLISTS`、`_PRESERVED_ID_KEYS` 以及 `brain.py` / `rag` / `CustomerAgentLoop` 在 `context_engine_enabled` 下的真实调用链）。
 
 ### Phase 4 — RAG 与统一 Model Gateway（WP-10 ~ WP-12）
-- *待实施后写入。*
+1. **WP-10 Embedding 向量空间隔离、检索索引与知识库短事务（Commit `3db1c3a`）**:
+   - Level 1/2 Schema & 迁移 (`test-schema-drift.py`, `test-versioned-migrations.py`): `customer_db_016_kb_search_indexes.sql`（`pg_trgm` + GIN + 向量模型条件索引）通过，`108` 表契约验证与 `17` 项迁移引擎测试全部通过。
+   - Level 1 (`pytest tests/unit -q`, `ai-service/.venv/Scripts/python.exe`): `1338 passed, 6 skipped` in 22.05s（含 `test_rag_vector_space_isolation.py`）。
+   - Level 1/2 (`mvn -B -f backend/pom.xml -pl supportflow-customer-service -am verify`): `supportflow-common` 5/5、`supportflow-customer-service` `369` run / `0` fail / `204` skipped。
+   - Level 2 (`test-customer-rls.py --with-ai`, PG17 实库): `191` Java PG17 测试（含新增 `KbIndexingTransactionPostgresTest` 验证 HTTP 不持行锁、`INDEX_FAILED` 独立持久化与已发布文档失败保护）+ `37` Python AI RLS 测试全部通过（9.43s）。
+2. **WP-11 RAG 检索同口径验证、默认发布隔离与严格引用核验（Commit `f471169`）**:
+   - Level 1 (`pytest tests/unit -q`): `1342 passed, 6 skipped` in 35.24s（含 `test_rag_grounding_hardening.py`）。
+   - Level 2 PG17 四路检索对比基准 (`scripts/benchmarks/rag_hard_benchmark.py --output .local/verification/rag-hard-wp11-offline.json`): `36` 题、`24` 文档、`violations=[]`、`cross_tenant_leakage=0`、`unpublished_leakage=0`、`unauthorized_citations=0`、`outcome_matches=33/36`：
+     - `keyword`: `Recall@5=0.757576`, `MRR@5=0.559091`, `NDCG@5=0.606474`, `p50=26.795ms`
+     - `vector` (offline hash): `Recall@5=0.818182`, `MRR@5=0.714141`, `NDCG@5=0.739534`, `p50=26.747ms`
+     - `hybrid_rrf`: `Recall@5=0.787879`, `MRR@5=0.620202`, `NDCG@5=0.660887`, `p50=52.25ms`
+     - `hybrid_rerank` (`lexical_hybrid`): `Recall@5=0.939394`, `MRR@5=0.664646`, `NDCG@5=0.731437`, `p50=55.67ms`
+     - 结合历史 Live Qwen 基线 `.local/verification/rag-hard-live-v3.json`（真实语义向量 `vector` 取得 `Recall@5=0.970 / MRR@5=0.871 / NDCG@5=0.895 @ 34.3ms p50`），`auto` 默认保留语义主路、混合/重排与加权 RRF 可按配置启用。
+3. **WP-12 统一 Model Gateway、默认熔断与 PG 原子治理（Commit `1c32ee6`）**:
+   - Level 1/2 Schema & 迁移 (`test-schema-drift.py`, `test-versioned-migrations.py`): `ai_db_017_model_gateway_governance.sql` 通过 `110` 表契约与 6 库迁移升级验证（`17` 项引擎测试 OK）。
+   - Level 1 (`pytest tests/unit -q`): `1347 passed, 6 skipped` in 38.75s（含 `test_model_gateway_unification.py` 验证 5 大模型入口收口、默认熔断开启、退避重试与内存并发/RPM/TPM）。
+   - Level 2 (`scripts/verify/test-agent-runtime.py`, PG17 实库): `491 passed in 571.78s`（含 `test_model_gateway_governance_postgres.py` 验证 `agent_model_rate_window` RLS 原子限流与 `agent_model_reservation_release` 未结算预留退回）。
 
 ### Phase 5 — 真实 Evaluation 与 Observability（WP-13 ~ WP-15）
 - *待实施后写入。*

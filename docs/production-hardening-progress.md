@@ -19,9 +19,9 @@
 | WP-07 | Phase 3 | 构建统一 Agent Host 与 IntentRouter | P1 | `VERIFIED` | `3f1fea7` | 统一 Agent Runtime Host、`IntentRouter`、`brain.py`、`CustomerAgentLoop` |
 | WP-08 | Phase 3 | 完善通用 Tool Calling 与 HITL | P1 | `VERIFIED` | `b8a7c20` | `ToolRegistry`、`ToolExecutor`、7 个业务工具、`TicketApprovals` |
 | WP-09 | Phase 3 | ContextEngine 与 Memory 正式集成 | P1 | `VERIFIED` | `6c0a027` | `ContextEngine` 接入 `brain.py` / `rag` / `CustomerAgentLoop` |
-| WP-10 | Phase 4 | Embedding 向量空间与知识版本治理 | P1 | `NOT_STARTED` | - | `ai/rag/store.py`、`embedding.py`、`KbService.java`、暂存/发布/回滚 |
-| WP-11 | Phase 4 | RAG 检索与 Grounding 优化 | P1 | `NOT_STARTED` | - | `ai/rag/{pipeline,graph,reranker,grounded_reply}.py` |
-| WP-12 | Phase 4 | 统一 Model Gateway 与资源治理 | P1 | `NOT_STARTED` | - | `ModelGateway`、统一调用适配器、RPM/TPM 限流、Reserve-Execute-Settle |
+| WP-10 | Phase 4 | Embedding 向量空间与知识版本治理 | P1 | `VERIFIED` | `3db1c3a` | `ai/rag/store.py`、`embedding.py`、`KbService.java`、暂存/发布/回滚 |
+| WP-11 | Phase 4 | RAG 检索与 Grounding 优化 | P1 | `VERIFIED` | `f471169` | `ai/rag/{pipeline,graph,reranker,grounded_reply}.py` |
+| WP-12 | Phase 4 | 统一 Model Gateway 与资源治理 | P1 | `VERIFIED` | `1c32ee6` | `ModelGateway`、统一调用适配器、RPM/TPM 限流、Reserve-Execute-Settle |
 | WP-13 | Phase 5 | OpenTelemetry 与 Langfuse 真实全链路集成 | P1 | `NOT_STARTED` | - | Java W3C `traceparent` + Outbox 持久化 + Python OTel SDK + Langfuse 异步导出 |
 | WP-14 | Phase 5 | 重构 Evals 与 CI 回归门禁 | P1 | `NOT_STARTED` | - | `scripts/benchmarks/golden_eval_runner.py` 等评测引擎与 CI 门禁 |
 | WP-15 | Phase 5 | 量化实验与真实业务基准测试 | P1 | `NOT_STARTED` | - | 10 项基准实验脚本与脱敏原始报告 |
@@ -254,40 +254,57 @@
 - **任务编号**: WP-10
 - **原始问题**: `ai/rag/store.py` 向量检索未按 `embedding_model` 过滤，`hybrid_search` 在远端 Embedding 降级为 `local-hash` 时仍将 hash 向量送入 pgvector 对比；`keyword_search` 使用无索引 `ILIKE`；`KbService` 在 `@Transactional` 内同步等待 180s HTTP 索引并在失败时导致 `markFailed()` 回滚。
 - **当前源码证据**: `ai-service/ai/rag/store.py:171-189,279-298,342`、`ai-service/ai/rag/pipeline.py:254-269`、`KbService.java:313,347,381,455,570,585`。
-- **修改方案**: 待 Phase 4 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 待定。
-- **测试结果**: 待运行。
-- **实际业务入口**: 知识库建索引、检索与版本发布/回滚链路。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **修改方案**: 在 `store.search` 与 `store.hybrid_search` 中强制按 `embedding_model` 过滤并阻止 `local-hash` 向量送入 pgvector 对比；在 `pipeline.py` 与 `llama_engine.py` 透传模型来源与 `vector_degraded` 标记；在 `ai/api/kb.py` 暴露过期/异构模型诊断字段（`staleEmbeddingModels`、`staleEmbeddingDocIds`）；新增 `customer_db_016_kb_search_indexes.sql` 安装 `pg_trgm`、GIN 三元组索引与向量模型条件索引；重构 `KbService.java`（`create`/`upload`/`update`/`reindex`）将 AI HTTP / RustFS IO 移出数据库长事务与行锁，并在失败时通过 `PROPAGATION_REQUIRES_NEW` 持久化 `INDEX_FAILED` / 保留已发布版本完好。
+- **涉及文件**:
+  - `ai-service/ai/rag/store.py`、`pipeline.py`、`llama_engine.py`、`ai-service/ai/api/kb.py`
+  - `backend/deploy/migrations/sql/customer_db_016_kb_search_indexes.sql`、`manifest.json`、`current-schema.json`
+  - `backend/supportflow-customer-service/src/main/java/io/supportflow/customer/service/bot/KbService.java`
+  - `backend/supportflow-customer-service/src/test/java/io/supportflow/customer/config/KbIndexingTransactionPostgresTest.java`
+  - `ai-service/tests/unit/test_rag_vector_space_isolation.py`、`test_legacy_embedding_transport.py`、`test_rag_hybrid_rerank.py`
+  - `scripts/verify/test-versioned-migrations.py`、`test-customer-rls.py`、`scripts/tests/test_migration_engine.py`
+- **数据库迁移**: `customer_db` `016` (`pg_trgm` + `idx_kb_chunk_tenant_embedding_model` + `idx_kb_chunk_content_trgm`)。
+- **测试结果**: `test-schema-drift.py` (108 表通过)；`test-versioned-migrations.py` (`015->016` 及 17 项引擎测试 OK)；`pytest tests/unit -q` -> `1338 passed, 6 skipped` (22.05s)；`mvn verify` (`supportflow-common` 5/5、`supportflow-customer-service` 369 run / 0 fail / 204 skipped)；`test-customer-rls.py --with-ai` -> `191` Java PG17 / 0 fail + `37` Python AI RLS passed (9.43s)。
+- **实际业务入口**: 知识库索引建库、文档更新/上传/重索引及 `store.search` / `hybrid_search` 检索链路。
+- **剩余风险**: 混合库切换新 Embedding 模型后，旧模型切片不参与新模型语义检索直至管理员触发重新索引（可由 `/api/ai/v1/kb/repair-status` 识别并提示）。
+- **Git Commit SHA**: `3db1c3a`
+- **完成状态**: `VERIFIED`
 
 ### WP-11：RAG 检索与 Grounding 优化
 - **任务编号**: WP-11
 - **原始问题**: Hybrid/Rerank/Grounded/Extractive/PolicyReview 默认全关闭；`verify_citations` 在默认关闭时接受 0 引用回答；`/api/ai/v1/rag/ask` 默认 `published_only=False`；此前实测中纯 `vector` 在 `Recall@5/MRR/NDCG` 均优于 `hybrid_rrf`/`hybrid_rerank`，需同口径严谨复测并决定默认策略。
 - **当前源码证据**: `ai-service/ai/config.py:108-114`、`ai-service/ai/services/rag.py:100-102`、`ai-service/ai/api/rag.py:47-52`、`.local/verification/rag-hard-live-v3.json`。
-- **修改方案**: 待 Phase 4 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 无或待定。
-- **测试结果**: 待运行。
-- **实际业务入口**: `ai/rag/{pipeline,graph,reranker,grounded_reply}.py` 与 `/api/ai/v1/rag/ask`。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **修改方案**: 新增 `rag_hybrid_vector_weight` / `rag_hybrid_keyword_weight` 加权 RRF 参数与 `rag_strict_citations` 严格引用开关；将 `/api/ai/v1/rag/ask` 的 `AskRequest.published_only` 默认收紧为 `True` 并按 `published_policy()` 拒绝非布尔值；升级 `verify_citations(..., strict=False)` 与 `graph.node_verify` 在严格模式下拒答无引用回答（`missing_citations`）或越界引用（`invalid_citation`）；完成 PG17 四路离线基准对比，结合历史 `rag-hard-live-v3.json` 确认 `auto` 保持默认、混合与重排通过 Flag 可选开启。
+- **涉及文件**:
+  - `ai-service/ai/config.py`
+  - `ai-service/ai/rag/store.py`、`pipeline.py`、`graph.py`
+  - `ai-service/ai/api/rag.py`
+  - `ai-service/ai/services/rag.py`
+  - `ai-service/tests/unit/test_rag_grounding_hardening.py`
+- **数据库迁移**: 无。
+- **测试结果**: `pytest tests/unit -q` -> `1342 passed, 6 skipped` (35.24s)；`scripts/benchmarks/rag_hard_benchmark.py --output .local/verification/rag-hard-wp11-offline.json` (PG17 4-way: `violations=[]`、`cross_tenant_leakage=0`、`unpublished_leakage=0`、`unauthorized_citations=0`、`outcome_matches=33/36`)。
+- **实际业务入口**: `/api/ai/v1/rag/ask`、`ai/rag/{pipeline,graph,store}.py` 与 `ai/services/rag.py`。
+- **剩余风险**: `rag_strict_citations` 默认 `false` 保留旧前端自由格式问答兼容；`rag_require_grounded_reply` 与新端点默认 `published_only=True` 提供生产严格兜底。
+- **Git Commit SHA**: `f471169`
+- **完成状态**: `VERIFIED`
 
 ### WP-12：统一 Model Gateway 与资源治理
 - **任务编号**: WP-12
 - **原始问题**: `ModelGateway` 未接入任何生产路径；`CircuitBreaker` 默认关闭且 `reranker.py`/`speech_nls.py` 完全绕过；缺少 RPM/TPM 限流与退避重试；两套计费账本（`ai_usage_record` vs `agent_model_*`）割裂，且预留超时不退回。
 - **当前源码证据**: `ai-service/ai/core/llm_gateway.py:53,135-535`、`chat_transport.py:113-166`、`reranker.py:289`、`speech_nls.py:117`、`RuntimeStore.java/store.py:440-615`。
-- **修改方案**: 待 Phase 4 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 待定。
-- **测试结果**: 待运行。
-- **实际业务入口**: 所有文本/向量/重排/视觉/语音模型调用。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **修改方案**: 修复 `ProviderRoute.api_key` `field()` 定义并默认开启 `CircuitBreaker`（支持环境变量或 `ai_circuit_breaker_enabled` 控制）；新建 `ai/core/model_governance.py` 实现每租户并发、RPM/TPM 滑动分钟准入与实际用量结算；扩展 `ModelGateway` 提供 `call_chat` / `call_vision` / `call_embedding` / `protect_sync` / `protect_async` 与指数退避抖动重试，并将 `llm_chat`、`llm_vision`、`embedding`、`reranker` 与 `speech_nls` 全部收口至 `gateway`（`RuntimeChatClient` 显式关闭本地重试以保持检查点一致）；新增 `ai_db_017_model_gateway_governance.sql` 建设 `agent_model_rate_window`、`agent_model_quota` 限流列及仅允许退回未结算预留的 `agent_model_reservation_release` 触发器体系。
+- **涉及文件**:
+  - `backend/deploy/migrations/sql/ai_db_017_model_gateway_governance.sql`、`40-runtime-roles.sql`、`manifest.json`、`current-schema.json`
+  - `ai-service/ai/config.py`、`ai/core/model_governance.py`、`ai/core/chat_transport.py`、`ai/core/llm_gateway.py`
+  - `ai-service/ai/core/llm_chat.py`、`llm_vision.py`、`speech_nls.py`、`ai/rag/embedding.py`、`ai/rag/reranker.py`
+  - `ai-service/ai/runtime/store.py`、`models.py`、`ai/services/brain.py`、`rag.py`
+  - `ai-service/tests/conftest.py`、`unit/test_model_gateway_unification.py`、`postgres/test_model_gateway_governance_postgres.py`、`postgres/test_runtime_store_postgres.py`
+  - `scripts/verify/test-agent-runtime.py`、`test-versioned-migrations.py`、`scripts/tests/test_migration_engine.py`
+- **数据库迁移**: `ai_db` `017` (`rpm_limit`/`tpm_limit`、`agent_model_rate_window`、`agent_model_reservation_release` + `supportflow_model_reservation_release()`)。
+- **测试结果**: `test-schema-drift.py` (110 表通过)；`test-versioned-migrations.py` (`ai_db 016->017` 及 17 项引擎测试 OK)；`pytest tests/unit -q` -> `1347 passed, 6 skipped` (38.75s)；`test-agent-runtime.py` PG17 实库 -> `491 passed` in 571.78s（含 `test_model_gateway_governance_postgres.py`）。
+- **实际业务入口**: 全平台对话、RAG 问答/重排、向量化、视觉识别、语音 ASR/TTS 与 Runtime Model 调用。
+- **剩余风险**: 在无数据库测试模式下 `ModelGovernance` 使用进程内时间窗计数，多实例部署须传入 PostgreSQL `pg_connect` 启用全局 `agent_model_rate_window`。
+- **Git Commit SHA**: `1c32ee6`
+- **完成状态**: `VERIFIED`
 
 ### WP-13：OpenTelemetry 与 Langfuse 真实全链路集成
 - **任务编号**: WP-13
