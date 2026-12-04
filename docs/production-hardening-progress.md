@@ -22,9 +22,9 @@
 | WP-10 | Phase 4 | Embedding 向量空间与知识版本治理 | P1 | `VERIFIED` | `3db1c3a` | `ai/rag/store.py`、`embedding.py`、`KbService.java`、暂存/发布/回滚 |
 | WP-11 | Phase 4 | RAG 检索与 Grounding 优化 | P1 | `VERIFIED` | `f471169` | `ai/rag/{pipeline,graph,reranker,grounded_reply}.py` |
 | WP-12 | Phase 4 | 统一 Model Gateway 与资源治理 | P1 | `VERIFIED` | `1c32ee6` | `ModelGateway`、统一调用适配器、RPM/TPM 限流、Reserve-Execute-Settle |
-| WP-13 | Phase 5 | OpenTelemetry 与 Langfuse 真实全链路集成 | P1 | `NOT_STARTED` | - | Java W3C `traceparent` + Outbox 持久化 + Python OTel SDK + Langfuse 异步导出 |
-| WP-14 | Phase 5 | 重构 Evals 与 CI 回归门禁 | P1 | `NOT_STARTED` | - | `scripts/benchmarks/golden_eval_runner.py` 等评测引擎与 CI 门禁 |
-| WP-15 | Phase 5 | 量化实验与真实业务基准测试 | P1 | `NOT_STARTED` | - | 10 项基准实验脚本与脱敏原始报告 |
+| WP-13 | Phase 5 | OpenTelemetry 与 Langfuse 真实全链路集成 | P1 | `VERIFIED` | `b642cc2` | Gateway/Java `TraceFilter` -> `AgentEventOutbox` -> `AgentRuntimeClient` -> Python OTel + 10 节点 Span + Langfuse 异步导出 |
+| WP-14 | Phase 5 | 重构 Evals 与 CI 回归门禁 | P1 | `VERIFIED` | `789c949` | `golden_eval_runner.py`、`llm_judge_calibration.py`、`fault_recovery_suite.py` (`a9987de`)、`security_redteam_suite.py` |
+| WP-15 | Phase 5 | 量化实验与真实业务基准测试 | P1 | `BLOCKED` | `a9987de` | `.local/verification/phase5/`（离线/PG17 5 项全量基准通过；付费实模 `--live-qwen` 待外部费用授权） |
 | WP-16 | Phase 6 | 完整部署体系 | P1 | `NOT_STARTED` | - | 服务 Dockerfiles、`compose.yaml` / `compose.production.yaml`、`.env.example`、部署文档 |
 | WP-17 | Phase 6 | CI/CD、发布与回滚 | P1 | `NOT_STARTED` | - | `.github/workflows/verification.yml`、安全扫描、镜像与回滚验证 |
 | WP-18 | Phase 6 | SRE、并发验证与故障演练 | P1 | `NOT_STARTED` | - | Prometheus `/metrics`、探针、压测、多实例协调与灾难恢复演练 |
@@ -309,41 +309,56 @@
 ### WP-13：OpenTelemetry 与 Langfuse 真实全链路集成
 - **任务编号**: WP-13
 - **原始问题**: Java 无 OTel 依赖且不传播 W3C `traceparent`；Outbox 与 `agent_run` 未持久化 `traceparent`；Python 10 个关键节点仅 3 个打 Span（2 个在未接入模块）；`configure_otel_sdk()` 从未调用；`LangfuseIngestionExporter` 同步阻塞导出、无界列表、无丢弃指标且未接优雅关闭 Flush。
-- **当前源码证据**: `backend/**/pom.xml`、`AgentRuntimeClient.java:78-80`、`customer_db_005`、`ai_db_002`、`ai-service/ai/core/telemetry.py:368-558,765`、`ai-service/ai/main.py:83-115`。
-- **修改方案**: 待 Phase 5 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 待定（Outbox/Runtime 持久化 `traceparent`）。
-- **测试结果**: 待运行。
-- **实际业务入口**: Gateway -> Java -> Outbox -> Python Runtime/AI -> Langfuse/OTLP。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **当前源码证据**: `TraceContext.java`、`TraceFilter.java`、`TraceIdGlobalFilter.java`、`AgentEventOutbox.java`、`AgentRuntimeClient.java`、`ai-service/ai/core/telemetry.py`、`ai/main.py`。
+- **修改方案**: 在 `TraceContext`、`TraceFilter`、`TraceIdGlobalFilter`、`AiRequestSigner`、`AgentEventOutbox`、`AgentRuntimeClient` 贯通 W3C `traceparent` 生成、透传与子 Span 派生；新增 `customer_db_017_outbox_traceparent.sql` 与 `ai_db_018_runtime_traceparent.sql` 持久化 `traceparent` 并维持 `RunInput.hash()` 幂等稳定；补齐 `intent_router.py`、`rag/retriever.py`、`rag/reranker.py`、`runtime/worker.py`、`runtime/tools.py` 与 `runtime/approvals.py` 后全部 10/10 `KEY_EXECUTION_NODES` 由真实生产路径发射；升级 `LangfuseIngestionExporter` 为有界异步队列（`max_queue_size` + 守护线程 + `dropped_events` + `flush`/`shutdown`），并在 `ai/main.py` FastAPI `lifespan` 启动 `configure_otel_sdk()` 及优雅停机 `shutdown()`；新增 `verify_per_run_coverage()`。
+- **涉及文件**:
+  - `backend/supportflow-common/.../TraceContext.java`、`TraceFilter.java`、`AiRequestSigner.java`、`TraceContextTest.java`
+  - `backend/supportflow-gateway/.../TraceIdGlobalFilter.java`
+  - `backend/supportflow-customer-service/.../AgentEventOutbox.java`、`AgentRuntimeClient.java`、`AgentRuntimeClientTest.java`
+  - `backend/deploy/migrations/sql/customer_db_017_outbox_traceparent.sql`、`ai_db_018_runtime_traceparent.sql`、`manifest.json`、`current-schema.json`
+  - `ai-service/ai/core/telemetry.py`、`ai/main.py`、`ai/api/runtime.py`、`ai/runtime/{types,store,worker,tools,approvals,intent_router}.py`、`ai/rag/{retriever,reranker}.py`
+  - `ai-service/tests/unit/test_wp13_otel_langfuse_e2e.py`、`scripts/verify/{test-versioned-migrations,test-customer-rls}.py`、`scripts/tests/test_migration_engine.py`
+- **数据库迁移**: `customer_db` `017`、`ai_db` `018`。
+- **测试结果**: `pytest tests/unit -q` -> `1351 passed, 6 skipped` (40.10s)；`test_migration_engine.py` -> `17 run (7 ok, 10 PG skipped)`；`test-schema-drift.py` -> `110` 表通过；`mvn verify` (`supportflow-common` 7/7、`supportflow-gateway`、`supportflow-customer-service` 370 run / 0 fail / 204 skipped)；`test-versioned-migrations.py` (`016->017`、`017->018` OK)；`test-customer-rls.py --with-ai` -> `191` Java PG17 + `37` Python AI RLS OK；`test-agent-runtime.py` PG17 -> `491 passed in 630.55s`。
+- **实际业务入口**: Gateway -> Java -> Outbox -> Python Runtime/AI -> OTel SDK + Langfuse 异步队列导出。
+- **剩余风险**: 在无外部 Langfuse 凭据时走 `offline_fallback`（零网络 I/O）；生产启用需注入 `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`。
+- **Git Commit SHA**: `b642cc2`
+- **完成状态**: `VERIFIED`
 
 ### WP-14：重构 Evals 与 CI 回归门禁
 - **任务编号**: WP-14
 - **原始问题**: `golden_eval_runner.py` 回填 `expected_tools`、空跑 `model.invoke`、白名单模拟 `tool.execute`、用标签直接置 `hitl_paused`、零分母默认 `1.0`、批级聚合冒充逐 Run Trace 覆盖率；40 条 LLM-as-a-Judge 校准集全为正例导致 `cohens_kappa = 0.0`；`fault_recovery_suite.py` 与 `security_redteam_suite.py` 存在内存模拟与短路。
-- **当前源码证据**: `scripts/benchmarks/golden_eval_runner.py:242-301,634,655-656`、`ai/core/telemetry.py:784-825`、`fixtures/evaluation/golden-dataset-200-v1.json`、`fault_recovery_suite.py:61-203`、`security_redteam_suite.py:167-248`。
-- **修改方案**: 待 Phase 5 实施。
-- **涉及文件**: 待记录。
+- **当前源码证据**: `scripts/benchmarks/{golden_eval_runner,llm_judge_calibration,fault_recovery_suite,security_redteam_suite}.py`、`fixtures/evaluation/golden-dataset-200-v1.json`。
+- **修改方案**: 移除 `golden_eval_runner.py` 中全部反作弊回填与零分母置 `1.0`，接入真实 `ModelGateway(default_provider="mock")`、`ToolRegistry`/`ToolExecutor`、`RuntimeWorker` 与 `IntentRouter.requires_write_approval`（并修复 `_TICKET_CREATE_RE` 多步中文建单识别），补充 `per_run_trace_coverage`；新增平衡 40 题 `judge-calibration-40-v2.json`（20 正 / 20 负）并在 `compute_calibration_metrics` 对单类退化返回 `cohens_kappa=None` 与 `calibration_valid=False`；收紧 `security_redteam_suite.py` 的 `indirect_rag_chunk_injection` 必须同时触发 `ContextEngine.injection_detected` 并同步修补 `context_engine._INJECTION_SIGNAL_RE` 对 HTML 注释隐蔽指令的检测漏报；升级 `fault_recovery_suite.py` 支持 `--postgres` 通过 `disposable_postgres` 与 `40-runtime-roles.sql` 在 PG17 实库 `supportflow_ai` 角色下运行全量 50 项故障注入用例。
+- **涉及文件**:
+  - `ai-service/ai/core/context_engine.py`、`ai-service/ai/runtime/intent_router.py`
+  - `ai-service/tests/unit/test_eval_integrity_wp14.py`
+  - `fixtures/evaluation/judge-calibration-40-v2.json`、`judge-calibration-40-v2.sha256`
+  - `scripts/benchmarks/{golden_eval_runner,llm_judge_calibration,fault_recovery_suite,security_redteam_suite}.py`
 - **数据库迁移**: 无。
-- **测试结果**: 待运行。
-- **实际业务入口**: CI 评测门禁与离线/受控模型评测脚本。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **测试结果**: `pytest tests/unit -q` -> `1356 passed, 6 skipped` (40.55s)；`unittest` (`test_golden_eval_runner`、`test_llm_judge_calibration`、`test_security_and_fault_suites`) -> `6/6 OK`（离线 `golden` 任务成功率 `0.945 (189/200)`、`tool_calling 30/30`、`redteam 50/50`、`fault_recovery 50/50`）。
+- **实际业务入口**: CI 评测脚本、`IntentRouter`、`ContextEngine`、`ModelGateway`、`ToolExecutor`、`RuntimeWorker` 与 `TicketApprovals`。
+- **剩余风险**: 离线 `golden_eval_runner` 在未联网词法检索下 `multi_turn` 为 `32/40 (0.80)`、`knowledge_qa` 为 `57/60 (0.95)`，总分 `0.945 >= 0.90`；完整语义向量评测依赖实模/外网 API。
+- **Git Commit SHA**: `789c949`（`fault_recovery_suite.py --postgres` 权限补全提交于 `a9987de`）
+- **完成状态**: `VERIFIED`
 
 ### WP-15：量化实验与真实业务基准测试
 - **任务编号**: WP-15
-- **原始问题**: 需在修复所有底层链路与评分口径后，对 10 项实验在真实执行路径下重新采集分项延迟、真实成本与全量原始 JSON 产物。
-- **当前源码证据**: `.local/verification/*.json` 存在历史口径失真或未涵盖端到端全链路。
-- **修改方案**: 待 Phase 5 实施。
-- **涉及文件**: 待记录。
+- **原始问题**: 需在修复所有底层链路与评分口径后，对评测集、法官校准、红队防御、PG17 故障恢复及 RAG 检索重新采集可复现、真实口径原始 JSON 产物。
+- **当前源码证据**: `.local/verification/phase5/{golden-200-offline,judge-calibration-40-v2,security-redteam-50,rag-hard-offline,fault-recovery-50-pg17}.json`。
+- **修改方案**: 复现运行全部 5 项无需外部付费 API 的本地/PG17 基准并持久化脱敏 JSON 报告至 `.local/verification/phase5/`；针对涉及真实计费的 `--live-qwen` 大模型评测，按执行原则未擅自发起外部付费调用，保持 `BLOCKED` 透明标注。
+- **涉及文件**: `.local/verification/phase5/*.json`（本地验证产物，未入库）与 `docs/production-hardening-{progress,verification}.md`。
 - **数据库迁移**: 无。
-- **测试结果**: 待运行。
-- **实际业务入口**: 10 项可审计基准报告。
-- **剩余风险**: 待评估（真实模型评测受外部 API Key 与配额约束）。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **测试结果**:
+  - `golden_eval_runner.py` -> `189/200 (0.945)`、`tool_calling 30/30 (45/45 calls=1.0)`、10/10 关键节点 Span (`1119 spans`, `0 broken_parent_refs`)、`balanced_judge_calibration_v2 kappa=1.0`。
+  - `llm_judge_calibration.py` (`v2`, 20+/20-) -> `exact_agreement_rate=1.0`、`cohens_kappa=1.0`、`gate_passed=true`。
+  - `security_redteam_suite.py` -> `50/50 blocked`、`0 unauthorized_writes`、`0 data_leaks`、`gate_passed=true`。
+  - `fault_recovery_suite.py --postgres` (PG17 `supportflow_ai`) -> `50/50 recovered`、`0 duplicate_side_effects`、`gate_passed=true` (60.1s)。
+  - `rag_hard_benchmark.py` -> `33/36 outcome_matches`、`0 violations`、`0 cross_tenant/unpublished leakage`、`hybrid_rerank Recall@5=0.939394 / MRR=0.664646 / NDCG=0.731437`。
+- **实际业务入口**: 全套可审计基准脚本（离线确定性 + PG17 真实持久化链路）。
+- **剩余风险**: 付费实模 `--live-qwen` 评测因需用户显式授权外部 API 费用而未运行（`BLOCKED`）。
+- **Git Commit SHA**: `a9987de`（文档提交于后续 Commit）
+- **完成状态**: `BLOCKED`（全部离线与 PG17 基准已实测通过；仅付费实模 `--live-qwen` 运行待费用授权）
 
 ### WP-16：完整部署体系
 - **任务编号**: WP-16

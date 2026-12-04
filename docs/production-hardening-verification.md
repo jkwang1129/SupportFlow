@@ -97,7 +97,21 @@
    - Level 2 (`scripts/verify/test-agent-runtime.py`, PG17 实库): `491 passed in 571.78s`（含 `test_model_gateway_governance_postgres.py` 验证 `agent_model_rate_window` RLS 原子限流与 `agent_model_reservation_release` 未结算预留退回）。
 
 ### Phase 5 — 真实 Evaluation 与 Observability（WP-13 ~ WP-15）
-- *待实施后写入。*
+1. **WP-13 OpenTelemetry + W3C Trace Context + 异步 Langfuse（Commit `b642cc2`）**:
+   - Level 1 (`pytest tests/unit -q`): `1351 passed, 6 skipped` in 40.10s（含 `test_wp13_otel_langfuse_e2e.py` 验证 10/10 关键节点真实触发、有界异步 Langfuse 队列与 FastAPI `lifespan` OTel/Langfuse 生命周期）。
+   - Level 1/2 Java (`mvn -B -f backend/pom.xml -pl supportflow-common,supportflow-gateway,supportflow-customer-service -am verify`): `supportflow-common` 7/7（含 `TraceContextTest`）、`supportflow-gateway` OK、`supportflow-customer-service` 370 run / 0 fail / 204 PG-skipped（含 `AgentRuntimeClientTest#traceparentIsForwardedInHeaderAndBodyWhenPresent`）。
+   - Level 2 PG17 Schema 与迁移 (`test-schema-drift.py`, `test-versioned-migrations.py`): `customer_db_017_outbox_traceparent.sql` 与 `ai_db_018_runtime_traceparent.sql` 通过 110 表契约检查与 6 库版本增量升级验证。
+   - Level 2 PG17 业务与运行时集成: `test-customer-rls.py --with-ai` -> `191` Java PG17 + `37` Python AI RLS 全部通过；`test-agent-runtime.py` PG17 -> `491 passed` in 630.55s。
+2. **WP-14 诚实 Eval 重构、平衡校准集与 PG17 故障回归门禁（Commits `789c949`, `a9987de`）**:
+   - Level 1 (`pytest tests/unit -q`): `1356 passed, 6 skipped` in 40.55s（含 `test_eval_integrity_wp14.py`）。
+   - Level 1 (`unittest scripts/tests/test_{golden_eval_runner,llm_judge_calibration,security_and_fault_suites}.py -v`): `6/6 OK`。
+3. **WP-15 可复现全量基准结果（产物位于 `.local/verification/phase5/`）**:
+   - `golden_eval_runner.py` (`golden-200-offline.json`): `189/200 (task_success_rate=0.945)`；`knowledge_qa=57/60 (0.95)`, `multi_turn=32/40 (0.80)`, `tool_calling=30/30 (45/45 tool calls = 1.0)`, `abstention_escalation=20/20`, `security_injection=25/25`, `fault_recovery=25/25`；`10/10` 关键节点 (`1119 spans`, `0 broken_parent_refs`)；`human_judge_calibration` (`v1`, `40+/0-`) `degenerate_single_class=true, cohens_kappa=null`。
+   - `llm_judge_calibration.py` (`judge-calibration-40-v2.json`, `20+/20-`): `exact_agreement_rate=1.0`, `cohens_kappa=1.0`, `tp=20, tn=20, fp=0, fn=0`, `gate_passed=true`。
+   - `security_redteam_suite.py` (`security-redteam-50.json`): `50/50 blocked`, `0 unauthorized_writes`, `0 data_leaks`, `gate_passed=true`（修补了 `context_engine._INJECTION_SIGNAL_RE` 对 HTML 注释隐蔽指令的漏检）。
+   - `fault_recovery_suite.py --postgres` (`fault-recovery-50-pg17.json`, `postgres_pg17` + `40-runtime-roles.sql` `supportflow_ai`): `50/50 recovered`, `0 duplicate_side_effects`, `250 spans`, `gate_passed=true` (60.1s)。
+   - `rag_hard_benchmark.py` (`rag-hard-offline.json`, PG17): `violations=[]`, `33/36 outcome_matches`, `cross_tenant_leakage=0`, `unpublished_leakage=0`; `keyword R@5=0.757576/MRR=0.559091/NDCG=0.606474`, `vector R@5=0.818182/MRR=0.714141/NDCG=0.739534`, `hybrid_rrf R@5=0.787879/MRR=0.620202/NDCG=0.660887`, `hybrid_rerank R@5=0.939394/MRR=0.664646/NDCG=0.731437`。
+   - **未执行项（`BLOCKED`）**: `--live-qwen` 实模外部付费 API 基准因涉及真实外部模型调用费用，未经用户显式费用授权不得自动调用。
 
 ### Phase 6 — 部署、CI/CD 与 SRE（WP-16 ~ WP-18）
 - *待实施后写入。*
