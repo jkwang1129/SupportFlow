@@ -14,7 +14,7 @@
 | WP-02 | Phase 1 | WebSocket 全链路租户隔离 | P0 | `VERIFIED` | `9b74bea4b7b00630cfeb6a2f1ab3255f75c4a6d5` | `supportflow-realtime-service` `/ws/realtime`、`ConnectionRegistry`、`RealtimeWebSocketHandler` |
 | WP-03 | Phase 1 | 消息幂等安全与敏感数据保护 | P0/P1 | `VERIFIED` | `d3be66fb315eb93f5a54180c1ce3eb3e4cfcbf80` | `SessionService#appendMessage` + Java/Python 日志与 Telemetry 脱敏 |
 | WP-04 | Phase 2 | 完善 Outbox HELD 管理与补偿 | P1 | `VERIFIED` | `df450c2ded7b5588d4d49dd3d97c80c6a3f0155f` | `AgentEventOutbox`、`AgentDispatchSchedule`、Outbox 运维管理与核销接口 |
-| WP-05 | Phase 2 | 默认客服链路持久化 | P1 | `NOT_STARTED` | - | `SessionService#scheduleBotReply` -> 持久化 Outbox -> `RuntimeWorker` -> 结果发布 |
+| WP-05 | Phase 2 | 默认客服链路持久化 | P1 | `VERIFIED` | `dcaa94fd99b1e74a3914cd9100d2ccd60e5a1515` | `SessionService#scheduleBotReply` -> 持久化 Outbox -> `RuntimeWorker` -> 结果发布 |
 | WP-06 | Phase 2 | 计费用量事件可靠性 | P1 | `NOT_STARTED` | - | `BillingUsageCollector`、`usage_events`、`BillingUsageOutbox`、`UsageMeterService` |
 | WP-07 | Phase 3 | 构建统一 Agent Host 与 IntentRouter | P1 | `NOT_STARTED` | - | 统一 Agent Runtime Host、`IntentRouter`、`brain.py`、`CustomerAgentLoop` |
 | WP-08 | Phase 3 | 完善通用 Tool Calling 与 HITL | P1 | `NOT_STARTED` | - | `ToolRegistry`、`ToolExecutor`、7 个业务工具、`TicketApprovals` |
@@ -143,15 +143,25 @@
 ### WP-05：默认客服链路持久化
 - **任务编号**: WP-05
 - **原始问题**: 默认访客消息回复仍走 `TransactionSynchronization.afterCommit` + 进程内 `BotBrainService`（重启/崩溃即丢任务，且多实例不互斥）；Durable Runtime 全套 Feature Flag 默认 `false`、Java 调度绑定单租户、`ticket_worker.py` 未接入 `TicketReplyHandler`、`AgentResultReplies` 缺少 WebSocket 下行推送与人工接管取消联动。
-- **当前源码证据**: `SessionService.java:558,578-703`、`BotBrainService.java:89-137,302-318`、`AgentShadowAdmission.java:25-58`、`ai-service/ai/runtime/ticket_worker.py:32-74`、`AgentResultReplies.java`。
-- **修改方案**: 待 Phase 2 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 待定。
-- **测试结果**: 待运行。
-- **实际业务入口**: `SessionService#appendMessage` -> Outbox -> Runtime Worker -> WebSocket/渠道回复。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **当前源码证据**: `SessionService.java`、`BotBrainService.java`、`AgentDispatchSchedule.java`、`AgentResultReplies.java`、`ai-service/ai/runtime/ticket_worker.py`。
+- **修改方案**:
+  1. 新增 `AgentDurableRoutingPolicy`（支持 `supportflow.bot.durable-reply-enabled` 与 `durable-reply-tenants` 通配符/白名单灰度策略，默认 `false` 保持兼容性），在 `SessionService#scheduleBotReply` 中同事务原子写入 `AgentEventOutbox.enqueueVisitorText(...)` 并与遗留异步 `BotBrainService` 严格互斥；图片消息理解通过 `BotBrainService#submitAsync` 异步执行后交给大脑。
+  2. 在 `SessionService` 新增 `appendBotReplyIfResponsible` 行锁守卫修复机器人回复与人工接管之间的 TOCTOU 竞态，并在 `claimSession` / `closeSession` 提交后通过 `AgentSessionCancellationService` + `AgentRuntimeClient#cancelRun` 异步取消进行中的持久化 Run。
+  3. 改造 `AgentDispatchSchedule` 支持多租户扫描与每 Tick 最多 8 条事件分发；在 `AgentResultReplies` 与 `RuntimeReplyController` 发布 `AgentReplyPublishedEvent` 并由 `AgentReplyRealtimePublisher` 在事务提交后推送 WebSocket 下行通知；在 `ai-service/ai/runtime/ticket_worker.py` 增加 `--publish-reply` / `publish_reply` 接入 `TicketReplyHandler`。
+- **涉及文件**:
+  - `backend/supportflow-customer-service/src/main/java/io/supportflow/customer/service/bot/{AgentDurableRoutingPolicy,AgentDispatchSchedule,AgentEventOutbox,AgentResultReplies,AgentRuntimeClient,AgentSessionCancellationService,BotBrainService}.java`
+  - `backend/supportflow-customer-service/src/main/java/io/supportflow/customer/{event/AgentReplyPublishedEvent,internal/AgentReplyRealtimePublisher,dto/session/MessageVO,controller/internal/RuntimeReplyController,service/session/SessionService}.java`
+  - `ai-service/ai/runtime/ticket_worker.py`、`ai-service/tests/unit/test_ticket_worker.py`
+  - `backend/supportflow-customer-service/src/test/java/io/supportflow/customer/{service/bot/AgentDurableWorkflowTest,service/bot/BotBrainDiagnosticsTest,config/AgentDurableExecutionPostgresTest}.java`、`scripts/verify/test-customer-rls.py`
+- **数据库迁移**: 无新增表（复用 `customer_db` `agent_event_outbox` / `agent_result_receipt` 与 `ai_db` 运行时表）。
+- **测试结果**:
+  - `mvn -B -f backend/pom.xml -pl supportflow-customer-service -am verify`: `supportflow-common` 5/5；`supportflow-customer-service` 361 run, 0 failures, 0 errors, 197 PG skipped。
+  - `ai-service\.venv\Scripts\python.exe scripts/verify/test-customer-rls.py --with-ai`: Java PG17 `188 passed, 0 failures, 0 errors, 0 skipped`（含 `AgentDurableExecutionPostgresTest` 同事务回滚、TOCTOU 接管拦截、提交后实时推送与取消 Run）；Python AI RLS `37 passed in 6.41s`。
+  - `pytest tests/unit -q`（`ai-service`）: `1319 passed, 6 skipped in 30.16s`。
+- **实际业务入口**: `SessionService#appendMessage` -> `SessionService#scheduleBotReply` -> `agent_event_outbox` -> `AgentDispatchSchedule` -> AI Runtime Worker（`TicketReplyHandler`）-> `RuntimeReplyController` -> `AgentReplyRealtimePublisher` WebSocket。
+- **剩余风险**: 默认 `supportflow.bot.durable-reply-enabled=false` 保持遗留业务兼容，将在 Phase 3（WP-07 统一 Agent Host）与最终双模式端到端验收时开启全量联动验证。
+- **Git Commit SHA**: `dcaa94fd99b1e74a3914cd9100d2ccd60e5a1515`
+- **完成状态**: `VERIFIED`
 
 ### WP-06：计费用量事件可靠性
 - **任务编号**: WP-06

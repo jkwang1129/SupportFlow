@@ -58,7 +58,10 @@
   - **Level 1**: `mvn -B -f backend/pom.xml -pl supportflow-customer-service -am verify` → `BUILD SUCCESS`（`supportflow-common`: 5/5；`supportflow-customer-service`: 355 run, 0 failures, 0 errors, 194 PG-gated skipped）；Python `pytest tests/unit -q` → `1318 passed, 6 skipped`。
   - **Level 2 真实 PG17 迁移与漂移**: `test-versioned-migrations.py` → 17/17 + 6 库增量升级全过（含 `customer_db` `013 -> 014`）；`test-schema-drift.py` → 107 张表结构、16 SQL 故障与 3 元数据故障拦截全过。
   - **Level 2 真实 PG17 业务集成**: `test-customer-rls.py --with-ai` → Java `185 passed, 0 failures, 0 errors, 0 skipped`（含 `AgentEventOutboxPostgresTest` HELD/Quarantine/Skip/Archive/Requeue/Reconcile 与 `agent_outbox_operator_audit` 只追加/RLS 验证）+ Python AI RLS `37 passed in 6.54s`。
-- *WP-05 / WP-06 待实施后补充。*
+- **WP-05（默认客服链路持久化）— `dcaa94fd99b1e74a3914cd9100d2ccd60e5a1515`**:
+  - **Level 1**: `mvn -B -f backend/pom.xml -pl supportflow-customer-service -am verify` → `BUILD SUCCESS`（`supportflow-common`: 5/5；`supportflow-customer-service`: 361 run, 0 failures, 0 errors, 197 PG-gated skipped）；Python `pytest tests/unit -q` → `1319 passed, 6 skipped in 30.16s`（含 `test_ticket_worker.py` `--publish-reply` 接线测试）。
+  - **Level 2 真实 PG17 业务集成**: `ai-service\.venv\Scripts\python.exe scripts/verify/test-customer-rls.py --with-ai` → Java `188 passed, 0 failures, 0 errors, 0 skipped`（含 `AgentDurableExecutionPostgresTest` 3 项：持久化入队与同事务回滚、TOCTOU 认领/关单互斥拦截、提交后实时消息事件发布与异步 `cancelRun`）+ Python AI RLS `37 passed in 6.41s`。
+- *WP-06 待实施后补充。*
 
 ### Phase 3 — 统一 Workflow + Agent Loop 架构（WP-07 ~ WP-09）
 - *待实施后写入。*
