@@ -68,7 +68,7 @@ public class AgentEventOutbox {
         return enqueue(tenant, messageId, runtimeVersion, backlogLimit, false);
     }
 
-    Event enqueueVisitorText(String tenant, long messageId, int backlogLimit) {
+    public Event enqueueVisitorText(String tenant, long messageId, int backlogLimit) {
         return enqueue(tenant, messageId, "runtime-v1", backlogLimit, true);
     }
 
@@ -114,6 +114,20 @@ public class AgentEventOutbox {
         if (eventId == null) throw new IllegalArgumentException("Event ID required");
         return jdbc.query("SELECT * FROM agent_event_outbox WHERE tenant_code=? AND event_id=CAST(? AS uuid)",
                 ROW, tenant, eventId.toString()).stream().findFirst().orElse(null);
+    }
+
+    public List<UUID> listDeliveredRunIdsForSession(String tenant, String sessionNo, int limit) {
+        requireScope(tenant);
+        if (sessionNo == null || sessionNo.isBlank()) {
+            return List.of();
+        }
+        int bounded = Math.max(1, Math.min(20, limit));
+        return jdbc.queryForList("""
+                SELECT run_id FROM agent_event_outbox
+                WHERE tenant_code=? AND session_no=? AND state='DELIVERED' AND run_id IS NOT NULL
+                ORDER BY event_seq DESC
+                LIMIT ?
+                """, UUID.class, tenant, sessionNo, bounded);
     }
 
     public List<HeldEvent> listHeld(String tenant, int limit) {

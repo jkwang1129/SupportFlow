@@ -2,7 +2,9 @@ package io.supportflow.customer.service.bot;
 
 import io.supportflow.common.context.TenantContext;
 import io.supportflow.common.exception.BizException;
+import io.supportflow.customer.event.AgentReplyPublishedEvent;
 import io.supportflow.customer.service.session.SessionService;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
@@ -20,9 +22,15 @@ public final class AgentResultReplies {
     private final JdbcTemplate jdbc;
     private final AgentSourceSnapshots snapshots;
     private final SessionService sessions;
+    private final ApplicationEventPublisher events;
 
     public AgentResultReplies(JdbcTemplate jdbc, AgentSourceSnapshots snapshots, SessionService sessions) {
-        this.jdbc = jdbc; this.snapshots = snapshots; this.sessions = sessions;
+        this(jdbc, snapshots, sessions, null);
+    }
+
+    public AgentResultReplies(JdbcTemplate jdbc, AgentSourceSnapshots snapshots,
+                              SessionService sessions, ApplicationEventPublisher events) {
+        this.jdbc = jdbc; this.snapshots = snapshots; this.sessions = sessions; this.events = events;
     }
 
     /** Safe short-transaction preflight for retries; returns references only, never executes a write. */
@@ -92,6 +100,9 @@ public final class AgentResultReplies {
         // If another listener or DB operation consumed the short window, the
         // message, receipt, sequence and afterCommit effects must all roll back.
         validNow(permit);
+        if (events != null) {
+            events.publishEvent(new AgentReplyPublishedEvent(reply.tenant(), session.getFirst().no(), saved));
+        }
         return new Receipt(reply.runId(), reply.eventId(), reply.snapshotId(), reply.argumentsSha256(),
                 Long.parseLong(saved.msgId()), saved.msgNo(), saved.seq());
     }

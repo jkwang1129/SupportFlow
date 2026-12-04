@@ -14,6 +14,8 @@ from .approvals import TicketApprovals
 from .customer_tools import current_message_tool, ticket_status_tool
 from .models import ChatProfile, RuntimeChatClient
 from .mcp_ticket import McpTicketClient
+from .publication import TicketReplyHandler
+from .result import ResultClient
 from .source import SourceClient
 from .store import RuntimeStore
 from .ticket_loop import TicketReadLoop
@@ -29,7 +31,7 @@ PROVIDERS = ('qwen', 'deepseek')
 logger = logging.getLogger(__name__)
 
 
-def build_worker(settings, tenant, provider, *, owner, prompt_version=STABLE_PROMPT):
+def build_worker(settings, tenant, provider, *, owner, prompt_version=STABLE_PROMPT, publish_reply=False):
     tenant_code(tenant)
     if not settings.runtime_api_enabled:
         raise ValueError('Runtime receiver must be explicitly enabled')
@@ -56,7 +58,8 @@ def build_worker(settings, tenant, provider, *, owner, prompt_version=STABLE_PRO
                           canonical_history=settings.runtime_canonical_planner_history,
                           transport_hash=mcp.definition_hash() if mcp is not None else None,
                           approvals=TicketApprovals(store) if settings.runtime_ticket_proposal_enabled else None)
-    return RuntimeWorker(store, {'runtime-v1': loop}, owner, tenant=tenant, approval_mode='without_approval')
+    handler = TicketReplyHandler(loop, ResultClient(base, secret)) if publish_reply else loop
+    return RuntimeWorker(store, {'runtime-v1': handler}, owner, tenant=tenant, approval_mode='without_approval')
 
 
 def build_approval_worker(settings, tenant, *, owner):
@@ -82,6 +85,8 @@ def main(argv=None):
                       help='Execute existing approved ticket proposals')
     parser.add_argument('--prompt-version', choices=tuple(TICKET_PROMPTS),
                         help='Prompt for newly bound read tasks; defaults to the stable version')
+    parser.add_argument('--publish-reply', action='store_true',
+                        help='Publish generated replies back to customer-service via TicketReplyHandler')
     parser.add_argument('--once', action='store_true', help='Run at most one due task and exit')
     args = parser.parse_args(argv)
     if args.approved_tickets_only and args.prompt_version is not None:
@@ -91,7 +96,8 @@ def main(argv=None):
         owner = 'ticket-worker:' + uuid4().hex
         worker = (build_approval_worker(settings, args.tenant, owner=owner) if args.approved_tickets_only
                   else build_worker(settings, args.tenant, args.provider, owner=owner,
-                                    prompt_version=args.prompt_version or STABLE_PROMPT))
+                                    prompt_version=args.prompt_version or STABLE_PROMPT,
+                                    publish_reply=args.publish_reply))
         if runtime_missing():
             logger.error('Ticket worker schema or role is unavailable')
             return 1

@@ -179,6 +179,20 @@ public class BotBrainService {
         }));
     }
 
+    /** Submits background bot work onto the bounded executor while propagating valid trace context. */
+    public void submitAsync(Runnable task) {
+        if (task == null || !enabled) {
+            return;
+        }
+        String incomingTrace = TraceContext.get();
+        String traceId = incomingTrace != null && TRACE_ID.matcher(incomingTrace).matches()
+                ? incomingTrace : TraceContext.newTraceId();
+        executor.execute(() -> TraceContext.bind(traceId, () -> {
+            task.run();
+            return null;
+        }));
+    }
+
     /** 一轮接待的实际处理（同会话串行）。 */
     void handleCustomerMessage(String tenantCode, String sessionNo) {
         handleCustomerMessage(tenantCode, sessionNo, null);
@@ -298,13 +312,6 @@ public class BotBrainService {
         String emotion = strValue(result.get("emotion"), null);
         sessions.updateBotState(tenantCode, session.getId(), intent, emotion);
 
-        // 大脑这一轮跑了几秒，期间坐席可能已经接手了：再确认一次，别让人工和机器人同时说话
-        if (!stillBotResponsible(tenantCode, sessionNo, sessions)) {
-            log.info("机器人生成完毕但会话已被人工接手，放弃发送 tenant={} sessionNo={}",
-                    tenantCode, sessionNo);
-            return;
-        }
-
         String reply = strValue(result.get("reply"), "");
         boolean needHuman = boolValue(result.get("need_human"), false);
         if (!reply.isBlank()) {
@@ -313,8 +320,12 @@ public class BotBrainService {
             List<Map<String, Object>> actions = actionsOf(result);
             int msgType = actions.isEmpty() ? 1 : 3;
             String content = actions.isEmpty() ? reply : cardJson(reply, actions);
-            MessageVO saved = sessions.appendMessage(
-                    tenantCode, sessionNo, SessionService.SENDER_BOT, null, msgType, content);
+            MessageVO saved = sessions.appendBotReplyIfResponsible(tenantCode, sessionNo, msgType, content);
+            if (saved == null) {
+                log.info("机器人生成完毕但加锁复核时会话已被人工接手或结束，放弃发送 tenant={} sessionNo={}",
+                        tenantCode, sessionNo);
+                return;
+            }
             notifyClient.notifyMessage(tenantCode, sessionNo, toMap(saved), true);
         }
         log.info("机器人接待完成 tenant={} sessionNo={} needHuman={} reasonChars={} imageContextChars={}",

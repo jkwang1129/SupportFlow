@@ -118,6 +118,12 @@ def test_cli_once_requires_runtime_schema_and_restricted_role(monkeypatch):
     assert ticket_worker.main(args) == 0 and events == ['TENANT_A']
 
 
+def test_publish_reply_flag_wires_ticket_reply_handler():
+    from ai.runtime.publication import TicketReplyHandler
+    worker = ticket_worker.build_worker(settings(), 'TENANT_A', 'qwen', owner='publish-worker', publish_reply=True)
+    assert isinstance(worker.handlers['runtime-v1'], TicketReplyHandler)
+
+
 def test_approval_worker_has_no_model_requirement_and_uses_only_approval_queue():
     worker = ticket_worker.build_approval_worker(settings(runtime_ticket_actions_enabled=True, qwen_api_key=''),
                                                  'TENANT_A', owner='fixture-approved-worker')

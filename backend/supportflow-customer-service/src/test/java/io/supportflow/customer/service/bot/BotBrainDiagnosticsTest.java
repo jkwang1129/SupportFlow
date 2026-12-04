@@ -66,12 +66,12 @@ class BotBrainDiagnosticsTest {
                 "intent", "PRIVATE_INTENT", "emotion", "PRIVATE_EMOTION"));
         var delivered = new MessageVO("2", "MSG2", null, 2L, 1L,
                 SessionService.SENDER_BOT, null, 1, reply, null, null);
-        when(sessions.appendMessage("TENANT_A", "S1", SessionService.SENDER_BOT, null, 1, reply)).thenReturn(delivered);
+        when(sessions.appendBotReplyIfResponsible("TENANT_A", "S1", 1, reply)).thenReturn(delivered);
 
         brain.handleCustomerMessage("TENANT_A", "S1", image);
 
         verify(sessions).updateBotState("TENANT_A", 1L, "PRIVATE_INTENT", "PRIVATE_EMOTION");
-        verify(sessions).appendMessage("TENANT_A", "S1", SessionService.SENDER_BOT, null, 1, reply);
+        verify(sessions).appendBotReplyIfResponsible("TENANT_A", "S1", 1, reply);
         verify(notify).notifyMessage(eq("TENANT_A"), eq("S1"), argThat(data -> reply.equals(data.get("content"))), eq(true));
         String logs = formattedLogs();
         assertTrue(logs.contains("hitCount=1") && logs.contains("replyChars=") && logs.contains("reasonChars="));

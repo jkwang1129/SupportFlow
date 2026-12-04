@@ -37,6 +37,9 @@ import io.supportflow.customer.mapper.SessionEventMapper;
 import io.supportflow.customer.mapper.SessionMapper;
 import io.supportflow.customer.mapper.SessionMessageMapper;
 import io.supportflow.customer.security.VisitorTokenService;
+import io.supportflow.customer.service.bot.AgentDurableRoutingPolicy;
+import io.supportflow.customer.service.bot.AgentEventOutbox;
+import io.supportflow.customer.service.bot.AgentSessionCancellationService;
 import io.supportflow.customer.service.bot.BotBrainService;
 import io.supportflow.customer.service.bot.VisionService;
 import io.supportflow.customer.service.customer.CustomerDynamics;
@@ -51,6 +54,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.beans.factory.ObjectProvider;
@@ -175,6 +179,10 @@ public class SessionService {
     /** 回填识别结论后要通知长连接，让双方不用刷新就能看到"AI 判读" */
     private final RealtimeNotifyClient notifyClient;
 
+    private final ObjectProvider<AgentEventOutbox> outboxProvider;
+    private final ObjectProvider<AgentDurableRoutingPolicy> durableRoutingProvider;
+    private final ObjectProvider<AgentSessionCancellationService> cancellationProvider;
+
     /** 图片消息的正文是 JSON（fileId / url / name + 识别结论），要解析与回填 */
     private final ObjectMapper objectMapper = new ObjectMapper();
 
@@ -219,6 +227,39 @@ public class SessionService {
             ApplicationEventPublisher eventPublisher,
             ObjectProvider<MiniAppSubscribeService> subscribeProvider
     ) {
+        this(sessionMapper, sessionMessageMapper, sessionEventMapper, customerMapper, dynamics,
+                csatRecordMapper, tagRuleProvider, channelMapper, channelKeyMapper, visitorTokenService,
+                idGenerator, routingProvider, realtimeQaProvider, qaServiceProvider, botBrainProvider,
+                visionServiceProvider, notifyClient, billingUsageCollector, eventPublisher, subscribeProvider,
+                null, null, null);
+    }
+
+    @Autowired
+    public SessionService(
+            SessionMapper sessionMapper,
+            SessionMessageMapper sessionMessageMapper,
+            SessionEventMapper sessionEventMapper,
+            CustomerMapper customerMapper,
+            CustomerDynamics dynamics,
+            CsatRecordMapper csatRecordMapper,
+            ObjectProvider<CustomerTagRuleService> tagRuleProvider,
+            ChannelMapper channelMapper,
+            ChannelKeyMapper channelKeyMapper,
+            VisitorTokenService visitorTokenService,
+            SnowflakeIdGenerator idGenerator,
+            ObjectProvider<RoutingService> routingProvider,
+            ObjectProvider<RealtimeQaService> realtimeQaProvider,
+            ObjectProvider<QaService> qaServiceProvider,
+            ObjectProvider<BotBrainService> botBrainProvider,
+            ObjectProvider<VisionService> visionServiceProvider,
+            RealtimeNotifyClient notifyClient,
+            BillingUsageCollector billingUsageCollector,
+            ApplicationEventPublisher eventPublisher,
+            ObjectProvider<MiniAppSubscribeService> subscribeProvider,
+            ObjectProvider<AgentEventOutbox> outboxProvider,
+            ObjectProvider<AgentDurableRoutingPolicy> durableRoutingProvider,
+            ObjectProvider<AgentSessionCancellationService> cancellationProvider
+    ) {
         this.sessionMapper = sessionMapper;
         this.sessionMessageMapper = sessionMessageMapper;
         this.sessionEventMapper = sessionEventMapper;
@@ -239,6 +280,9 @@ public class SessionService {
         this.billingUsageCollector = billingUsageCollector;
         this.eventPublisher = eventPublisher;
         this.subscribeProvider = subscribeProvider;
+        this.outboxProvider = outboxProvider;
+        this.durableRoutingProvider = durableRoutingProvider;
+        this.cancellationProvider = cancellationProvider;
     }
 
     /** 是否开启机器人首轮接待（全局开关，租户级开关由 AI 侧的 bot_setting 决定）。 */
@@ -570,6 +614,23 @@ public class SessionService {
         return toMessageVO(message);
     }
 
+    @Transactional
+    public MessageVO appendBotReplyIfResponsible(
+            String tenantCode,
+            String sessionNo,
+            int msgType,
+            String content
+    ) {
+        Session session = requireSession(tenantCode, sessionNo);
+        Session locked = sessionMapper.lockForMessage(tenantCode, session.getId());
+        if (locked == null || locked.getAgentId() != null
+                || (!Integer.valueOf(STATUS_QUEUING).equals(locked.getStatus())
+                && !Integer.valueOf(STATUS_BOT).equals(locked.getStatus()))) {
+            return null;
+        }
+        return appendMessage(tenantCode, sessionNo, SENDER_BOT, null, msgType, content, VISIBLE_ALL, null);
+    }
+
     /**
      * AI 客服大脑：客户消息落库后，让机器人接一轮。
      *
@@ -605,6 +666,16 @@ public class SessionService {
             // 已经是人工接待了，机器人不该插话（避免客户以为两个人在同时跟他说话）
             log.info("机器人跳过本轮：会话已由人工客服接待 agentId={} tenant={} sessionNo={}",
                     session.getAgentId(), tenantCode, session.getSessionNo());
+            return;
+        }
+        AgentDurableRoutingPolicy durablePolicy = durableRoutingProvider == null ? null : durableRoutingProvider.getIfAvailable();
+        AgentEventOutbox outbox = outboxProvider == null ? null : outboxProvider.getIfAvailable();
+        if (durablePolicy != null && durablePolicy.isDurableReplyTenant(tenantCode) && outbox != null
+                && Integer.valueOf(MSG_TYPE_TEXT).equals(message.getMsgType())
+                && Integer.valueOf(VISIBLE_ALL).equals(message.getVisibleTo())
+                && message.getContent() != null && !message.getContent().isBlank()
+                && message.getContent().getBytes(StandardCharsets.UTF_8).length <= 8192) {
+            outbox.enqueueVisitorText(tenantCode, message.getId(), 500);
             return;
         }
         String sessionNo = session.getSessionNo();
@@ -698,16 +769,24 @@ public class SessionService {
                 }
             }
         };
+        Runnable dispatchAsync = () -> {
+            BotBrainService brain = botBrainProvider.getIfAvailable();
+            if (brain != null) {
+                brain.submitAsync(task);
+            } else {
+                task.run();
+            }
+        };
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
                 @Override
                 public void afterCommit() {
-                    task.run();
+                    dispatchAsync.run();
                 }
             });
             return;
         }
-        task.run();
+        dispatchAsync.run();
     }
 
     /**
@@ -952,6 +1031,7 @@ public class SessionService {
         log.info("坐席认领会话 tenant={} sessionNo={} agentId={} 来源={}",
                 tenantCode, sessionNo, agentId, byRouting ? "智能路由" : "人工");
         notifyAgentOnlineSubscribe(tenantCode, session);
+        cancelDurableRunsAfterCommit(tenantCode, sessionNo);
         return session;
     }
 
@@ -1205,8 +1285,17 @@ public class SessionService {
         recalcCustomerTags(tenantCode, session.getCustomerId());
         // 会话一结束就进质检：按真实对话建一条待复核任务（事务提交后跑）
         scheduleQaTask(tenantCode, session, operatorId);
+        cancelDurableRunsAfterCommit(tenantCode, sessionNo);
         log.info("会话已结束 tenant={} sessionNo={} operator={}", tenantCode, sessionNo, operatorId);
         return session;
+    }
+
+    private void cancelDurableRunsAfterCommit(String tenantCode, String sessionNo) {
+        AgentSessionCancellationService cancellation =
+                cancellationProvider == null ? null : cancellationProvider.getIfAvailable();
+        if (cancellation != null) {
+            cancellation.cancelSessionRunsAfterCommit(tenantCode, sessionNo);
+        }
     }
 
     /**

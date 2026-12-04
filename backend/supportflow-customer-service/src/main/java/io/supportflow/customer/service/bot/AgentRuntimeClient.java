@@ -132,6 +132,29 @@ public final class AgentRuntimeClient implements AutoCloseable {
         }
     }
 
+    /** Requests durable run cancellation outside a DB transaction. Returns true if cancelled or already terminal. */
+    public boolean cancelRun(String tenant, UUID runId) {
+        if (tenant == null || !tenant.matches("[A-Za-z0-9][A-Za-z0-9_-]{0,15}")
+                || tenant.equalsIgnoreCase("PLATFORM") || runId == null) {
+            throw new IllegalArgumentException("Valid tenant and run ID required");
+        }
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            throw new IllegalStateException("Run cancellation must run outside the business transaction");
+        }
+        URI uri = URI.create(endpoint + "/" + runId + "/cancel");
+        byte[] body = "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var response = exchange(AgentRuntimeProtocol.request(uri, "POST", tenant, body, secret), "CANCEL");
+        int code = response.statusCode();
+        if (code == 200) {
+            return true;
+        }
+        if (code == 404 || code == 409) {
+            return false;
+        }
+        boolean retry = code == 408 || code == 425 || code == 429 || code >= 500;
+        throw new DeliveryFailure(retry, "CANCEL_HTTP_" + code);
+    }
+
     /** Call outside the customer write transaction. Never retries a write or invents a new Run. */
     public AgentActionPermit authorizeReply(AgentActionPermit.Request action) {
         return authorize(action,AgentActionPermit.Operation.SESSION_REPLY,false);

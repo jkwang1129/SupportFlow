@@ -12,6 +12,7 @@ import io.supportflow.customer.service.session.SessionService;
 import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -45,6 +46,7 @@ public class RuntimeReplyController {
             JdbcTemplate jdbc,
             PlatformTransactionManager manager,
             SessionService sessions,
+            ApplicationEventPublisher events,
             @Value("${supportflow.bot.runtime-result-enabled:false}") boolean enabled,
             @Value("${supportflow.ai.bot-base-url:http://127.0.0.1:9100}") String ai,
             @Value("${SUPPORTFLOW_AI_CUSTOMER_SECRET:}") String secret
@@ -53,6 +55,7 @@ public class RuntimeReplyController {
                 jdbc,
                 manager,
                 sessions,
+                events,
                 enabled
                         ? new AgentRuntimeClient(
                                 URI.create(ai.replaceAll("/+$", "") + "/api/ai/v1/runtime/runs"),
@@ -68,7 +71,17 @@ public class RuntimeReplyController {
             SessionService sessions,
             AgentRuntimeClient authority
     ) {
-        this.replies = new AgentResultReplies(jdbc, new AgentSourceSnapshots(jdbc), sessions);
+        this(jdbc, manager, sessions, null, authority);
+    }
+
+    public RuntimeReplyController(
+            JdbcTemplate jdbc,
+            PlatformTransactionManager manager,
+            SessionService sessions,
+            ApplicationEventPublisher events,
+            AgentRuntimeClient authority
+    ) {
+        this.replies = new AgentResultReplies(jdbc, new AgentSourceSnapshots(jdbc), sessions, events);
         this.transaction = new TransactionTemplate(manager);
         this.transaction.setTimeout(5);
         this.authority = authority;
