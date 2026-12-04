@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 import logging
+import time
 
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
@@ -17,6 +18,7 @@ from .core.logging_config import setup_logging
 from .core.schema_guard import ensure_schema
 from .core import schema_guard
 from starlette.concurrency import run_in_threadpool
+from .core.prometheus_metrics import record_http_request
 from .core.telemetry import configure_otel_sdk, get_span_recorder, start_span
 from .core.trace import TRACE_ID_HEADER, TRACEPARENT_HEADER, new_trace_id, set_trace_id
 
@@ -92,6 +94,7 @@ def _install_trace_middleware(app: FastAPI) -> None:
 
     @app.middleware("http")
     async def _trace(request, call_next):  # noqa: ANN001, ANN202
+        started = time.perf_counter()
         incoming = request.headers.get(TRACE_ID_HEADER)
         trace_id = (incoming or "").strip() or new_trace_id()
         set_trace_id(trace_id)
@@ -107,6 +110,10 @@ def _install_trace_middleware(app: FastAPI) -> None:
             },
         ) as span:
             response = await call_next(request)
+            elapsed = max(0.0, time.perf_counter() - started)
+            route_obj = request.scope.get("route")
+            route_label = getattr(route_obj, "path", None) or request.url.path
+            record_http_request(request.method, route_label, response.status_code, elapsed)
             span.set_attribute("http.status_code", response.status_code)
             if response.status_code >= 500:
                 span.set_status("ERROR", f"HTTP {response.status_code}")

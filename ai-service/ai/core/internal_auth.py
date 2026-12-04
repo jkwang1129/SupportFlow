@@ -34,6 +34,7 @@ _KB_DOCUMENT = re.compile(r"/ai/v1/kb/documents/[0-9]{1,19}")
 _OPS_READ = {
     "/internal/usage/metrics", "/internal/usage/status",
     "/internal/usage/tenant-total", "/internal/usage/tenant-metrics",
+    "/internal/metrics/prometheus",
 }
 _OPS_TRACE = re.compile(r"/internal/usage/trace/[A-Za-z0-9_-]{1,128}")
 

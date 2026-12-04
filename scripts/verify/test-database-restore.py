@@ -112,8 +112,10 @@ def projection(connect):
     assert len(outbox) == len(runs) == 2
     assert [row[:4] for row in outbox] == [row[:4] for row in runs]
     assert len(usages) == 2
-    assert [row[:-1] for row in quotas] == [('RESTORE_A', 1, 100, 25, 1000,
-                                             None, 1000), ('RESTORE_B', 2, 100, 25, 1000, None, 1000)]
+    assert [row[:7] + row[8:] for row in quotas] == [
+        ('RESTORE_A', 1, 100, 25, 1000, None, 1000, None, None),
+        ('RESTORE_B', 2, 100, 25, 1000, None, 1000, None, None),
+    ]
     assert len(token_reservations) == 2
     assert token_days == [('RESTORE_A', token_reservations[0][3], 20), ('RESTORE_B', token_reservations[1][3], 21)]
     assert cost_days == [('RESTORE_A', token_reservations[0][3], 'USD', 75),

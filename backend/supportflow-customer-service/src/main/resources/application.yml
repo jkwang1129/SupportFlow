@@ -137,4 +137,4 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info,attachmentreadiness
+        include: health,info,attachmentreadiness,prometheus

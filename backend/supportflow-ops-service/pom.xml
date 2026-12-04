@@ -25,6 +25,10 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
         <!-- 运营侧从"只读一个 JSON 文件"升级为"有库"：审计日志要落 ops_db -->
         <dependency>
             <groupId>org.springframework.boot</groupId>

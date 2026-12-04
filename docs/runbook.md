@@ -26,11 +26,14 @@
 
 | 检查项 | 探针地址 | 正常状态 | 异常（`503`）含义与根因范围 |
 | --- | --- | --- | --- |
-| 1. Java 进程存活 | `http://127.0.0.1:9091..9095/actuator/health/liveness` | `200` | 进程假死或端口未监听，检查 `.local/logs/*.log` 与 JVM 堆栈 |
+| 1. Java 进程存活 | `http://127.0.0.1:9090..9096/actuator/health/liveness` | `200` | 进程假死或端口未监听，检查 `.local/logs/*.log` 与 JVM 堆栈 |
 | 2. Java 数据库结构就绪 | `http://127.0.0.1:9091..9095/actuator/health/readiness` | `200` | 对应业务库连接不可达、迁移未完成缺表/缺列、或受限账号缺 `SELECT` 权限 |
 | 3. 客服对象存储就绪 | `http://127.0.0.1:9093/actuator/attachmentreadiness` | `200` | RustFS/S3 桶不可达或凭据失效（此时纯文本客服仍保持可用，仅图片返回 `50308`） |
 | 4. Python AI 存活 | `http://127.0.0.1:9100/api/ai/health/live` | `200` | FastAPI Worker 异常退出，检查 `ai-service` 进程日志 |
 | 5. Python AI 结构就绪 | `http://127.0.0.1:9100/api/ai/health/ready` | `200` | `ai_db` 或 `customer_db` 知识表结构缺失、或 `supportflow_ai`/`supportflow_kb` 权限异常 |
+| 6. Prometheus 监控采集 | Java `/actuator/prometheus`（仅内部网）<br>AI `/api/internal/metrics/prometheus`（`ops` HMAC 签名） | `200` | 观测指标/熔断状态/队列耗时异常；外部网关严禁透传 `/actuator/**` |
+
+> **多实例扩展与安全回滚 SOP**：`ai-worker` 与 Java 业务节点均通过 PostgreSQL 租约与 `fence` 协调无共享状态，可按租户积压（`alert-due-count`）水平扩容多实例（见 `scripts/verify/test-sre-multi-instance-drill.py`）。迁移严格遵循 Expand-and-Contract，`N-1` 应用回滚无需降级数据库结构（见 `scripts/verify/test-migration-rollback-compat.py`）。
 
 ---
 

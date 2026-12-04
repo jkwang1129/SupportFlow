@@ -15,10 +15,11 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Response
 
 from ..core.db import connect
 from ..core.llm_usage import DEGRADED_MODEL, SCENE_TEXT
+from ..core.prometheus_metrics import render_prometheus_metrics
 
 router = APIRouter(tags=["observability"])
 
@@ -139,3 +140,12 @@ def tenant_metrics(days: int = Query(default=1, ge=1, le=MAX_DAYS)) -> dict:
             "avgLatencyMs": row["avg_latency_ms"],
         })
     return {"days": span, "startDate": start.isoformat(), "items": items}
+
+
+@router.get("/internal/metrics/prometheus")
+def prometheus_metrics() -> Response:
+    """内部只读 Prometheus 文本格式指标（仅限 ops 签名调用，零 PII）。"""
+    return Response(
+        content=render_prometheus_metrics(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )

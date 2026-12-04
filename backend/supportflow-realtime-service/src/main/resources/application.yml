@@ -25,7 +25,12 @@ supportflow:
     allowed-origin-patterns: ${SUPPORTFLOW_WS_ALLOWED_ORIGINS:http://localhost:*,http://127.0.0.1:*,https://localhost:*,https://127.0.0.1:*}
 
 management:
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      show-details: never
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus

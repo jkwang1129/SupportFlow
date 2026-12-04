@@ -41,7 +41,7 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus
 
 mybatis-plus:
   mapper-locations: classpath*:/mapper/**/*.xml
