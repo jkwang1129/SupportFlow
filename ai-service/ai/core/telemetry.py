@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterable, Mapping, MutableMapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -381,7 +382,7 @@ def _ns_to_iso8601(ts_ns: int) -> str:
 
 
 class LangfuseIngestionExporter:
-    """Bounded Langfuse `/api/public/ingestion` batch exporter with zero-network offline mode."""
+    """Bounded async Langfuse `/api/public/ingestion` batch exporter with zero-network offline mode."""
 
     def __init__(
         self,
@@ -390,6 +391,8 @@ class LangfuseIngestionExporter:
         secret_key: str | None = None,
         base_url: str | None = None,
         batch_size: int = 20,
+        max_queue_size: int = 512,
+        flush_interval_seconds: float = 0.5,
         timeout_seconds: float = 5.0,
         transport: httpx.BaseTransport | None = None,
         offline_fallback: InMemorySpanExporter | None = None,
@@ -406,14 +409,22 @@ class LangfuseIngestionExporter:
         self.secret_key = sec.strip()
         self.base_url = host.rstrip("/")
         self.batch_size = max(1, int(batch_size))
+        self.max_queue_size = max(1, int(max_queue_size))
+        self.flush_interval_seconds = max(0.05, float(flush_interval_seconds))
         self.timeout_seconds = max(0.2, float(timeout_seconds))
         self._transport = transport
         self.offline_fallback = offline_fallback or InMemorySpanExporter()
-        self._lock = threading.RLock()
-        self._pending: list[dict[str, Any]] = []
+        self._cond = threading.Condition()
+        self._queue: deque[dict[str, Any]] = deque()
+        self._worker: threading.Thread | None = None
+        self._flush_requested = False
+        self._shutdown_requested = False
+        self._in_flight = False
+        self._last_flush_ok = True
         self.exported_batches = 0
         self.exported_events = 0
         self.failed_batches = 0
+        self.dropped_events = 0
 
     @property
     def is_configured(self) -> bool:
@@ -500,6 +511,61 @@ class LangfuseIngestionExporter:
             )
         return events
 
+    def _ensure_worker_locked(self) -> None:
+        if self._shutdown_requested:
+            return
+        if self._worker is None or not self._worker.is_alive():
+            self._worker = threading.Thread(
+                target=self._worker_loop,
+                name="supportflow-langfuse-exporter",
+                daemon=True,
+            )
+            self._worker.start()
+
+    def _worker_loop(self) -> None:
+        while True:
+            batch: list[dict[str, Any]] = []
+            with self._cond:
+                deadline: float | None = None
+                while (
+                    not self._shutdown_requested
+                    and not self._flush_requested
+                    and len(self._queue) < self.batch_size
+                ):
+                    if not self._queue:
+                        deadline = None
+                        self._cond.wait(timeout=self.flush_interval_seconds)
+                        continue
+                    if deadline is None:
+                        deadline = time.monotonic() + self.flush_interval_seconds
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._cond.wait(timeout=remaining)
+                if self._queue:
+                    chunk_limit = max(self.batch_size, 64)
+                    while self._queue and len(batch) < chunk_limit:
+                        batch.append(self._queue.popleft())
+                    self._in_flight = True
+                elif self._shutdown_requested:
+                    self._flush_requested = False
+                    self._cond.notify_all()
+                    return
+                else:
+                    self._flush_requested = False
+                    self._cond.notify_all()
+                    continue
+            ok = self._send_batch(batch)
+            with self._cond:
+                self._in_flight = False
+                if not ok:
+                    self._last_flush_ok = False
+                if not self._queue:
+                    self._flush_requested = False
+                self._cond.notify_all()
+                if self._shutdown_requested and not self._queue:
+                    return
+
     def export(self, spans: Sequence[RecordedSpan]) -> None:
         if not spans:
             return
@@ -508,26 +574,56 @@ class LangfuseIngestionExporter:
             self.offline_fallback.export(spans)
             return
 
-        batch_to_send: list[dict[str, Any]] | None = None
-        with self._lock:
-            for span in spans:
-                self._pending.extend(self._to_langfuse_events(span))
-            if len(self._pending) >= self.batch_size:
-                batch_to_send = self._pending[:]
-                self._pending.clear()
-        if batch_to_send:
-            self._send_batch(batch_to_send)
+        new_events: list[dict[str, Any]] = []
+        for span in spans:
+            new_events.extend(self._to_langfuse_events(span))
+        with self._cond:
+            if self._shutdown_requested:
+                self.dropped_events += len(new_events)
+                return
+            for event in new_events:
+                if len(self._queue) >= self.max_queue_size:
+                    self.dropped_events += 1
+                else:
+                    self._queue.append(event)
+            self._ensure_worker_locked()
+            self._cond.notify_all()
 
-    def flush(self) -> bool:
-        """Flush any buffered Langfuse ingestion events immediately."""
+    def flush(self, timeout: float = 2.0) -> bool:
+        """Flush queued Langfuse ingestion events within a bounded timeout."""
         if not self.is_configured:
             return True
-        with self._lock:
-            if not self._pending:
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        with self._cond:
+            if not self._queue and not self._in_flight:
                 return True
-            batch_to_send = self._pending[:]
-            self._pending.clear()
-        return self._send_batch(batch_to_send)
+            self._last_flush_ok = True
+            self._flush_requested = True
+            self._ensure_worker_locked()
+            self._cond.notify_all()
+            while self._queue or self._in_flight:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=remaining)
+            return self._last_flush_ok
+
+    def shutdown(self, timeout: float = 2.0) -> bool:
+        """Drain bounded queue and stop the background exporter thread."""
+        if not self.is_configured:
+            return True
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        flushed = self.flush(timeout=timeout)
+        with self._cond:
+            self._shutdown_requested = True
+            self._cond.notify_all()
+            worker = self._worker
+        if worker is not None and worker.is_alive():
+            remaining = max(0.05, deadline - time.monotonic())
+            worker.join(timeout=remaining)
+            if worker.is_alive():
+                return False
+        return flushed
 
     def _send_batch(self, events: list[dict[str, Any]]) -> bool:
         payload = {
@@ -548,16 +644,16 @@ class LangfuseIngestionExporter:
                     content=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 )
             if 200 <= response.status_code < 300:
-                with self._lock:
+                with self._cond:
                     self.exported_batches += 1
                     self.exported_events += len(events)
                 return True
-            with self._lock:
+            with self._cond:
                 self.failed_batches += 1
             logger.warning("Langfuse ingestion non-2xx status=%d", response.status_code)
             return False
         except Exception as exc:  # noqa: BLE001
-            with self._lock:
+            with self._cond:
                 self.failed_batches += 1
             logger.warning("Langfuse ingestion export failed: %s", type(exc).__name__)
             return False
@@ -777,23 +873,32 @@ def start_span(
         target_recorder.record(recorded)
 
 
+_SDK_LOCK = threading.Lock()
+_SDK_CONFIGURED = False
+
+
 def configure_otel_sdk(
     *,
     service_name: str = "supportflow-ai",
     extra_span_processors: Sequence[Any] | None = None,
 ) -> bool:
-    """Attach opentelemetry-sdk TracerProvider seamlessly when installed."""
-    try:
-        from opentelemetry.sdk.resources import Resource
-        from opentelemetry.sdk.trace import TracerProvider
-    except ImportError:
-        return False
+    """Attach opentelemetry-sdk TracerProvider once when installed."""
+    global _SDK_CONFIGURED
+    with _SDK_LOCK:
+        if _SDK_CONFIGURED and not extra_span_processors:
+            return True
+        try:
+            from opentelemetry.sdk.resources import Resource
+            from opentelemetry.sdk.trace import TracerProvider
+        except ImportError:
+            return False
 
-    provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
-    for processor in extra_span_processors or ():
-        provider.add_span_processor(processor)
-    otel_trace.set_tracer_provider(provider)
-    return True
+        provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
+        for processor in extra_span_processors or ():
+            provider.add_span_processor(processor)
+        otel_trace.set_tracer_provider(provider)
+        _SDK_CONFIGURED = True
+        return True
 
 
 def verify_key_node_coverage(
@@ -837,4 +942,36 @@ def verify_key_node_coverage(
         "trace_ids": sorted(trace_ids),
         "broken_parent_refs": broken_parent_refs,
         "span_count": len(normalized),
+    }
+
+
+def verify_per_run_coverage(
+    spans: Iterable[RecordedSpan | Mapping[str, Any]],
+    required_nodes: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Audit key execution node coverage separately for every trace_id (never cherry-pick)."""
+    normalized: list[dict[str, Any]] = []
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for item in spans:
+        row = item.to_dict() if isinstance(item, RecordedSpan) else dict(item)
+        normalized.append(row)
+        tid = str(row.get("trace_id") or "")
+        grouped.setdefault(tid, []).append(row)
+
+    per_trace: dict[str, dict[str, Any]] = {}
+    complete_traces = 0
+    for tid, trace_spans in grouped.items():
+        audit = verify_key_node_coverage(trace_spans, required_nodes)
+        is_trace_ok = audit["complete"] and not audit["broken_parent_refs"]
+        if is_trace_ok:
+            complete_traces += 1
+        per_trace[tid] = audit
+
+    total_traces = len(grouped)
+    return {
+        "complete": total_traces > 0 and complete_traces == total_traces,
+        "total_traces": total_traces,
+        "complete_traces": complete_traces,
+        "per_trace": per_trace,
+        "global_coverage": verify_key_node_coverage(normalized, required_nodes),
     }

@@ -13,6 +13,7 @@ from collections.abc import Callable
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from ..core.telemetry import start_span
 from .payloads import encode
 from .types import ModelCapacityBusy, ModelCostRejected, ModelTokenQuotaExceeded, RunInput, fingerprint, identifier, reference
 from .worker import PermanentFailure, TransientFailure
@@ -264,61 +265,70 @@ class ToolExecutor:
 
     def execute(self, context, key, call):
         identifier(key)
-        tool = self.registry.resolve(call)
-        if tool.scope not in self.allowed_scopes:
-            raise PermanentFailure('TOOL_SCOPE_DENIED')
-        identity = ToolIdentity.from_context(context)
-        try:
-            proposal = ToolCall(call.name, call.version, call.arguments)
-        except ValueError:
-            raise PermanentFailure('TOOL_ARGUMENTS_INVALID') from None
-        arguments = self._validate(tool.arguments, proposal.arguments, 'TOOL_ARGUMENTS_INVALID')
-        if isinstance(tool, WriteTool):
-            return self._execute_write(context, tool, identity, arguments)
-        intent = {'operation': tool.name, 'version': tool.version,
-                  'resource_ref': identity.source.principal_ref, 'arguments_sha256': fingerprint(arguments)}
-
-        if tool.cache_policy == 'current-version':
-            # A stable anchor forbids changing tool/arguments across resume.
-            # Only the separately authorized *resource version* may change.
-            context.step('bind:' + fingerprint(key)[:40], 'INTERNAL', 'NONE', intent, lambda: {'outcome': 'bound'})
-
-        def authorize():
-            grant = self._call(tool, tool.authorize, identity, json.loads(json.dumps(arguments)))
-            if grant is True:
-                return {'outcome': 'authorized'}
-            if not isinstance(grant, ReadAuthorization):
-                raise PermanentFailure('TOOL_RESOURCE_DENIED')
-            return dict(grant.references) | {'outcome': 'authorized'}
-
-        # A fresh current-ACL check is itself an accounted read step, even when
-        # a prior tool result is reusable. Never cache permission across resumes.
-        grant = ReadAuthorization(context.step('auth:' + uuid4().hex, 'TOOL', 'READ', intent, authorize))
-        if tool.cache_policy == 'current-version':
-            digest = grant.references.get('arguments_sha256')
-            if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest) or not grant.references.get('resource_ref'):
-                raise PermanentFailure('TOOL_AUTHORIZATION_INVALID')
-            key = 'read:' + fingerprint({'logical_key': key, 'authorization': dict(grant.references)})[:48]
-
-        def verified(output):
-            result = self._validate(tool.result, output, 'TOOL_RESULT_INVALID')
+        with start_span(
+            'tool.execute',
+            kind='INTERNAL',
+            attributes={
+                'tool.name': str(call.name) if isinstance(call, ToolCall) else '<invalid>',
+                'tool.version': str(call.version) if isinstance(call, ToolCall) else '<invalid>',
+            },
+        ) as span:
+            tool = self.registry.resolve(call)
+            span.set_attributes({'tool.scope': tool.scope, 'tool.write': isinstance(tool, WriteTool)})
+            if tool.scope not in self.allowed_scopes:
+                raise PermanentFailure('TOOL_SCOPE_DENIED')
+            identity = ToolIdentity.from_context(context)
             try:
-                # A pure host verifier binds returned resources/facts to the
-                # request. JSON schema alone cannot prove that correspondence.
-                valid = tool.verify(identity, json.loads(json.dumps(arguments)),
-                                    json.loads(json.dumps(result)), grant)
-            except Exception:
-                raise PermanentFailure('TOOL_RESULT_INVALID') from None
-            if valid is not True:
-                raise PermanentFailure('TOOL_RESULT_INVALID')
-            return result
+                proposal = ToolCall(call.name, call.version, call.arguments)
+            except ValueError:
+                raise PermanentFailure('TOOL_ARGUMENTS_INVALID') from None
+            arguments = self._validate(tool.arguments, proposal.arguments, 'TOOL_ARGUMENTS_INVALID')
+            if isinstance(tool, WriteTool):
+                return self._execute_write(context, tool, identity, arguments)
+            intent = {'operation': tool.name, 'version': tool.version,
+                      'resource_ref': identity.source.principal_ref, 'arguments_sha256': fingerprint(arguments)}
 
-        def invoke():
-            output = self._call(tool, tool.invoke, identity, json.loads(json.dumps(arguments)))
-            return verified(output)
+            if tool.cache_policy == 'current-version':
+                # A stable anchor forbids changing tool/arguments across resume.
+                # Only the separately authorized *resource version* may change.
+                context.step('bind:' + fingerprint(key)[:40], 'INTERNAL', 'NONE', intent, lambda: {'outcome': 'bound'})
 
-        result = context.payload_step(key, 'TOOL', 'READ', intent, 'tool-output-v1', invoke)
-        return verified(result)
+            def authorize():
+                grant = self._call(tool, tool.authorize, identity, json.loads(json.dumps(arguments)))
+                if grant is True:
+                    return {'outcome': 'authorized'}
+                if not isinstance(grant, ReadAuthorization):
+                    raise PermanentFailure('TOOL_RESOURCE_DENIED')
+                return dict(grant.references) | {'outcome': 'authorized'}
+
+            # A fresh current-ACL check is itself an accounted read step, even when
+            # a prior tool result is reusable. Never cache permission across resumes.
+            grant = ReadAuthorization(context.step('auth:' + uuid4().hex, 'TOOL', 'READ', intent, authorize))
+            if tool.cache_policy == 'current-version':
+                digest = grant.references.get('arguments_sha256')
+                if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest) or not grant.references.get('resource_ref'):
+                    raise PermanentFailure('TOOL_AUTHORIZATION_INVALID')
+                key = 'read:' + fingerprint({'logical_key': key, 'authorization': dict(grant.references)})[:48]
+
+            def verified(output):
+                result = self._validate(tool.result, output, 'TOOL_RESULT_INVALID')
+                try:
+                    # A pure host verifier binds returned resources/facts to the
+                    # request. JSON schema alone cannot prove that correspondence.
+                    valid = tool.verify(identity, json.loads(json.dumps(arguments)),
+                                        json.loads(json.dumps(result)), grant)
+                except Exception:
+                    raise PermanentFailure('TOOL_RESULT_INVALID') from None
+                if valid is not True:
+                    raise PermanentFailure('TOOL_RESULT_INVALID')
+                return result
+
+            def invoke():
+                output = self._call(tool, tool.invoke, identity, json.loads(json.dumps(arguments)))
+                return verified(output)
+
+            result = context.payload_step(key, 'TOOL', 'READ', intent, 'tool-output-v1', invoke)
+            return verified(result)
 
     def _execute_write(self, context, tool, identity, arguments):
         # The business operation, not a model-chosen logical key, owns one intent

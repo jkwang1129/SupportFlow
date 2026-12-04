@@ -39,10 +39,14 @@ public class TraceFilter extends OncePerRequestFilter {
         String incoming = request.getHeader(TraceContext.HEADER_REQUEST_ID);
         String traceId = incoming == null || incoming.isBlank()
                 ? TraceContext.newTraceId() : incoming.trim();
+        String traceparent = TraceContext.parseOrCreateTraceParent(
+                request.getHeader(TraceContext.HEADER_TRACEPARENT));
         MDC.put(TraceContext.MDC_KEY, traceId);
+        MDC.put(TraceContext.MDC_TRACEPARENT_KEY, traceparent);
         response.setHeader(TraceContext.HEADER_REQUEST_ID, traceId);
+        response.setHeader(TraceContext.HEADER_TRACEPARENT, traceparent);
         try {
-            TraceContext.bind(traceId, () -> {
+            TraceContext.bind(traceId, traceparent, () -> {
                 chain.doFilter(request, response);
                 return null;
             });
@@ -53,6 +57,7 @@ public class TraceFilter extends OncePerRequestFilter {
         } finally {
             // MDC 是日志框架的 ThreadLocal：线程复用，不清理会把上一个请求的号带下去
             MDC.remove(TraceContext.MDC_KEY);
+            MDC.remove(TraceContext.MDC_TRACEPARENT_KEY);
         }
     }
 }

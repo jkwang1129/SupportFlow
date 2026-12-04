@@ -105,6 +105,8 @@ def main():
             env=db_env, encoding='utf-8')
         run(psql, input=(ROOT / 'backend/deploy/migrations/sql/customer_db_016_kb_search_indexes.sql').read_text(encoding='utf-8'),
             env=db_env, encoding='utf-8')
+        run(psql, input=(ROOT / 'backend/deploy/migrations/sql/customer_db_017_outbox_traceparent.sql').read_text(encoding='utf-8'),
+            env=db_env, encoding='utf-8')
         run(psql, env=db_env, input=f"""
             CREATE ROLE rls_test_java LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD '{app_password}';
             GRANT supportflow_customer_tenant TO rls_test_java;

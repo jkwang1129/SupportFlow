@@ -10,6 +10,7 @@ import json
 import re
 from typing import Any
 
+from ..core.telemetry import start_span
 from .models import RuntimeChatClient
 from .types import fingerprint, identifier
 from .worker import ExecutionContext, PermanentFailure, TransientFailure
@@ -192,6 +193,26 @@ class IntentRouter:
         return tuple(ordered)
 
     def route(
+        self,
+        query: str,
+        *,
+        metadata: TurnSignals | Mapping[str, Any] | None = None,
+        context: ExecutionContext | None = None,
+    ) -> RouteDecision:
+        with start_span(
+            'router.decide',
+            kind='INTERNAL',
+            attributes={'router.query_chars': len(query) if isinstance(query, str) else 0},
+        ) as span:
+            decision = self._route_impl(query, metadata=metadata, context=context)
+            span.set_attributes({
+                'router.target': decision.route.value,
+                'router.reason': decision.reason,
+                'router.confidence': decision.confidence,
+            })
+            return decision
+
+    def _route_impl(
         self,
         query: str,
         *,

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.supportflow.common.context.TraceContext;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -71,13 +72,27 @@ public final class AgentRuntimeClient implements AutoCloseable {
     public Receipt enqueue(AgentEventOutbox.Event event) {
         final byte[] body;
         try {
-            body = mapper.writeValueAsBytes(Map.of("tenant_code", event.tenant(), "source_event_id", event.eventId().toString(),
-                    "session_no", event.sessionNo(), "event_seq", event.sequence(), "message_id", event.messageId(),
-                    "principal_ref", event.principalRef(), "trace_id", event.traceId(), "runtime_version", event.runtimeVersion()));
+            var payload = new LinkedHashMap<String, Object>();
+            payload.put("tenant_code", event.tenant());
+            payload.put("source_event_id", event.eventId().toString());
+            payload.put("session_no", event.sessionNo());
+            payload.put("event_seq", event.sequence());
+            payload.put("message_id", event.messageId());
+            payload.put("principal_ref", event.principalRef());
+            payload.put("trace_id", event.traceId());
+            payload.put("runtime_version", event.runtimeVersion());
+            if (event.traceparent() != null && !event.traceparent().isBlank()) {
+                payload.put("traceparent", event.traceparent().trim());
+            }
+            body = mapper.writeValueAsBytes(payload);
         } catch (Exception invalid) { throw new DeliveryFailure(false, "INVALID_SOURCE_REFERENCE"); }
-        var request = HttpRequest.newBuilder(AgentRuntimeProtocol.request(endpoint, "POST", event.tenant(), body, secret),
+        var requestBuilder = HttpRequest.newBuilder(AgentRuntimeProtocol.request(endpoint, "POST", event.tenant(), body, secret),
                         (name, value) -> true)
-                .header("X-Request-Id", event.traceId()).build();
+                .header("X-Request-Id", event.traceId());
+        if (TraceContext.isValidTraceParent(event.traceparent())) {
+            requestBuilder.header(TraceContext.HEADER_TRACEPARENT, TraceContext.childTraceParent(event.traceparent()));
+        }
+        var request = requestBuilder.build();
         var response = exchange(request, "DELIVERY");
         int code = response.statusCode();
         if (code != 202) {

@@ -157,4 +157,24 @@ class AgentRuntimeClientTest {
             assertEquals("INVALID_LOOKUP_RESULT", failure.code());
         }
     }
+
+    @Test void traceparentIsForwardedInHeaderAndBodyWhenPresent() throws Exception {
+        String rootTp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        var event = new AgentEventOutbox.Event(
+                "TENANT_A", UUID.randomUUID(), 42, "S1", 1, "visitor-session:7",
+                "trace-tp-1", "runtime-v1", "SENDING", 1, 1, "worker", null, null, rootTp);
+        var run = UUID.randomUUID();
+        try (var receiver = new RuntimeReceiverStub(request -> {
+            var json = JSON.readTree(request.body());
+            assertEquals(9, json.size());
+            assertEquals(rootTp, json.get("traceparent").textValue());
+            String headerTp = request.headers().get("traceparent").getFirst();
+            assertEquals(55, headerTp.length());
+            assertEquals("4bf92f3577b34da6a3ce929d0e0e4736", headerTp.substring(3, 35));
+            assertNotEquals("00f067aa0ba902b7", headerTp.substring(36, 52));
+            return new RuntimeReceiverStub.Reply(202, receipt(event, run));
+        }); var client = new AgentRuntimeClient(receiver.endpoint(), KEY)) {
+            assertEquals(new AgentRuntimeClient.Receipt(event.eventId(), run), client.enqueue(event));
+        }
+    }
 }

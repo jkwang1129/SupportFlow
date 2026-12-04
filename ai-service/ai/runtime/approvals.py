@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
+from ..core.telemetry import SpanLink, start_span
 from .ticket_creation import arguments_hash
 from .tools import ToolCall, ToolExecutor, ToolIdentity, WriteTool
 from .types import RunInput, RuntimeConflict, fingerprint, identifier
@@ -30,51 +31,60 @@ class TicketApprovals:
             raise ValueError('A typed source snapshot and bounded wait are required')
         identity = ToolIdentity.from_context(context)
         lease = context.lease
-        digest = arguments_hash(identity.source, identity.run_id, snapshot_id, title, content)
-        # Reject proposals that fit the business API but exceed the tool's
-        # serialized argument budget before asking a human to approve them.
-        ToolCall(_TOOL, _VERSION, dict(title=title, content=content))
-        intent = dict(operation=_OPERATION, version=_VERSION, resource_ref=identity.source.principal_ref,
-                      input_ref=str(snapshot_id), arguments_sha256=digest)
-        expected = dict(title=title, content=content, snapshot_id=str(snapshot_id), arguments_sha256=digest)
-        # Persist original arguments with the existing atomic payload/step contract.
-        # A crash before the pause transaction can re-use this successful step.
-        checked = context.payload_step(_CHECKPOINT, 'INTERNAL', 'NONE', intent,
-                                       'working-state-v1', lambda: expected)
-        if checked != expected:
-            raise RuntimeConflict('Approval checkpoint changed')
-        with self.store._scope(lease.tenant) as connection:
-            run = self.store._owned(connection, lease)
-            if self._approval(connection, lease.tenant, lease.run_id) is not None:
-                raise RuntimeConflict('This task already has an approval')
-            if connection.execute("SELECT 1 FROM agent_step WHERE tenant_code=%s AND run_id=%s AND (effect='WRITE' OR state='RESERVED') LIMIT 1",
-                                  (lease.tenant, lease.run_id)).fetchone():
-                raise RuntimeConflict('Approval must precede all writes and wait for active steps')
-            expected_hash = fingerprint(dict(kind='INTERNAL', effect='NONE', intent=intent))
-            step_prefix = 's' + fingerprint(_CHECKPOINT)[:40] + ':'
-            checkpoint = connection.execute("""SELECT s.result_ref FROM agent_step s JOIN agent_payload p
-                ON p.tenant_code=s.tenant_code AND p.run_id=s.run_id AND p.step_no=s.step_no
-                WHERE s.tenant_code=%s AND s.run_id=%s AND left(s.step_key,%s)=%s AND s.state='SUCCEEDED'
-                    AND s.intent_hash=%s AND p.payload_schema='working-state-v1' AND p.expires_at>clock_timestamp()
-                    AND s.result_ref->>'resource_ref'='payload:'||p.payload_id::text""",
-                                            (lease.tenant, lease.run_id, len(step_prefix), step_prefix, expected_hash)).fetchone()
-            if checkpoint is None:
-                raise RuntimeConflict('Approval checkpoint is unavailable')
-            now = self._clock(connection)
-            expires = min(run['deadline_at'], now + timedelta(seconds=wait_seconds))
-            if expires <= now:
-                raise RuntimeConflict('Approval window expired')
-            approval_id = uuid4()
-            connection.execute("""INSERT INTO agent_approval(tenant_code,run_id,approval_id,principal_ref,snapshot_id,
-                tool_name,operation,schema_version,purpose,arguments_sha256,requested_at,expires_at)
-                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                               (lease.tenant, lease.run_id, approval_id, run['principal_ref'], snapshot_id,
-                                _TOOL, _OPERATION, _VERSION, _PURPOSE, digest, now, expires))
-            refs = dict(outcome='waiting-approval', operation=_OPERATION, version=_VERSION,
-                        input_ref=checkpoint['result_ref']['resource_ref'], resource_ref=str(approval_id), arguments_sha256=digest)
-            connection.execute("""UPDATE agent_run SET state='WAITING_APPROVAL',owner=NULL,lease_until=NULL,
-                fence=fence+1,error_code=NULL,result_ref=%s,updated_at=%s WHERE tenant_code=%s AND run_id=%s""",
-                               (Jsonb(refs), now, lease.tenant, lease.run_id))
+        run_tp = context.run.get('traceparent')
+        links = [SpanLink.from_traceparent(run_tp, attributes={'link.type': 'hitl_pause'})] if run_tp else None
+        with start_span(
+            'hitl.approval',
+            kind='CONSUMER',
+            links=links,
+            attributes={'hitl.phase': 'pause', 'agent.run_id': str(lease.run_id)},
+        ) as span:
+            digest = arguments_hash(identity.source, identity.run_id, snapshot_id, title, content)
+            # Reject proposals that fit the business API but exceed the tool's
+            # serialized argument budget before asking a human to approve them.
+            ToolCall(_TOOL, _VERSION, dict(title=title, content=content))
+            intent = dict(operation=_OPERATION, version=_VERSION, resource_ref=identity.source.principal_ref,
+                          input_ref=str(snapshot_id), arguments_sha256=digest)
+            expected = dict(title=title, content=content, snapshot_id=str(snapshot_id), arguments_sha256=digest)
+            # Persist original arguments with the existing atomic payload/step contract.
+            # A crash before the pause transaction can re-use this successful step.
+            checked = context.payload_step(_CHECKPOINT, 'INTERNAL', 'NONE', intent,
+                                           'working-state-v1', lambda: expected)
+            if checked != expected:
+                raise RuntimeConflict('Approval checkpoint changed')
+            with self.store._scope(lease.tenant) as connection:
+                run = self.store._owned(connection, lease)
+                if self._approval(connection, lease.tenant, lease.run_id) is not None:
+                    raise RuntimeConflict('This task already has an approval')
+                if connection.execute("SELECT 1 FROM agent_step WHERE tenant_code=%s AND run_id=%s AND (effect='WRITE' OR state='RESERVED') LIMIT 1",
+                                      (lease.tenant, lease.run_id)).fetchone():
+                    raise RuntimeConflict('Approval must precede all writes and wait for active steps')
+                expected_hash = fingerprint(dict(kind='INTERNAL', effect='NONE', intent=intent))
+                step_prefix = 's' + fingerprint(_CHECKPOINT)[:40] + ':'
+                checkpoint = connection.execute("""SELECT s.result_ref FROM agent_step s JOIN agent_payload p
+                    ON p.tenant_code=s.tenant_code AND p.run_id=s.run_id AND p.step_no=s.step_no
+                    WHERE s.tenant_code=%s AND s.run_id=%s AND left(s.step_key,%s)=%s AND s.state='SUCCEEDED'
+                        AND s.intent_hash=%s AND p.payload_schema='working-state-v1' AND p.expires_at>clock_timestamp()
+                        AND s.result_ref->>'resource_ref'='payload:'||p.payload_id::text""",
+                                                (lease.tenant, lease.run_id, len(step_prefix), step_prefix, expected_hash)).fetchone()
+                if checkpoint is None:
+                    raise RuntimeConflict('Approval checkpoint is unavailable')
+                now = self._clock(connection)
+                expires = min(run['deadline_at'], now + timedelta(seconds=wait_seconds))
+                if expires <= now:
+                    raise RuntimeConflict('Approval window expired')
+                approval_id = uuid4()
+                connection.execute("""INSERT INTO agent_approval(tenant_code,run_id,approval_id,principal_ref,snapshot_id,
+                    tool_name,operation,schema_version,purpose,arguments_sha256,requested_at,expires_at)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                                   (lease.tenant, lease.run_id, approval_id, run['principal_ref'], snapshot_id,
+                                    _TOOL, _OPERATION, _VERSION, _PURPOSE, digest, now, expires))
+                refs = dict(outcome='waiting-approval', operation=_OPERATION, version=_VERSION,
+                            input_ref=checkpoint['result_ref']['resource_ref'], resource_ref=str(approval_id), arguments_sha256=digest)
+                connection.execute("""UPDATE agent_run SET state='WAITING_APPROVAL',owner=NULL,lease_until=NULL,
+                    fence=fence+1,error_code=NULL,result_ref=%s,updated_at=%s WHERE tenant_code=%s AND run_id=%s""",
+                                   (Jsonb(refs), now, lease.tenant, lease.run_id))
+            span.set_attributes({'hitl.decision': 'PENDING', 'hitl.approval_id': str(approval_id)})
         raise ApprovalPending()
 
     def get(self, tenant, run_id):
@@ -187,27 +197,44 @@ class TicketApprovals:
             raise ValueError('Approval decision must be explicit')
         identifier(reviewer)
         target = 'APPROVED' if approve else 'DENIED'
-        with self.store._scope(tenant) as connection:
-            run, row = self._locked(connection, tenant, run_id, approval_id, expected)
-            if row['status'] == 'DENIED' and not approve:
-                return row
-            now = self._clock(connection)
-            if row['status'] == 'APPROVED' and approve:
-                if now >= row['expires_at'] and run['state'] not in ('SUCCEEDED', 'FAILED', 'CANCELLED'):
-                    return self._close(connection, run, row, 'EXPIRED', 'system:approval-expiry', now)
-                return row
-            if row['status'] != 'PENDING' or run['state'] != 'WAITING_APPROVAL':
-                raise RuntimeConflict('Approval has already changed')
-            if row['expires_at'] <= now or run['deadline_at'] <= now:
-                return self._close(connection, run, row, 'EXPIRED', 'system:approval-expiry', now)
-            updated = connection.execute("""UPDATE agent_approval SET status=%s,decided_by=%s,decided_at=%s
-                WHERE tenant_code=%s AND run_id=%s RETURNING *""", (target, reviewer, now, tenant, row['run_id'])).fetchone()
-            if approve:
-                connection.execute("""UPDATE agent_run SET state='PENDING',ready_at=%s,updated_at=%s
-                    WHERE tenant_code=%s AND run_id=%s""", (now, now, tenant, row['run_id']))
-            else:
-                self.store._terminal(connection, run, 'FAILED', 'APPROVAL_DENIED', run['result_ref'])
-            return updated
+        with start_span(
+            'hitl.approval',
+            kind='CONSUMER',
+            attributes={'hitl.phase': 'decide', 'agent.run_id': str(run_id), 'hitl.approval_id': str(approval_id)},
+        ) as span:
+            with self.store._scope(tenant) as connection:
+                run, row = self._locked(connection, tenant, run_id, approval_id, expected)
+                run_tp = run.get('traceparent')
+                if run_tp:
+                    link = SpanLink.from_traceparent(run_tp, attributes={'link.type': 'hitl_resume'})
+                    if link is not None:
+                        span.links.append(link)
+                if row['status'] == 'DENIED' and not approve:
+                    span.set_attribute('hitl.decision', row['status'])
+                    return row
+                now = self._clock(connection)
+                if row['status'] == 'APPROVED' and approve:
+                    if now >= row['expires_at'] and run['state'] not in ('SUCCEEDED', 'FAILED', 'CANCELLED'):
+                        closed = self._close(connection, run, row, 'EXPIRED', 'system:approval-expiry', now)
+                        span.set_attribute('hitl.decision', closed['status'])
+                        return closed
+                    span.set_attribute('hitl.decision', row['status'])
+                    return row
+                if row['status'] != 'PENDING' or run['state'] != 'WAITING_APPROVAL':
+                    raise RuntimeConflict('Approval has already changed')
+                if row['expires_at'] <= now or run['deadline_at'] <= now:
+                    closed = self._close(connection, run, row, 'EXPIRED', 'system:approval-expiry', now)
+                    span.set_attribute('hitl.decision', closed['status'])
+                    return closed
+                updated = connection.execute("""UPDATE agent_approval SET status=%s,decided_by=%s,decided_at=%s
+                    WHERE tenant_code=%s AND run_id=%s RETURNING *""", (target, reviewer, now, tenant, row['run_id'])).fetchone()
+                if approve:
+                    connection.execute("""UPDATE agent_run SET state='PENDING',ready_at=%s,updated_at=%s
+                        WHERE tenant_code=%s AND run_id=%s""", (now, now, tenant, row['run_id']))
+                else:
+                    self.store._terminal(connection, run, 'FAILED', 'APPROVAL_DENIED', run['result_ref'])
+                span.set_attribute('hitl.decision', updated['status'])
+                return updated
 
     def approved_arguments(self, context):
         """Load the exact approved checkpoint for a currently owned resumed task."""
@@ -272,16 +299,31 @@ class TicketApprovals:
 
     def revoke(self, tenant, run_id, approval_id, reviewer, *, expected=None):
         identifier(reviewer)
-        with self.store._scope(tenant) as connection:
-            run, row = self._locked(connection, tenant, run_id, approval_id, expected)
-            if row['status'] == 'REVOKED':
-                return row
-            if row['status'] != 'APPROVED' or run['state'] not in ('PENDING', 'RETRY_WAIT', 'RUNNING'):
-                raise RuntimeConflict('Only a live approved request can be revoked')
-            now = self._clock(connection)
-            if row['expires_at'] <= now:
-                return self._close(connection, run, row, 'EXPIRED', 'system:approval-expiry', now)
-            return self._close(connection, run, row, 'REVOKED', reviewer, now)
+        with start_span(
+            'hitl.approval',
+            kind='CONSUMER',
+            attributes={'hitl.phase': 'revoke', 'agent.run_id': str(run_id), 'hitl.approval_id': str(approval_id)},
+        ) as span:
+            with self.store._scope(tenant) as connection:
+                run, row = self._locked(connection, tenant, run_id, approval_id, expected)
+                run_tp = run.get('traceparent')
+                if run_tp:
+                    link = SpanLink.from_traceparent(run_tp, attributes={'link.type': 'hitl_revoke'})
+                    if link is not None:
+                        span.links.append(link)
+                if row['status'] == 'REVOKED':
+                    span.set_attribute('hitl.decision', row['status'])
+                    return row
+                if row['status'] != 'APPROVED' or run['state'] not in ('PENDING', 'RETRY_WAIT', 'RUNNING'):
+                    raise RuntimeConflict('Only a live approved request can be revoked')
+                now = self._clock(connection)
+                if row['expires_at'] <= now:
+                    closed = self._close(connection, run, row, 'EXPIRED', 'system:approval-expiry', now)
+                    span.set_attribute('hitl.decision', closed['status'])
+                    return closed
+                closed = self._close(connection, run, row, 'REVOKED', reviewer, now)
+                span.set_attribute('hitl.decision', closed['status'])
+                return closed
 
     def expire(self, tenant, run_id, approval_id):
         with self.store._scope(tenant) as connection:

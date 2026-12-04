@@ -23,7 +23,14 @@ public class AgentEventOutbox {
 
     public record Event(String tenant, UUID eventId, long messageId, String sessionNo, long sequence,
                         String principalRef, String traceId, String runtimeVersion, String state,
-                        int attempts, long fence, String owner, Instant leaseUntil, UUID runId) {}
+                        int attempts, long fence, String owner, Instant leaseUntil, UUID runId, String traceparent) {
+        public Event(String tenant, UUID eventId, long messageId, String sessionNo, long sequence,
+                     String principalRef, String traceId, String runtimeVersion, String state,
+                     int attempts, long fence, String owner, Instant leaseUntil, UUID runId) {
+            this(tenant, eventId, messageId, sessionNo, sequence, principalRef, traceId, runtimeVersion,
+                    state, attempts, fence, owner, leaseUntil, runId, null);
+        }
+    }
 
     public record HeldEvent(String tenant, UUID eventId, long messageId, String sessionNo, long sequence,
                             String runtimeVersion, String state, int attempts, int retryBudget,
@@ -38,7 +45,8 @@ public class AgentEventOutbox {
         return new Event(row.getString("tenant_code"), row.getObject("event_id", UUID.class), row.getLong("message_id"),
                 row.getString("session_no"), row.getLong("event_seq"), row.getString("principal_ref"), row.getString("trace_id"),
                 row.getString("runtime_version"), row.getString("state"), row.getInt("attempts"), row.getLong("fence"),
-                row.getString("owner"), lease == null ? null : lease.toInstant(), row.getObject("run_id", UUID.class));
+                row.getString("owner"), lease == null ? null : lease.toInstant(), row.getObject("run_id", UUID.class),
+                row.getString("traceparent"));
     };
 
     private static final RowMapper<HeldEvent> HELD_ROW = (row, index) -> new HeldEvent(
@@ -89,16 +97,18 @@ public class AgentEventOutbox {
         if (count != null && count >= backlogLimit) throw new BizException(42901, "智能任务队列已满，请稍后重试");
         String trace = TraceContext.getOrCreate();
         if (!validId(trace, 64)) trace = TraceContext.newTraceId();
+        String traceparent = TraceContext.getTraceParent();
+        if (!TraceContext.isValidTraceParent(traceparent)) traceparent = null;
         var rows = jdbc.query("""
-                INSERT INTO agent_event_outbox(tenant_code,event_id,message_id,session_id,session_no,event_seq,principal_ref,trace_id,runtime_version)
-                SELECT m.tenant_code,CAST(? AS uuid),m.id,s.id,s.session_no,m.seq,'visitor-session:'||s.id,?,?
+                INSERT INTO agent_event_outbox(tenant_code,event_id,message_id,session_id,session_no,event_seq,principal_ref,trace_id,runtime_version,traceparent)
+                SELECT m.tenant_code,CAST(? AS uuid),m.id,s.id,s.session_no,m.seq,'visitor-session:'||s.id,?,?,?
                 FROM session_message m JOIN session s ON s.id=m.session_id AND s.tenant_code=m.tenant_code
                 WHERE m.tenant_code=? AND m.id=? AND m.sender_type=1 AND m.visible_to=1
                   AND m.is_deleted=false AND s.is_deleted=false
                   AND (NOT ? OR (m.msg_type=1 AND octet_length(m.content) BETWEEN 1 AND 8192
                        AND s.agent_id IS NULL AND s.status IN (1,2)))
                 RETURNING *
-                """, ROW, UUID.randomUUID().toString(), trace, runtimeVersion, tenant, messageId, requireActiveText);
+                """, ROW, UUID.randomUUID().toString(), trace, runtimeVersion, traceparent, tenant, messageId, requireActiveText);
         if (rows.size() != 1) throw new BizException(40401, "可用的访客消息不存在");
         return rows.getFirst();
     }

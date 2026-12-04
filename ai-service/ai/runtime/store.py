@@ -61,13 +61,23 @@ class RuntimeStore:
                 "SELECT count(*) AS n FROM agent_run WHERE tenant_code=%s AND state NOT IN ('SUCCEEDED','FAILED','CANCELLED')", (input.tenant,)).fetchone()['n']
             if pending >= self.backlog_limit:
                 raise QueueFull('Tenant runtime backlog is full')
-            row = connection.execute("""INSERT INTO agent_run
-                (tenant_code,run_id,source_event_id,session_no,event_seq,message_id,principal_ref,trace_id,runtime_version,input_hash,
-                 max_steps,max_model_calls,max_tool_calls,max_retries,deadline_at)
-                VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp()+%s*interval '1 second')
-                ON CONFLICT DO NOTHING RETURNING *""", (input.tenant, uuid4(), input.source_event_id, input.session_no, input.event_seq,
-                                                        input.message_id, input.principal_ref, input.trace_id, input.runtime_version, digest, limits.max_steps,
-                                                        limits.max_model_calls, limits.max_tool_calls, limits.max_retries, limits.wall_seconds)).fetchone()
+            if input.traceparent is not None:
+                row = connection.execute("""INSERT INTO agent_run
+                    (tenant_code,run_id,source_event_id,session_no,event_seq,message_id,principal_ref,trace_id,runtime_version,input_hash,
+                     max_steps,max_model_calls,max_tool_calls,max_retries,deadline_at,traceparent)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp()+%s*interval '1 second',%s)
+                    ON CONFLICT DO NOTHING RETURNING *""", (input.tenant, uuid4(), input.source_event_id, input.session_no, input.event_seq,
+                                                            input.message_id, input.principal_ref, input.trace_id, input.runtime_version, digest, limits.max_steps,
+                                                            limits.max_model_calls, limits.max_tool_calls, limits.max_retries, limits.wall_seconds,
+                                                            input.traceparent)).fetchone()
+            else:
+                row = connection.execute("""INSERT INTO agent_run
+                    (tenant_code,run_id,source_event_id,session_no,event_seq,message_id,principal_ref,trace_id,runtime_version,input_hash,
+                     max_steps,max_model_calls,max_tool_calls,max_retries,deadline_at)
+                    VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,clock_timestamp()+%s*interval '1 second')
+                    ON CONFLICT DO NOTHING RETURNING *""", (input.tenant, uuid4(), input.source_event_id, input.session_no, input.event_seq,
+                                                            input.message_id, input.principal_ref, input.trace_id, input.runtime_version, digest, limits.max_steps,
+                                                            limits.max_model_calls, limits.max_tool_calls, limits.max_retries, limits.wall_seconds)).fetchone()
             if not row:
                 raise RuntimeConflict('Session event sequence already reserved by another event')
             return row

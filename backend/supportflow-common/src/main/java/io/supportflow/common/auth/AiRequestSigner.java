@@ -1,5 +1,7 @@
 package io.supportflow.common.auth;
 
+import io.supportflow.common.context.TraceContext;
+
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.net.http.HttpRequest;
@@ -33,10 +35,20 @@ public final class AiRequestSigner {
     }
 
     public static HttpRequest sign(HttpRequest request, String secret, String caller, String tenant) {
-        return HttpRequest.newBuilder(request, (name, value) ->
+        var builder = HttpRequest.newBuilder(request, (name, value) ->
                         !name.equalsIgnoreCase(HEADER) && !name.equalsIgnoreCase("X-Tenant-Code"))
                 .header("X-Tenant-Code", tenant == null ? "" : tenant)
-                .header(HEADER, credential(secret, caller, request.method(), request.uri().getRawPath(), tenant))
-                .build();
+                .header(HEADER, credential(secret, caller, request.method(), request.uri().getRawPath(), tenant));
+        String traceId = TraceContext.get();
+        if (traceId != null && !traceId.isBlank()
+                && request.headers().firstValue(TraceContext.HEADER_REQUEST_ID).isEmpty()) {
+            builder.header(TraceContext.HEADER_REQUEST_ID, traceId);
+        }
+        String traceparent = TraceContext.getTraceParent();
+        if (TraceContext.isValidTraceParent(traceparent)
+                && request.headers().firstValue(TraceContext.HEADER_TRACEPARENT).isEmpty()) {
+            builder.header(TraceContext.HEADER_TRACEPARENT, TraceContext.childTraceParent(traceparent));
+        }
+        return builder.build();
     }
 }

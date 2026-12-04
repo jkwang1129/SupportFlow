@@ -6,6 +6,7 @@ from uuid import UUID
 
 import psycopg
 
+from ..core.telemetry import SpanLink, start_span
 from ..core.trace import bind_trace_id
 from .store import RuntimeStore
 from .types import (ActionDenied, Lease, LostLease, BudgetExceeded, ModelCapacityBusy, ModelTokenQuotaExceeded,
@@ -129,37 +130,47 @@ class ExecutionContext:
             if step['effect'] == 'WRITE' and step['state'] in ('RESERVED', 'UNKNOWN'):
                 raise PermanentFailure('SIDE_EFFECT_UNKNOWN')
         physical_key = prefix + str(self.lease.fence)
-        step, created = self.store.reserve_step(self.lease, physical_key, kind, effect, intent_ref)
-        if not created:
-            # Includes recursive/re-entrant use of the same key in a live attempt.
-            # It must not trigger the same physical call twice.
-            raise RuntimeConflict('Step attempt has already been reserved')
-        try:
+        with start_span(
+            'agent.step',
+            kind='INTERNAL',
+            attributes={
+                'agent.run_id': str(self.lease.run_id),
+                'agent.step_key': key,
+                'agent.step_kind': kind,
+                'agent.step_effect': effect,
+            },
+        ):
+            step, created = self.store.reserve_step(self.lease, physical_key, kind, effect, intent_ref)
+            if not created:
+                # Includes recursive/re-entrant use of the same key in a live attempt.
+                # It must not trigger the same physical call twice.
+                raise RuntimeConflict('Step attempt has already been reserved')
+            try:
+                self.check_active()
+                output = execute()
+                if payload_schema is None:
+                    result = reference(output)
+                else:
+                    try:
+                        encode_payload(payload_schema, output)
+                    except ValueError:
+                        raise PermanentFailure('PAYLOAD_FORMAT_INVALID') from None
+            except LostLease:
+                raise
+            except Exception:
+                # An exception/timeout does not prove that an external effect did not
+                # happen. Preserve uncertainty; retry() refuses unknown WRITE effects.
+                self.store.complete_step(self.lease, physical_key, 'UNKNOWN', {'error_code': 'CALL_FAILED'})
+                raise
             self.check_active()
-            output = execute()
             if payload_schema is None:
-                result = reference(output)
+                self.store.complete_step(self.lease, physical_key, 'SUCCEEDED', result)
             else:
-                try:
-                    encode_payload(payload_schema, output)
-                except ValueError:
-                    raise PermanentFailure('PAYLOAD_FORMAT_INVALID') from None
-        except LostLease:
-            raise
-        except Exception:
-            # An exception/timeout does not prove that an external effect did not
-            # happen. Preserve uncertainty; retry() refuses unknown WRITE effects.
-            self.store.complete_step(self.lease, physical_key, 'UNKNOWN', {'error_code': 'CALL_FAILED'})
-            raise
-        self.check_active()
-        if payload_schema is None:
-            self.store.complete_step(self.lease, physical_key, 'SUCCEEDED', result)
-        else:
-            # This commit can succeed even if its acknowledgement is lost. It
-            # is outside the execution-exception handler: never downgrade an
-            # already atomically SUCCEEDED step back to UNKNOWN.
-            result = self.store.complete_payload_step(self.lease, physical_key, payload_schema, output)
-        return self._value(result, step['step_no'], payload_schema)
+                # This commit can succeed even if its acknowledgement is lost. It
+                # is outside the execution-exception handler: never downgrade an
+                # already atomically SUCCEEDED step back to UNKNOWN.
+                result = self.store.complete_payload_step(self.lease, physical_key, payload_schema, output)
+            return self._value(result, step['step_no'], payload_schema)
 
 
 class RuntimeWorker:
@@ -224,7 +235,21 @@ class RuntimeWorker:
                     raise PermanentFailure('UNSUPPORTED_RUNTIME_VERSION')
                 context.check_active()
                 with bind_trace_id(identifier(run['trace_id'])):
-                    result = reference(handler(context))
+                    parent_tp = run.get('traceparent')
+                    links = [SpanLink.from_traceparent(parent_tp, attributes={'link.type': 'outbox_enqueue'})] if parent_tp else None
+                    with start_span(
+                        'agent.run',
+                        kind='CONSUMER',
+                        parent_traceparent=parent_tp,
+                        links=links,
+                        attributes={
+                            'agent.run_id': str(run['run_id']),
+                            'agent.tenant_code': tenant,
+                            'agent.runtime_version': run['runtime_version'],
+                            'agent.attempt': run['attempt'],
+                        },
+                    ):
+                        result = reference(handler(context))
                 context.check_active()
                 return self.store.finish(lease, result)
             except (LostLease, BudgetExceeded, ApprovalPending):

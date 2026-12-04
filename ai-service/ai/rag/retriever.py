@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from ..core.telemetry import start_span
 from . import pipeline
 
 logger = logging.getLogger(__name__)
@@ -51,20 +52,35 @@ def retrieve_with_meta(
     （向量看相似度、关键词看命中占比，两者阈值不同）。
     检索失败不让调用方崩：返回空结果 + 原因，机器人退化成"没有知识可用"。
     """
-    if not query or not tenant_code:
-        return {"query": query, "results": [], "mode": "empty", "vector_source": "none"}
-    try:
-        extra = {"search_mode": search_mode} if search_mode is not None else {}
-        return pipeline.search(
-            tenant_code=tenant_code,
-            query=query,
-            top_k=top_k,
-            doc_ids=doc_ids,
-            published_only=published_only,
-            **extra,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("知识检索失败 tenant=%s code=RAG_RETRIEVAL_FAILED errorType=%s",
-                       tenant_code, type(exc).__name__)
-        return {"query": query, "results": [], "mode": "error", "vector_source": "none",
-                "error": "RAG_RETRIEVAL_FAILED"}
+    with start_span(
+        "rag.retrieve",
+        kind="INTERNAL",
+        attributes={"rag.top_k": top_k, "rag.published_only": published_only},
+    ) as span:
+        if not query or not tenant_code:
+            result = {"query": query, "results": [], "mode": "empty", "vector_source": "none"}
+            span.set_attributes({"rag.mode": "empty", "rag.hit_count": 0})
+            return result
+        try:
+            extra = {"search_mode": search_mode} if search_mode is not None else {}
+            result = pipeline.search(
+                tenant_code=tenant_code,
+                query=query,
+                top_k=top_k,
+                doc_ids=doc_ids,
+                published_only=published_only,
+                **extra,
+            )
+            span.set_attributes({
+                "rag.mode": str(result.get("mode") or "unknown"),
+                "rag.hit_count": len(result.get("results") or ()),
+            })
+            return result
+        except Exception as exc:  # noqa: BLE001
+            span.record_exception(exc)
+            logger.warning("知识检索失败 tenant=%s code=RAG_RETRIEVAL_FAILED errorType=%s",
+                           tenant_code, type(exc).__name__)
+            result = {"query": query, "results": [], "mode": "error", "vector_source": "none",
+                      "error": "RAG_RETRIEVAL_FAILED"}
+            span.set_attributes({"rag.mode": "error", "rag.hit_count": 0})
+            return result

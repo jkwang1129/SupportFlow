@@ -1328,6 +1328,13 @@
               "not_null": true,
               "type": "character varying(64)"
             },
+            "traceparent": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(128)"
+            },
             "updated_at": {
               "default": "clock_timestamp()",
               "generated": "",
@@ -1355,7 +1362,8 @@
             "agent_run_state_check": "CHECK (((state)::text = ANY ((ARRAY['PENDING'::character varying, 'RUNNING'::character varying, 'WAITING_APPROVAL'::character varying, 'RETRY_WAIT'::character varying, 'SUCCEEDED'::character varying, 'FAILED'::character varying, 'CANCELLED'::character varying])::text[])))",
             "agent_run_tenant_code_check": "CHECK ((((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text) AND (upper((tenant_code)::text) <> 'PLATFORM'::text)))",
             "agent_run_tenant_code_session_no_event_seq_key": "UNIQUE (tenant_code, session_no, event_seq)",
-            "agent_run_tenant_code_source_event_id_key": "UNIQUE (tenant_code, source_event_id)"
+            "agent_run_tenant_code_source_event_id_key": "UNIQUE (tenant_code, source_event_id)",
+            "agent_run_traceparent_check": "CHECK (((traceparent IS NULL) OR ((traceparent)::text ~ '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'::text)))"
           },
           "indexes": {
             "agent_run_expired_lease": {
@@ -4313,6 +4321,13 @@
               "identity": "",
               "not_null": true,
               "type": "character varying(64)"
+            },
+            "traceparent": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(128)"
             }
           },
           "constraints": {
@@ -4330,6 +4345,7 @@
             "agent_event_outbox_tenant_code_check": "CHECK ((((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text) AND (upper((tenant_code)::text) <> 'PLATFORM'::text)))",
             "agent_event_outbox_tenant_code_message_id_key": "UNIQUE (tenant_code, message_id)",
             "agent_event_outbox_tenant_code_session_no_event_seq_key": "UNIQUE (tenant_code, session_no, event_seq)",
+            "agent_event_outbox_traceparent_check": "CHECK (((traceparent IS NULL) OR ((traceparent)::text ~ '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'::text)))",
             "agent_event_run_receipt": "UNIQUE (tenant_code, event_id, run_id)"
           },
           "indexes": {
@@ -15219,6 +15235,10 @@
       {
         "checksum": "cefa570553e3ab6b69cecdfc4f106c80ccd18e0f62270f609b4300eed1c07bfe",
         "version": "017"
+      },
+      {
+        "checksum": "eb08362b3fe72813f3ed62db43c955c46c0367906b4d870d507fd31cb6bba2a5",
+        "version": "018"
       }
     ],
     "billing_db": [
@@ -15295,6 +15315,10 @@
       {
         "checksum": "a1fc20888b15c1ad30e97cb72adb12f4fa9fcfd591e846d5ba2b0efbdcffecca",
         "version": "016"
+      },
+      {
+        "checksum": "56ba8f9d523c1cc89ef7796028f7a305eb8c8d1033da48afc47f0f4e47c93f2a",
+        "version": "017"
       }
     ],
     "ops_db": [

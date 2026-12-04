@@ -197,7 +197,7 @@ def main():
             with psycopg.connect(dsn(database), autocommit=True) as connection:
                 applied = []
                 if database == 'customer_db':
-                    assert plan[-1].version == '016'
+                    assert plan[-1].version == '017'
                     applied = run_plan(connection, plan[:6])["applied"]
                     read = existing_runtime_source(connection)
                     before = read()
@@ -217,7 +217,7 @@ def main():
                     before_ticket = read_ticket()
                 if database == 'ai_db':
                     assert [m.version for m in plan] == ['001', '002', '003', '004', '005', '006',
-                                                         '007', '008', '009', '010', '011', '012', '013', '014', '015', '016', '017']
+                                                         '007', '008', '009', '010', '011', '012', '013', '014', '015', '016', '017', '018']
                     applied = run_plan(connection, plan[:2])["applied"]
                     read_ai = existing_ai_step(dsn(database))
                     before_ai = read_ai()
@@ -412,7 +412,7 @@ def main():
                         "SELECT count(*) FROM pg_constraint WHERE conrelid='public.billing_usage_outbox'::regclass AND conname='billing_usage_outbox_tenant_code_key'"
                     ).fetchone() == (0,)
                     print('014 -> 015 added durable billing_usage_event and multi-batch billing_usage_outbox', flush=True)
-                    upgrade016 = run_plan(connection, plan)
+                    upgrade016 = run_plan(connection, plan[:16])
                     assert upgrade016['applied'] == ['016'] and read_kb() == (
                         before_kb[0] + ('official',), before_kb[1]
                     ) and read_ticket() == before_ticket
@@ -421,6 +421,13 @@ def main():
                         "to_regclass('public.idx_kb_chunk_content_trgm') IS NOT NULL"
                     ).fetchone() == (True, True)
                     print('015 -> 016 added kb vector-space and trigram search indexes', flush=True)
+                    upgrade017 = run_plan(connection, plan)
+                    assert upgrade017['applied'] == ['017']
+                    assert read() == (before[0], before[1] + (None, None, None, None, 8, None), before[2])
+                    assert connection.execute(
+                        "SELECT count(*) FROM information_schema.columns WHERE table_name='agent_event_outbox' AND column_name='traceparent'"
+                    ).fetchone() == (1,)
+                    print('016 -> 017 added outbox W3C traceparent column while preserving existing outbox rows', flush=True)
                 if database == 'billing_db':
                     assert [m.version for m in plan] == ['001', '002']
                     assert connection.execute(
@@ -458,7 +465,7 @@ def main():
                     assert connection.execute("SELECT has_function_privilege('supportflow_agent_runtime',"
                                               "'public.supportflow_expired_payload_batch(text,integer,boolean)','EXECUTE')").fetchone() == (False,)
                     print('AI 015 -> 016 preserved payloads and audit records without granting Runtime execution', flush=True)
-                    upgrade017 = run_plan(connection, plan)
+                    upgrade017 = run_plan(connection, plan[:17])
                     assert upgrade017['applied'] == ['017'] and read_ai() == before_ai and read_approval() == before_approval
                     assert connection.execute(
                         'SELECT rpm_limit,tpm_limit FROM agent_model_quota'
@@ -470,6 +477,13 @@ def main():
                         "has_table_privilege('supportflow_agent_runtime','agent_model_reservation_release','UPDATE,DELETE,TRUNCATE')"
                     ).fetchone() == (True, False, True, False)
                     print('AI 016 -> 017 added model rate windows and append-only reservation release', flush=True)
+                    upgrade018 = run_plan(connection, plan)
+                    assert upgrade018['applied'] == ['018']
+                    assert read_ai() == (before_ai[0] + (None,), before_ai[1], before_ai[2])
+                    assert read_approval() == ({**before_approval[0], 'traceparent': None}, before_approval[1], before_approval[2])
+                    assert read_reply() == ({**before_reply[0], 'traceparent': None}, before_reply[1], before_reply[2])
+                    assert read_ticket_audit() == ({**before_ticket_audit[0], 'traceparent': None}, before_ticket_audit[1], before_ticket_audit[2])
+                    print('AI 017 -> 018 added runtime traceparent column while preserving existing runs', flush=True)
                 assert run_plan(connection, plan)["applied"] == []
                 run_plan(connection, plan, verify=True)
         runtime_password = secrets.token_hex(24)

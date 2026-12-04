@@ -25,11 +25,15 @@ public class TraceIdGlobalFilter implements GlobalFilter, Ordered {
         String incoming = exchange.getRequest().getHeaders().getFirst(TraceContext.HEADER_REQUEST_ID);
         String traceId = incoming == null || incoming.isBlank()
                 ? TraceContext.newTraceId() : incoming.trim();
+        String traceparent = TraceContext.parseOrCreateTraceParent(
+                exchange.getRequest().getHeaders().getFirst(TraceContext.HEADER_TRACEPARENT));
         ServerHttpRequest mutated = exchange.getRequest().mutate()
                 .header(TraceContext.HEADER_REQUEST_ID, traceId)
+                .header(TraceContext.HEADER_TRACEPARENT, traceparent)
                 .build();
         // 回写响应头：前端拿它能把这个号显示给用户（"把这个号给运维"）
         exchange.getResponse().getHeaders().set(TraceContext.HEADER_REQUEST_ID, traceId);
+        exchange.getResponse().getHeaders().set(TraceContext.HEADER_TRACEPARENT, traceparent);
         return chain.filter(exchange.mutate().request(mutated).build());
     }
 

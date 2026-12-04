@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator, model_validator
 
 from ..config import get_settings
+from ..core.telemetry import parse_traceparent
 from ..runtime.approvals import TicketApprovals
 from ..runtime.store import RuntimeStore
 from ..runtime.types import RunInput, Limits, RuntimeConflict, QueueFull, identifier, tenant_code, ActionDenied
@@ -26,6 +27,7 @@ class RunRequest(BaseModel):
     principal_ref: StrictStr = Field(pattern=r'^visitor-session:[1-9][0-9]{0,18}$')
     trace_id: StrictStr = Field(min_length=1, max_length=64)
     runtime_version: Literal['runtime-v1'] = 'runtime-v1'
+    traceparent: StrictStr | None = Field(default=None, max_length=128)
 
     @field_validator('tenant_code')
     @classmethod
@@ -43,6 +45,16 @@ class RunRequest(BaseModel):
     @classmethod
     def opaque_id(cls, value):
         return identifier(value)
+
+    @field_validator('traceparent')
+    @classmethod
+    def valid_traceparent(cls, value):
+        if value is None:
+            return None
+        parsed = parse_traceparent(value)
+        if parsed is None:
+            raise ValueError('Invalid W3C traceparent')
+        return parsed.to_header()
 
 
 class EmptyRequest(BaseModel):
@@ -179,8 +191,10 @@ def enqueue(body: RunRequest, request: Request, store=Depends(runtime_store)):
     tenant = request.state.runtime_tenant
     if body.tenant_code != tenant:
         raise HTTPException(403, 'Runtime tenant mismatch')
+    parsed_header_tp = parse_traceparent(request.headers.get('traceparent'))
+    traceparent = body.traceparent or (parsed_header_tp.to_header() if parsed_header_tp is not None else None)
     value = RunInput(tenant, UUID(body.source_event_id), body.session_no, body.event_seq, body.message_id,
-                     body.principal_ref, body.trace_id, body.runtime_version)
+                     body.principal_ref, body.trace_id, body.runtime_version, traceparent)
     return database_operation(lambda: store.enqueue(value, V1_LIMITS))
 
 

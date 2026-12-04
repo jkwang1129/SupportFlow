@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 
 from fastapi import FastAPI
@@ -16,7 +17,7 @@ from .core.logging_config import setup_logging
 from .core.schema_guard import ensure_schema
 from .core import schema_guard
 from starlette.concurrency import run_in_threadpool
-from .core.telemetry import start_span
+from .core.telemetry import configure_otel_sdk, get_span_recorder, start_span
 from .core.trace import TRACE_ID_HEADER, TRACEPARENT_HEADER, new_trace_id, set_trace_id
 
 # 先初始化日志再导入 API：保证模块级组件（如 LLM 网关）的启动日志走统一格式
@@ -120,10 +121,20 @@ def create_app() -> FastAPI:
     require_runtime_roles()
     # Only diagnose here; runtime identities cannot migrate schema.
     ensure_schema()
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        configure_otel_sdk(service_name=settings.app_name)
+        try:
+            yield
+        finally:
+            get_span_recorder().langfuse_exporter.shutdown(timeout=2.0)
+
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0",
         debug=False,
+        lifespan=_lifespan,
     )
     _install_schema_error_handler(app)
 

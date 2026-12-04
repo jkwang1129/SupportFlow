@@ -5,6 +5,8 @@ import json
 import re
 from uuid import UUID
 
+from ..core.telemetry import parse_traceparent
+
 
 def tenant_code(value):
     if not isinstance(value, str) or value.upper() == 'PLATFORM' or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}', value):
@@ -61,6 +63,7 @@ class RunInput:
     principal_ref: str
     trace_id: str
     runtime_version: str = 'runtime-v1'
+    traceparent: str | None = None
 
     def __post_init__(self):
         tenant_code(self.tenant)
@@ -70,9 +73,15 @@ class RunInput:
         for value in (self.event_seq, self.message_id):
             if type(value) is not int or not 1 <= value <= 9223372036854775807:
                 raise ValueError('A positive business event/message sequence is required')
+        if self.traceparent is not None:
+            parsed = parse_traceparent(self.traceparent)
+            if parsed is None:
+                raise ValueError('Invalid W3C traceparent')
+            object.__setattr__(self, 'traceparent', parsed.to_header())
 
     def hash(self, limits):
         data = asdict(self)
+        data.pop('traceparent', None)
         data['source_event_id'] = str(self.source_event_id)
         lim = asdict(limits)
         if lim.get('max_total_tokens') is None:
@@ -82,7 +91,8 @@ class RunInput:
     @classmethod
     def from_run(cls, run):
         return cls(run['tenant_code'], run['source_event_id'], run['session_no'],
-                   run['event_seq'], run['message_id'], run['principal_ref'], run['trace_id'], run['runtime_version'])
+                   run['event_seq'], run['message_id'], run['principal_ref'], run['trace_id'],
+                   run['runtime_version'], run.get('traceparent'))
 
 
 @dataclass(frozen=True)

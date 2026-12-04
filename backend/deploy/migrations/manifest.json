@@ -17,6 +17,7 @@
     {"database":"customer_db","version":"014","name":"outbox held management and audit","source":"backend/deploy/migrations/sql/customer_db_014_outbox_held_management.sql"},
     {"database":"customer_db","version":"015","name":"durable billing usage events and multi-batch outbox","source":"backend/deploy/migrations/sql/customer_db_015_billing_usage_events.sql"},
     {"database":"customer_db","version":"016","name":"kb vector space and trigram search indexes","source":"backend/deploy/migrations/sql/customer_db_016_kb_search_indexes.sql"},
+    {"database":"customer_db","version":"017","name":"outbox traceparent propagation","source":"backend/deploy/migrations/sql/customer_db_017_outbox_traceparent.sql"},
     {"database":"billing_db","version":"001","name":"usage batch deduplication ledger","source":"backend/deploy/db-init/30-usage-batches.sql"},
     {"database":"billing_db","version":"002","name":"usage batch numeric delta reconciliation","source":"backend/deploy/migrations/sql/billing_db_002_usage_batch_reconciliation.sql"},
     {"database":"ai_db","version":"001","name":"adopt canonical AI baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/ai_db.json"},
@@ -36,6 +37,7 @@
     {"database":"ai_db","version":"015","name":"durable redacted agent run events","source":"backend/deploy/migrations/sql/ai_db_015_agent_run_events.sql"},
     {"database":"ai_db","version":"016","name":"bounded expired payload retention","source":"backend/deploy/migrations/sql/ai_db_016_agent_payload_retention.sql"},
     {"database":"ai_db","version":"017","name":"model gateway rate window and reservation release","source":"backend/deploy/migrations/sql/ai_db_017_model_gateway_governance.sql"},
+    {"database":"ai_db","version":"018","name":"runtime agent run traceparent propagation","source":"backend/deploy/migrations/sql/ai_db_018_runtime_traceparent.sql"},
     {"database":"user_db","version":"001","name":"adopt canonical user baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/user_db.json"},
     {"database":"tenant_db","version":"001","name":"adopt canonical tenant baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/tenant_db.json"},
     {"database":"ops_db","version":"001","name":"adopt canonical operations baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/ops_db.json"}

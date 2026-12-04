@@ -23,6 +23,7 @@ from ..config import get_settings
 from ..core.circuit_breaker import CircuitBreakerOpenError
 from ..core.llm_gateway import gateway
 from ..core.model_governance import ModelRateLimitError
+from ..core.telemetry import start_span
 from ..core.trace import get_trace_id
 from .store import FUNCTION_CHARS, normalize_source_authority, query_terms
 
@@ -385,41 +386,51 @@ def rerank_candidates(
         raise ValueError(f"Unsupported rerank mode: {mode}")
     limit = max(1, min(int(top_k), 50))
     cleaned = (query or "").strip()
-    if not candidates or not cleaned:
-        return {"results": [dict(item) for item in candidates[:limit]], "rerank_mode": "none", "usage": None}
+    with start_span(
+        "rag.rerank",
+        kind="INTERNAL",
+        attributes={"rag.candidate_count": len(candidates), "rag.top_k": limit},
+    ) as span:
+        if not candidates or not cleaned:
+            res = {"results": [dict(item) for item in candidates[:limit]], "rerank_mode": "none", "usage": None}
+            span.set_attributes({"rag.rerank_mode": "none", "rag.result_count": len(res["results"])})
+            return res
 
-    settings = get_settings()
-    configured_mode = getattr(settings, "rag_rerank_mode", "auto") or "auto"
-    effective_mode = configured_mode if mode == "auto" else mode
-    has_key = bool(settings.rerank_key()) if hasattr(settings, "rerank_key") else False
+        settings = get_settings()
+        configured_mode = getattr(settings, "rag_rerank_mode", "auto") or "auto"
+        effective_mode = configured_mode if mode == "auto" else mode
+        has_key = bool(settings.rerank_key()) if hasattr(settings, "rerank_key") else False
 
-    try_qwen = effective_mode == "qwen" or (effective_mode == "auto" and has_key)
-    if try_qwen:
-        try:
-            results, usage = _call_qwen_rerank(
-                cleaned,
-                candidates,
-                limit,
-                settings=settings,
-                tenant_code=tenant_code,
-                _transport=_transport,
-            )
-            return {"results": results, "rerank_mode": "qwen", "usage": usage}
-        except Exception as exc:  # noqa: BLE001
-            reason = exc.code if isinstance(exc, RerankCallError) else type(exc).__name__
-            logger.warning(
-                "远程重排降级为本地确定性重排 trace=%s tenant=%s code=RAG_RERANK_FALLBACK reason=%s",
-                get_trace_id() or "-",
-                tenant_code or "-",
-                reason,
-            )
-            results = _lexical_hybrid_rerank(cleaned, candidates, limit)
-            return {
-                "results": results,
-                "rerank_mode": "lexical_hybrid",
-                "usage": None,
-                "fallback_reason": reason,
-            }
+        try_qwen = effective_mode == "qwen" or (effective_mode == "auto" and has_key)
+        if try_qwen:
+            try:
+                results, usage = _call_qwen_rerank(
+                    cleaned,
+                    candidates,
+                    limit,
+                    settings=settings,
+                    tenant_code=tenant_code,
+                    _transport=_transport,
+                )
+                span.set_attributes({"rag.rerank_mode": "qwen", "rag.result_count": len(results)})
+                return {"results": results, "rerank_mode": "qwen", "usage": usage}
+            except Exception as exc:  # noqa: BLE001
+                reason = exc.code if isinstance(exc, RerankCallError) else type(exc).__name__
+                logger.warning(
+                    "远程重排降级为本地确定性重排 trace=%s tenant=%s code=RAG_RERANK_FALLBACK reason=%s",
+                    get_trace_id() or "-",
+                    tenant_code or "-",
+                    reason,
+                )
+                results = _lexical_hybrid_rerank(cleaned, candidates, limit)
+                span.set_attributes({"rag.rerank_mode": "lexical_hybrid", "rag.result_count": len(results)})
+                return {
+                    "results": results,
+                    "rerank_mode": "lexical_hybrid",
+                    "usage": None,
+                    "fallback_reason": reason,
+                }
 
-    results = _lexical_hybrid_rerank(cleaned, candidates, limit)
-    return {"results": results, "rerank_mode": "lexical_hybrid", "usage": None}
+        results = _lexical_hybrid_rerank(cleaned, candidates, limit)
+        span.set_attributes({"rag.rerank_mode": "lexical_hybrid", "rag.result_count": len(results)})
+        return {"results": results, "rerank_mode": "lexical_hybrid", "usage": None}
