@@ -21,7 +21,11 @@ def main():
         "USER", "TENANT", "CUSTOMER", "BILLING", "OPS", "AI", "KB", "CUSTOMER_PLATFORM")]
     required += [f"SUPPORTFLOW_AI_{role}_SECRET" for role in ("GATEWAY", "CUSTOMER", "OPS", "TENANT")]
     required += [f"SUPPORTFLOW_CUSTOMER_{role}_SECRET" for role in ("REALTIME", "OPS", "TENANT")]
-    required += ["SUPPORTFLOW_BILLING_CUSTOMER_SECRET"]
+    required += ["SUPPORTFLOW_BILLING_CUSTOMER_SECRET", "SUPPORTFLOW_BILLING_TENANT_SECRET"]
+    required += [f"SUPPORTFLOW_USER_{role}_SECRET" for role in ("TENANT", "CUSTOMER")]
+    required += [f"SUPPORTFLOW_TENANT_{role}_SECRET" for role in ("BILLING", "CUSTOMER", "GATEWAY", "USER")]
+    required += [f"SUPPORTFLOW_OPS_{role}_SECRET" for role in ("USER", "TENANT", "CUSTOMER", "BILLING", "GATEWAY", "OPS")]
+    required += ["SUPPORTFLOW_REALTIME_CUSTOMER_SECRET"]
     additions = [f"{key}={secrets.token_urlsafe(48)}" for key in required if key not in names]
     if additions:
         with path.open("a", encoding="utf-8") as f:

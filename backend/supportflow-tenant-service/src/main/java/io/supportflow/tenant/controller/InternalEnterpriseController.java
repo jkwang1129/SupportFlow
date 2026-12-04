@@ -1,6 +1,7 @@
 package io.supportflow.tenant.controller;
 
 import io.supportflow.common.api.ApiResponse;
+import io.supportflow.common.auth.InternalServiceEndpoint;
 import io.supportflow.tenant.dto.DraftBody;
 import io.supportflow.tenant.dto.DraftCommand;
 import io.supportflow.tenant.dto.DraftResult;
@@ -30,6 +31,13 @@ public class InternalEnterpriseController {
      * 创建企业草稿。
      */
     @PostMapping("/enterprises/draft")
+    @InternalServiceEndpoint(
+            target = "tenant",
+            callers = {"USER"},
+            scope = "tenant:enterprise-draft:write",
+            tenantScoped = false,
+            replayProtected = true
+    )
     public ApiResponse<DraftResult> createDraft(@RequestBody DraftBody body) {
         DraftResult result = draftService.createDraft(
                 new DraftCommand(

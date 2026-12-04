@@ -1,7 +1,10 @@
 package io.supportflow.customer.internal;
 
+import io.supportflow.common.auth.InternalServiceAuth;
+import io.supportflow.common.context.TenantContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
@@ -32,8 +35,33 @@ public class SecurityOpsClient {
 
     private final RestClient restClient;
 
-    public SecurityOpsClient(@Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl).build();
+    public SecurityOpsClient(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
+    public SecurityOpsClient(
+            @Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl,
+            @Value("${SUPPORTFLOW_OPS_CUSTOMER_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl);
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "CUSTOMER", "ops", (method, rawPath) -> {
+                if ("/api/ops/internal/security/console-policy".equals(rawPath)) {
+                    return "ops:security:console-policy:read";
+                }
+                if ("/api/ops/internal/security/api-keys/verify".equals(rawPath)) {
+                    return "ops:security:api-key:verify";
+                }
+                if ("/api/ops/internal/security/exports/pending".equals(rawPath)) {
+                    return "ops:security:export:read";
+                }
+                if ("/api/ops/internal/security/exports/request".equals(rawPath)) {
+                    return "ops:security:export:request";
+                }
+                return "ops:security:export:consume";
+            }));
+        }
+        this.restClient = builder.build();
     }
 
     /** 导出前校验 + 留痕 */
@@ -41,6 +69,7 @@ public class SecurityOpsClient {
         try {
             Map<String, Object> body = restClient.post()
                     .uri("/api/ops/internal/security/exports/consume")
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(Map.of("tenantCode", tenantCode, "exportType", exportType, "rows", rows))
                     .retrieve().body(Map.class);
@@ -74,6 +103,7 @@ public class SecurityOpsClient {
                             .queryParam("tenantCode", tenantCode)
                             .queryParam("exportType", exportType)
                             .build())
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .retrieve().body(Map.class);
             Object data = body == null ? null : body.get("data");
             if (data instanceof Map<?, ?> map) {
@@ -99,6 +129,7 @@ public class SecurityOpsClient {
         try {
             Map<String, Object> body = restClient.post()
                     .uri("/api/ops/internal/security/exports/consume-by-id")
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(Map.of("tenantCode", tenantCode, "exportId", exportId, "rows", rows))
                     .retrieve().body(Map.class);
@@ -120,6 +151,7 @@ public class SecurityOpsClient {
         try {
             Map<String, Object> body = restClient.post()
                     .uri("/api/ops/internal/security/exports/request")
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(Map.of("tenantCode", tenantCode,
                             "exportType", exportType,

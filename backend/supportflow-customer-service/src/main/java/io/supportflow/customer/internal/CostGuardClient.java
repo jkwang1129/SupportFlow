@@ -1,5 +1,7 @@
 package io.supportflow.customer.internal;
 
+import io.supportflow.common.auth.InternalServiceAuth;
+import io.supportflow.common.context.TenantContext;
 import io.supportflow.customer.dto.cost.Guard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -31,15 +33,25 @@ public class CostGuardClient {
     private final Map<String, Entry> cache = new ConcurrentHashMap<>();
 
     @Autowired
-    public CostGuardClient(@Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl) {
-        this(baseUrl, System::nanoTime);
+    public CostGuardClient(
+            @Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl,
+            @Value("${SUPPORTFLOW_OPS_CUSTOMER_SECRET:}") String secret) {
+        this(baseUrl, System::nanoTime, secret);
     }
 
     CostGuardClient(String baseUrl, LongSupplier ticker) {
+        this(baseUrl, ticker, "");
+    }
+
+    CostGuardClient(String baseUrl, LongSupplier ticker, String secret) {
         var factory = new SimpleClientHttpRequestFactory();
         factory.setConnectTimeout(Duration.ofMillis(250));
         factory.setReadTimeout(Duration.ofMillis(1200));
-        this.restClient = RestClient.builder().baseUrl(baseUrl).requestFactory(factory).build();
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl).requestFactory(factory);
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "CUSTOMER", "ops", "ops:cost-guard:read"));
+        }
+        this.restClient = builder.build();
         this.ticker = ticker;
     }
 
@@ -70,6 +82,7 @@ public class CostGuardClient {
         try {
             Map<?, ?> body = restClient.get()
                     .uri("/api/ops/internal/observability/cost-guard?tenantCode={tenant}", tenant)
+                    .header(TenantContext.HEADER_TENANT_CODE, tenant)
                     .retrieve().body(Map.class);
             if (body != null && Integer.valueOf(0).equals(body.get("code"))
                     && body.get("data") instanceof Map<?, ?> data

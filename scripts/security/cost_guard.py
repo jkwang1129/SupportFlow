@@ -8,15 +8,53 @@ for _sub in ("lib", "benchmarks", "verify/fixtures"):
         _sys.path.insert(0, _p)
 
 from datetime import date
+import hashlib
+import hmac
+from pathlib import Path
 import re
 import subprocess
+import time
+from urllib.parse import urlencode
+import uuid
 
 import httpx
+
+
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+
+def _internal_headers(secret, path, query, tenant, *, scope="ops:cost-guard:read"):
+    issued_at = int(time.time())
+    expires_at = issued_at + 30
+    nonce = str(uuid.uuid4())
+    canonical = "\n".join((
+        "supportflow-internal:v1",
+        "CUSTOMER",
+        "ops",
+        tenant or "",
+        "GET",
+        path,
+        query,
+        _EMPTY_SHA256,
+        str(issued_at),
+        str(expires_at),
+        nonce,
+        scope,
+    ))
+    sig = hmac.digest(secret.encode("utf-8"), canonical.encode("utf-8"), "sha256").hex()
+    headers = {"X-SupportFlow-Internal-Auth": ";".join((
+        "v1", "CUSTOMER", "ops", str(issued_at), str(expires_at), nonce, scope, _EMPTY_SHA256, sig
+    ))}
+    if tenant is not None:
+        headers["X-Tenant-Code"] = tenant
+    return headers
 
 
 def verify_cost_guard(project):
     if not re.fullmatch(r"supportflow-acceptance-[0-9a-f]{6}", project):
         raise ValueError("Expected a disposable acceptance project")
+    secret_path = Path(__file__).resolve().parents[2] / ".local" / "security-services" / ".ops-customer-secret"
+    ops_secret = secret_path.read_text(encoding="utf-8").strip()
 
     def sql(database, command):
         return subprocess.check_output([
@@ -26,26 +64,40 @@ def verify_cost_guard(project):
 
     cases = []
     with httpx.Client(timeout=8, trust_env=False) as client:
+        path = "/api/ops/internal/observability/cost-guard"
+        url = "http://127.0.0.1:9095" + path
+        assert client.get(url, params={"tenantCode": "GUARD_FIXTURE"}).status_code == 401
+        assert client.get(
+            url,
+            params={"tenantCode": "GUARD_FIXTURE"},
+            headers=_internal_headers(ops_secret, path, "tenantCode=GUARD_FIXTURE", "GUARD_FIXTURE",
+                                      scope="ops:security:export:read"),
+        ).status_code == 401
+
         def check(name, status, tenant="GUARD_FIXTURE", mode=None, used=None):
             params = {"tenantCode": tenant} if tenant is not None else {}
-            response = client.get("http://127.0.0.1:9095/api/ops/internal/observability/cost-guard",
-                                  params=params)
+            query = urlencode(params) if params else ""
+            headers = _internal_headers(ops_secret, path, query, tenant)
+            response = client.get(url, params=params, headers=headers)
             assert response.status_code == status, (name, response.status_code, response.text)
-            assert response.headers.get("cache-control") == "no-store", name
-            body = response.json()
-            observation = {"case": name, "http_status": status, "code": body["code"]}
-            if status == 200:
-                assert body["code"] == 0 and body["data"]["mode"] == mode, (name, body)
-                assert body["data"]["used"] == used, (name, body)
-                observation.update(mode=mode, used_cost=body["data"]["used"])
+            if status in (200, 400, 503):
+                assert response.headers.get("cache-control") == "no-store", name
+                body = response.json()
+                observation = {"case": name, "http_status": status, "code": body["code"]}
+                if status == 200:
+                    assert body["code"] == 0 and body["data"]["mode"] == mode, (name, body)
+                    assert body["data"]["used"] == used, (name, body)
+                    observation.update(mode=mode, used_cost=body["data"]["used"])
+                else:
+                    assert body["data"] is None and body["code"] == status * 100, (name, body)
             else:
-                assert body["data"] is None and body["code"] == status * 100, (name, body)
+                observation = {"case": name, "http_status": status}
             cases.append(observation)
-            return body
+            return response.json() if status in (200, 400, 503) else None
 
-        check("missing_tenant", 400, tenant=None)
-        check("platform_tenant", 400, tenant="PLATFORM")
-        check("invalid_tenant", 400, tenant="GUARD+FIXTURE")
+        check("missing_tenant", 403, tenant=None)
+        check("platform_tenant", 403, tenant="PLATFORM")
+        check("invalid_tenant", 403, tenant="GUARD+FIXTURE")
         check("no_budget", 200, mode=1, used=0)
         sql("ops_db", """
             INSERT INTO tenant_cost_budget (id, tenant_code, monthly_budget, over_action)

@@ -1,7 +1,9 @@
 package io.supportflow.customer.internal;
 
+import io.supportflow.common.auth.InternalServiceAuth;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.stereotype.Component;
@@ -25,8 +27,19 @@ public class TenantListClient {
 
     private final RestClient restClient;
 
-    public TenantListClient(@Value("${supportflow.tenant.internal-base-url:http://127.0.0.1:9092}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl).build();
+    public TenantListClient(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
+    public TenantListClient(
+            @Value("${supportflow.tenant.internal-base-url:http://127.0.0.1:9092}") String baseUrl,
+            @Value("${SUPPORTFLOW_TENANT_CUSTOMER_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl);
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "CUSTOMER", "tenant", "tenant:codes:read"));
+        }
+        this.restClient = builder.build();
     }
 
     /** 全部租户编码（状态正常、未删除） */

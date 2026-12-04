@@ -40,6 +40,11 @@ class RuntimeEnvironmentTest(unittest.TestCase):
         source = {f'SUPPORTFLOW_AI_{r}_SECRET': 'synthetic-' + r for r in ('GATEWAY', 'CUSTOMER', 'OPS', 'TENANT')}
         source.update({f'SUPPORTFLOW_CUSTOMER_{r}_SECRET': 'synthetic-' +
                       r for r in ('REALTIME', 'OPS', 'TENANT')})
+        source.update({f'SUPPORTFLOW_USER_{r}_SECRET': 'synthetic-USER-' + r for r in ('TENANT', 'CUSTOMER')})
+        source.update({f'SUPPORTFLOW_TENANT_{r}_SECRET': 'synthetic-TENANT-' + r for r in ('BILLING', 'CUSTOMER', 'GATEWAY', 'USER')})
+        source.update({f'SUPPORTFLOW_OPS_{r}_SECRET': 'synthetic-OPS-' + r for r in ('USER', 'TENANT', 'CUSTOMER', 'BILLING', 'GATEWAY', 'OPS')})
+        source['SUPPORTFLOW_REALTIME_CUSTOMER_SECRET'] = 'synthetic-REALTIME-CUSTOMER'
+        source['SUPPORTFLOW_BILLING_TENANT_SECRET'] = 'synthetic-BILLING-TENANT'
         for service in ('gateway', 'customer', 'ops', 'tenant', 'realtime', 'user'):
             filtered = runtime_environment(service + '-service', source)
             ai = {k for k in filtered if k.startswith('SUPPORTFLOW_AI_')}
@@ -49,6 +54,14 @@ class RuntimeEnvironmentTest(unittest.TestCase):
             expected = {f'SUPPORTFLOW_CUSTOMER_{r}_SECRET' for r in ('REALTIME', 'OPS', 'TENANT')} if service == 'customer' else (
                 {f'SUPPORTFLOW_CUSTOMER_{service.upper()}_SECRET'} if service in ('realtime', 'ops', 'tenant') else set())
             self.assertEqual(customer, expected)
+            ops = {k for k in filtered if k.startswith('SUPPORTFLOW_OPS_')}
+            expected_ops = (
+                {f'SUPPORTFLOW_OPS_{r}_SECRET' for r in ('USER', 'TENANT', 'CUSTOMER', 'BILLING', 'GATEWAY', 'OPS')}
+                if service == 'ops'
+                else ({f'SUPPORTFLOW_OPS_{service.upper()}_SECRET'}
+                      if service in ('user', 'tenant', 'customer', 'billing', 'gateway') else set())
+            )
+            self.assertEqual(ops, expected_ops)
 
 
 if __name__ == '__main__':

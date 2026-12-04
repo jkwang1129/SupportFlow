@@ -1,11 +1,13 @@
 package io.supportflow.user.internal;
 
 import io.supportflow.common.api.ApiResponse;
+import io.supportflow.common.auth.InternalServiceAuth;
 import io.supportflow.common.exception.BizException;
 import io.supportflow.user.dto.DraftRequest;
 import io.supportflow.user.dto.DraftResponse;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
@@ -24,8 +26,19 @@ public class TenantEnterpriseDraftClient {
 
     private static final Logger log = LoggerFactory.getLogger(TenantEnterpriseDraftClient.class);
 
-    public TenantEnterpriseDraftClient(@Value("${supportflow.tenant.internal-base-url}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl).build();
+    public TenantEnterpriseDraftClient(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
+    public TenantEnterpriseDraftClient(
+            @Value("${supportflow.tenant.internal-base-url}") String baseUrl,
+            @Value("${SUPPORTFLOW_TENANT_USER_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl);
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "USER", "tenant", "tenant:enterprise-draft:write"));
+        }
+        this.restClient = builder.build();
     }
 
     /**

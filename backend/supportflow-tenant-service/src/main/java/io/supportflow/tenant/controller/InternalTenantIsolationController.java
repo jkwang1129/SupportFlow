@@ -2,10 +2,14 @@ package io.supportflow.tenant.controller;
 
 import io.supportflow.common.api.AcceptedCountVO;
 import io.supportflow.common.api.ApiResponse;
+import io.supportflow.common.auth.InternalCallerContext;
+import io.supportflow.common.auth.InternalServiceEndpoint;
+import io.supportflow.common.exception.BizException;
 import io.supportflow.tenant.dto.SecurityReport;
 import io.supportflow.tenant.dto.TenantQuotaVO;
 import io.supportflow.tenant.dto.UsageReport;
 import io.supportflow.tenant.service.TenantIsolationService;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -32,12 +36,32 @@ public class InternalTenantIsolationController {
 
     /** 网关取某个租户的限额与状态 */
     @GetMapping("/quota/{tenantCode}")
-    public ApiResponse<TenantQuotaVO> quota(@PathVariable String tenantCode) {
-        return ApiResponse.ok(service.quotaForGateway(tenantCode));
+    @InternalServiceEndpoint(
+            target = "tenant",
+            callers = {"GATEWAY"},
+            scope = "tenant:quota:read",
+            tenantScoped = true
+    )
+    public ApiResponse<TenantQuotaVO> quota(
+            @PathVariable String tenantCode,
+            HttpServletRequest request
+    ) {
+        InternalCallerContext caller = InternalCallerContext.from(request);
+        if (caller == null || !caller.tenantCode().equals(tenantCode)) {
+            throw new BizException(40303, "请求租户与服务认证上下文不一致");
+        }
+        return ApiResponse.ok(service.quotaForGateway(caller.tenantCode()));
     }
 
     /** 网关批量上报用量 */
     @PostMapping("/usage/report")
+    @InternalServiceEndpoint(
+            target = "tenant",
+            callers = {"GATEWAY", "BILLING"},
+            scope = "tenant:usage:write",
+            tenantScoped = false,
+            replayProtected = true
+    )
     public ApiResponse<AcceptedCountVO> reportUsage(
             @RequestBody List<UsageReport> reports
     ) {
@@ -47,6 +71,13 @@ public class InternalTenantIsolationController {
 
     /** 网关上报告警（篡改租户头 / 跨租户访问被拒 / 被限流） */
     @PostMapping("/security-event")
+    @InternalServiceEndpoint(
+            target = "tenant",
+            callers = {"GATEWAY"},
+            scope = "tenant:security-event:write",
+            tenantScoped = false,
+            replayProtected = true
+    )
     public ApiResponse<Void> reportSecurityEvent(
             @RequestBody SecurityReport report
     ) {

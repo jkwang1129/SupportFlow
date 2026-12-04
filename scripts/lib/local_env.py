@@ -42,6 +42,10 @@ def runtime_environment(service, source=None):
         databases.add('CUSTOMER_PLATFORM')
     ai_callers = {'GATEWAY', 'CUSTOMER', 'OPS', 'TENANT'} if own == 'AI' else {own}
     customer_callers = {'REALTIME', 'OPS', 'TENANT'} if own == 'CUSTOMER' else {own}
+    user_callers = {'TENANT', 'CUSTOMER'} if own == 'USER' else {own}
+    tenant_callers = {'BILLING', 'CUSTOMER', 'GATEWAY', 'USER'} if own == 'TENANT' else {own}
+    ops_callers = {'USER', 'TENANT', 'CUSTOMER', 'BILLING', 'GATEWAY', 'OPS'} if own == 'OPS' else {own}
+    realtime_callers = {'CUSTOMER'} if own == 'REALTIME' else {own}
     for key in list(source):
         if not key.startswith('SUPPORTFLOW_'):
             continue
@@ -53,10 +57,20 @@ def runtime_environment(service, source=None):
             source.pop(key)
         elif key.startswith('SUPPORTFLOW_CUSTOMER_') and key.endswith('_SECRET') and key not in {f'SUPPORTFLOW_CUSTOMER_{c}_SECRET' for c in customer_callers}:
             source.pop(key)
+        elif key.startswith('SUPPORTFLOW_USER_') and key.endswith('_SECRET') and key not in {f'SUPPORTFLOW_USER_{c}_SECRET' for c in user_callers}:
+            source.pop(key)
+        elif key.startswith('SUPPORTFLOW_TENANT_') and key.endswith('_SECRET') and key not in {f'SUPPORTFLOW_TENANT_{c}_SECRET' for c in tenant_callers}:
+            source.pop(key)
+        elif key.startswith('SUPPORTFLOW_OPS_') and key.endswith('_SECRET') and key not in {f'SUPPORTFLOW_OPS_{c}_SECRET' for c in ops_callers}:
+            source.pop(key)
+        elif key.startswith('SUPPORTFLOW_REALTIME_') and key.endswith('_SECRET') and key not in {f'SUPPORTFLOW_REALTIME_{c}_SECRET' for c in realtime_callers}:
+            source.pop(key)
         elif key in ('SUPPORTFLOW_AI_DATABASE_URL', 'SUPPORTFLOW_AI_KB_DATABASE_URL') and own != 'AI':
             source.pop(key)
         elif key == 'SUPPORTFLOW_JWT_SECRET' and own == 'AI':
             source.pop(key)
         elif key == 'SUPPORTFLOW_BILLING_CUSTOMER_SECRET' and own not in {'CUSTOMER', 'BILLING'}:
+            source.pop(key)
+        elif key == 'SUPPORTFLOW_BILLING_TENANT_SECRET' and own not in {'TENANT', 'BILLING'}:
             source.pop(key)
     return source

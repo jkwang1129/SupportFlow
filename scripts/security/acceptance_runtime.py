@@ -60,6 +60,13 @@ env.update({f"SUPPORTFLOW_AI_{role}_SECRET": secrets.token_urlsafe(48)
 env.update({f"SUPPORTFLOW_CUSTOMER_{role}_SECRET": secrets.token_urlsafe(48)
            for role in ("REALTIME", "OPS", "TENANT")})
 env["SUPPORTFLOW_BILLING_CUSTOMER_SECRET"] = secrets.token_urlsafe(48)
+env["SUPPORTFLOW_BILLING_TENANT_SECRET"] = secrets.token_urlsafe(48)
+env.update({f"SUPPORTFLOW_USER_{role}_SECRET": secrets.token_urlsafe(48) for role in ("TENANT", "CUSTOMER")})
+env.update({f"SUPPORTFLOW_TENANT_{role}_SECRET": secrets.token_urlsafe(48)
+            for role in ("BILLING", "CUSTOMER", "GATEWAY", "USER")})
+env.update({f"SUPPORTFLOW_OPS_{role}_SECRET": secrets.token_urlsafe(48)
+            for role in ("USER", "TENANT", "CUSTOMER", "BILLING", "GATEWAY", "OPS")})
+env["SUPPORTFLOW_REALTIME_CUSTOMER_SECRET"] = secrets.token_urlsafe(48)
 env["SUPPORTFLOW_USAGE_REPORT_MS"] = "1000"
 env["SUPPORTFLOW_BILLING_USAGE_REPORT_INITIAL_DELAY_MS"] = "1000"
 env.update(PYTHONPATH=str(root / "ai-service"),
@@ -118,6 +125,7 @@ with (logs / "compose.log").open("wb") as output:
                        env={**admin_env, "ACCEPTANCE_ADMIN_PASSWORD": admin_password}, stdout=output,
                        stderr=subprocess.STDOUT, check=True, timeout=20)
         (logs / ".test-admin").write_text(admin_password, encoding="utf-8")
+        (logs / ".ops-customer-secret").write_text(env["SUPPORTFLOW_OPS_CUSTOMER_SECRET"], encoding="utf-8")
         java = Path(env["JAVA_HOME"]) / "bin" / ("java.exe" if os.name == "nt" else "java")
         for module in ("gateway", "user-service", "tenant-service", "customer-service", "billing-service",
                        "ops-service", "realtime-service"):
@@ -139,5 +147,6 @@ with (logs / "compose.log").open("wb") as output:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=10)
         (logs / ".test-admin").unlink(missing_ok=True)
+        (logs / ".ops-customer-secret").unlink(missing_ok=True)
         subprocess.run([*compose, "--profile", "attachments", "down", "--remove-orphans", "-v"],
                        cwd=root, env=env, stdout=output, stderr=subprocess.STDOUT, timeout=90, check=True)

@@ -1,10 +1,13 @@
 package io.supportflow.common.audit;
 
+import io.supportflow.common.auth.InternalServiceAuth;
 import io.supportflow.common.auth.LoginUser;
 import io.supportflow.common.web.RequestUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.env.Environment;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
@@ -34,8 +37,46 @@ public class AuditLogClient {
 
     private final RestClient restClient;
 
-    public AuditLogClient(@Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl).build();
+    @Autowired
+    public AuditLogClient(
+            @Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl,
+            @Value("${spring.application.name:}") String applicationName,
+            Environment environment) {
+        this(baseUrl, resolveCaller(applicationName), resolveSecret(applicationName, environment));
+    }
+
+    public AuditLogClient(String baseUrl) {
+        this(baseUrl, "", "");
+    }
+
+    public AuditLogClient(String baseUrl, String caller, String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl);
+        if (!caller.isBlank() && InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, caller, "ops", "ops:audit:write"));
+        }
+        this.restClient = builder.build();
+    }
+
+    private static String resolveCaller(String applicationName) {
+        if (applicationName == null || applicationName.isBlank()) {
+            return "";
+        }
+        String normalized = applicationName.trim().toLowerCase();
+        if (normalized.startsWith("supportflow-")) {
+            normalized = normalized.substring("supportflow-".length());
+        }
+        if (normalized.endsWith("-service")) {
+            normalized = normalized.substring(0, normalized.length() - "-service".length());
+        }
+        return normalized.toUpperCase();
+    }
+
+    private static String resolveSecret(String applicationName, Environment environment) {
+        if (environment == null) {
+            return "";
+        }
+        String caller = resolveCaller(applicationName);
+        return caller.isBlank() ? "" : environment.getProperty("SUPPORTFLOW_OPS_" + caller + "_SECRET", "");
     }
 
     /** 不带对象的操作（例如"批量出账"） */

@@ -1,7 +1,9 @@
 package io.supportflow.tenant.internal;
 
+import io.supportflow.common.auth.InternalServiceAuth;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -43,13 +45,23 @@ public class RegistrationPolicyClient {
     /** 白名单域名（小写，逗号分隔；为空表示没配） */
     private volatile String autoApproveDomains = "";
 
-    public RegistrationPolicyClient(@Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl)
+    public RegistrationPolicyClient(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
+    public RegistrationPolicyClient(
+            @Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl,
+            @Value("${SUPPORTFLOW_OPS_TENANT_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl)
                 .requestFactory(new SimpleClientHttpRequestFactory() {{
                     setConnectTimeout(Duration.ofSeconds(1));
                     setReadTimeout(Duration.ofSeconds(2));
-                }})
-                .build();
+                }});
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "TENANT", "ops", "ops:security:registration-policy:read"));
+        }
+        this.restClient = builder.build();
     }
 
     /** 试用天数（平台策略；读不到返回 14） */

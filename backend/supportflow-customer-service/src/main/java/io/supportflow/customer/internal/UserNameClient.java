@@ -1,7 +1,9 @@
 package io.supportflow.customer.internal;
 
 import io.supportflow.common.api.ApiResponse;
+import io.supportflow.common.auth.InternalServiceAuth;
 import io.supportflow.customer.dto.customer.UserNameRow;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.stereotype.Component;
@@ -19,8 +21,19 @@ public class UserNameClient {
 
     private final RestClient restClient;
 
-    public UserNameClient(@Value("${supportflow.user.internal-base-url}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl).build();
+    public UserNameClient(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
+    public UserNameClient(
+            @Value("${supportflow.user.internal-base-url}") String baseUrl,
+            @Value("${SUPPORTFLOW_USER_CUSTOMER_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl);
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "CUSTOMER", "user", "user:names:read"));
+        }
+        this.restClient = builder.build();
     }
 
     public Map<String, String> namesOf(List<String> userIds) {

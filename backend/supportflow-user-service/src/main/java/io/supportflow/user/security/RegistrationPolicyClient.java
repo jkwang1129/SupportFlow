@@ -1,7 +1,9 @@
 package io.supportflow.user.security;
 
+import io.supportflow.common.auth.InternalServiceAuth;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -37,14 +39,23 @@ public class RegistrationPolicyClient {
     private volatile String autoApproveDomains = "";
     private volatile boolean requireDoubleVerify = false;
 
+    public RegistrationPolicyClient(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
     public RegistrationPolicyClient(
-            @Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl)
+            @Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl,
+            @Value("${SUPPORTFLOW_OPS_USER_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl)
                 .requestFactory(new SimpleClientHttpRequestFactory() {{
                     setConnectTimeout(Duration.ofSeconds(1));
                     setReadTimeout(Duration.ofSeconds(2));
-                }})
-                .build();
+                }});
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "USER", "ops", "ops:security:registration-policy:read"));
+        }
+        this.restClient = builder.build();
     }
 
     /** 是否开放企业注册（关掉就该注册不了） */

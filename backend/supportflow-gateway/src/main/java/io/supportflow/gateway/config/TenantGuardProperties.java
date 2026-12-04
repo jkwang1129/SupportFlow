@@ -43,8 +43,8 @@ public class TenantGuardProperties {
     /** tenant-service 内部接口地址 */
     private String tenantServiceUrl = "http://127.0.0.1:9092";
 
-    /** JWT 签名密钥（与 user-service 一致，HS256） */
-    private String jwtSecret = "supportflow-customer-service-jwt-secret-please-change-in-prod-0123456789";
+    /** JWT 签名密钥（与 user-service 一致，HS256；必须通过环境变量注入） */
+    private String jwtSecret = "";
 
     public boolean isRateLimitEnabled() {
         return rateLimitEnabled;

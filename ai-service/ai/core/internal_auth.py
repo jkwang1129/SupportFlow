@@ -38,10 +38,26 @@ _OPS_READ = {
 _OPS_TRACE = re.compile(r"/internal/usage/trace/[A-Za-z0-9_-]{1,128}")
 
 
+_GATEWAY_GET = {
+    "/ai/v1/bot/intents", "/ai/v1/bot/dialogues", "/ai/v1/bot/intent-stats",
+    "/ai/v1/bot/settings", "/ai/v1/bot/models", "/ai/v1/bot/training",
+    "/ai/v1/bot/training/match", "/ai/v1/kb/status",
+}
+_GATEWAY_JOB = re.compile(r"/ai/v1/bot/training/jobs/[A-Za-z0-9_-]{1,64}")
+_GATEWAY_VERSION = re.compile(r"/ai/v1/bot/training/versions/[A-Za-z0-9_.-]{1,64}/(?:publish|rollback)")
+_GATEWAY_INTENT = re.compile(r"/ai/v1/bot/intents/[0-9]{1,19}")
+
+
 def _access(caller: str, method: str, path: str) -> tuple[bool, bool]:
     """Return (operation permitted, tenant required)."""
     if caller == "gateway":
-        return (path.startswith("/ai/v1/bot/") or (method, path) == ("GET", "/ai/v1/kb/status"), True)
+        if method == "GET":
+            return bool(path in _GATEWAY_GET or _GATEWAY_JOB.fullmatch(path)), True
+        if method == "PUT":
+            return bool(path in {"/ai/v1/bot/settings", "/ai/v1/bot/model"} or _GATEWAY_INTENT.fullmatch(path)), True
+        if method == "POST":
+            return bool(path in {"/ai/v1/bot/intents", "/ai/v1/bot/training/jobs"} or _GATEWAY_VERSION.fullmatch(path)), True
+        return False, True
     if caller == "customer":
         if (method, path) in _CUSTOMER_CHECKS:
             return True, False

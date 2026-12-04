@@ -190,3 +190,10 @@ def test_speech_requests_must_keep_the_signed_tenant_for_usage_attribution(clien
     assert client.post(path, json={"text": "hello"}, headers=signed("POST", path)).status_code == 422
     assert client.post(path, json={"text": "hello", "tenant_code": "TENANT_B"},
                        headers=signed("POST", path)).status_code == 403
+
+
+def test_gateway_caller_cannot_access_unlisted_bot_operations(client):
+    assert client.delete("/api/ai/v1/bot/intents/1",
+                         headers=signed("DELETE", "/api/ai/v1/bot/intents/1", caller="gateway")).status_code == 403
+    assert client.post("/api/ai/v1/bot/unknown",
+                       headers=signed("POST", "/api/ai/v1/bot/unknown", caller="gateway")).status_code == 403

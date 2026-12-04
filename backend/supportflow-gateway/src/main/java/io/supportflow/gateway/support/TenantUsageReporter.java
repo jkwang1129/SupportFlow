@@ -1,19 +1,25 @@
 package io.supportflow.gateway.support;
 
+import io.supportflow.common.auth.InternalServiceAuth;
 import io.supportflow.gateway.config.TenantGuardProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
+import tools.jackson.databind.json.JsonMapper;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -28,13 +34,22 @@ import java.util.concurrent.atomic.AtomicLong;
 public class TenantUsageReporter {
 
     private static final Logger log = LoggerFactory.getLogger(TenantUsageReporter.class);
+    private static final JsonMapper JSON = JsonMapper.builder().build();
 
     private final WebClient webClient;
+    private final String tenantSecret;
 
     private final Map<String, Counters> counters = new ConcurrentHashMap<>();
     private final List<Map<String, Object>> pendingEvents = new ArrayList<>();
 
     public TenantUsageReporter(TenantGuardProperties properties) {
+        this(properties, "");
+    }
+
+    @Autowired
+    public TenantUsageReporter(TenantGuardProperties properties,
+                               @Value("${SUPPORTFLOW_TENANT_GATEWAY_SECRET:}") String tenantSecret) {
+        this.tenantSecret = tenantSecret;
         this.webClient = WebClient.builder()
                 .baseUrl(properties.getTenantServiceUrl())
                 .build();
@@ -93,19 +108,27 @@ public class TenantUsageReporter {
             pendingEvents.clear();
         }
         if (!usage.isEmpty()) {
-            post("/api/tenant/internal/isolation/usage/report", usage);
+            post("/api/tenant/internal/isolation/usage/report", "tenant:usage:write", usage);
         }
         for (Map<String, Object> event : events) {
-            post("/api/tenant/internal/isolation/security-event", event);
+            post("/api/tenant/internal/isolation/security-event", "tenant:security-event:write", event);
         }
     }
 
-    private void post(String uri, Object body) {
+    private void post(String uri, String scope, Object body) {
         try {
-            webClient.post()
+            byte[] payload = JSON.writeValueAsBytes(body);
+            WebClient.RequestBodySpec request = webClient.post()
                     .uri(uri)
-                    .contentType(MediaType.APPLICATION_JSON)
-                    .bodyValue(body)
+                    .contentType(MediaType.APPLICATION_JSON);
+            if (InternalServiceAuth.usable(tenantSecret)) {
+                String credential = InternalServiceAuth.sign(
+                        tenantSecret, "GATEWAY", "tenant", null,
+                        "POST", uri, null, payload, scope,
+                        UUID.randomUUID().toString(), Clock.systemUTC());
+                request = request.header(InternalServiceAuth.HEADER, credential);
+            }
+            request.bodyValue(payload)
                     .retrieve()
                     .bodyToMono(Void.class)
                     .block(Duration.ofSeconds(2));

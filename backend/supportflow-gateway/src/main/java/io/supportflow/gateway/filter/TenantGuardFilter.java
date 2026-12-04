@@ -43,8 +43,10 @@ import static org.springframework.cloud.gateway.support.ServerWebExchangeUtils.G
 public class TenantGuardFilter implements GlobalFilter, Ordered {
 
     private static final Logger log = LoggerFactory.getLogger(TenantGuardFilter.class);
-    private static final PathPattern CUSTOMER_INTERNAL =
-            PathPatternParser.defaultInstance.parse("/api/customer/internal/**");
+    private static final PathPattern SERVICE_INTERNAL =
+            PathPatternParser.defaultInstance.parse("/api/*/internal/**");
+    private static final PathPattern SERVICE_INTERNAL_ROOT =
+            PathPatternParser.defaultInstance.parse("/api/*/internal");
 
     private final JwtTenantParser jwtTenantParser;
     private final TenantQuotaCache quotaCache;
@@ -64,9 +66,9 @@ public class TenantGuardFilter implements GlobalFilter, Ordered {
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
         ServerHttpRequest request = exchange.getRequest();
-        // Realtime, tenant and ops call these controllers directly. Do not allow a public
-        // request to cause a trusted customer-service call to AI on an unverified tenant's behalf.
-        if (CUSTOMER_INTERNAL.matches(request.getPath().pathWithinApplication())) {
+        // Block ALL internal service endpoints at the public gateway across all backend services.
+        var pathWithinApp = request.getPath().pathWithinApplication();
+        if (SERVICE_INTERNAL.matches(pathWithinApp) || SERVICE_INTERNAL_ROOT.matches(pathWithinApp)) {
             return reject(exchange, HttpStatus.NOT_FOUND, 40400, "此接口未对外开放");
         }
         Route route = exchange.getAttribute(GATEWAY_ROUTE_ATTR);

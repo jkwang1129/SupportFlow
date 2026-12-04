@@ -21,9 +21,12 @@ import io.supportflow.billing.service.UsageMeterService;
 import io.supportflow.common.api.AcceptedCountVO;
 import io.supportflow.common.api.ApiResponse;
 import io.supportflow.common.api.ServicePing;
+import io.supportflow.common.auth.InternalCallerContext;
+import io.supportflow.common.auth.InternalServiceEndpoint;
 import io.supportflow.common.auth.LoginUser;
 import io.supportflow.common.context.TenantContext;
 import io.supportflow.common.exception.BizException;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -263,10 +266,22 @@ public class BillingController {
 
     /** 开通免费版试用（内部）：企业审核通过后由 tenant-service 调用，让新租户能直接试用 */
     @PostMapping("/internal/tenants/{tenantCode}/trial")
+    @InternalServiceEndpoint(
+            target = "billing",
+            callers = {"TENANT"},
+            scope = "billing:trial:write",
+            tenantScoped = true,
+            replayProtected = true
+    )
     public ApiResponse<FreeTrialVO> startTrial(
             @PathVariable String tenantCode,
-            @RequestParam(required = false) Integer days) {
-        return ApiResponse.ok(billingService.startFreeTrial(tenantCode, days));
+            @RequestParam(required = false) Integer days,
+            HttpServletRequest request) {
+        InternalCallerContext caller = InternalCallerContext.from(request);
+        if (caller == null || !caller.tenantCode().equals(tenantCode)) {
+            throw new BizException(40303, "请求租户与服务认证上下文不一致");
+        }
+        return ApiResponse.ok(billingService.startFreeTrial(caller.tenantCode(), days));
     }
 
     /** 企业侧只能看自己的；平台账号必须显式给 tenantCode */

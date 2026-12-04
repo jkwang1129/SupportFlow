@@ -3,6 +3,7 @@ package io.supportflow.ops.controller;
 import io.supportflow.common.api.AcceptedCountVO;
 import io.supportflow.common.api.ApiResponse;
 import io.supportflow.common.audit.AuditLogRecord;
+import io.supportflow.common.auth.InternalServiceEndpoint;
 import io.supportflow.ops.service.AuditLogService;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -30,6 +31,13 @@ public class InternalAuditLogController {
 
     /** 记一条审计日志 */
     @PostMapping
+    @InternalServiceEndpoint(
+            target = "ops",
+            callers = {"USER", "TENANT", "CUSTOMER", "BILLING", "GATEWAY", "OPS"},
+            scope = "ops:audit:write",
+            tenantScoped = false,
+            replayProtected = true
+    )
     public ApiResponse<AcceptedCountVO> record(@RequestBody AuditLogRecord body) {
         auditLogService.record(body);
         return ApiResponse.ok(new AcceptedCountVO(1));

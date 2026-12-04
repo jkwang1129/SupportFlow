@@ -1,6 +1,8 @@
 package io.supportflow.realtime.controller;
 
 import io.supportflow.common.api.ApiResponse;
+import io.supportflow.common.auth.InternalCallerContext;
+import io.supportflow.common.auth.InternalServiceEndpoint;
 import io.supportflow.common.exception.BizException;
 import io.supportflow.realtime.dto.AssignedBody;
 import io.supportflow.realtime.dto.ClaimedBody;
@@ -15,6 +17,7 @@ import io.supportflow.realtime.security.RealtimePrincipal;
 import io.supportflow.realtime.security.RealtimeTokenParser;
 import io.supportflow.realtime.ws.ConnectionRegistry;
 import io.supportflow.realtime.ws.RealtimeWebSocketHandler;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -77,9 +80,17 @@ public class PresenceController {
      * 内部接口：customer-service 智能路由分配成功后调用，通知坐席"你被派单了"。
      */
     @PostMapping("/internal/assigned")
-    public ApiResponse<DeliveredResult> assigned(@RequestBody AssignedBody body) {
+    @InternalServiceEndpoint(
+            target = "realtime",
+            callers = {"CUSTOMER"},
+            scope = "realtime:notify:assigned",
+            tenantScoped = true,
+            replayProtected = true
+    )
+    public ApiResponse<DeliveredResult> assigned(@RequestBody AssignedBody body, HttpServletRequest request) {
+        InternalCallerContext caller = requireTenantMatch(request, body == null ? null : body.tenantCode());
         int delivered = handler.notifyAssigned(
-                body.tenantCode(), body.agentId(), body.sessionNo(), body.reason());
+                caller.tenantCode(), body.agentId(), body.sessionNo(), body.reason());
         return ApiResponse.ok(new DeliveredResult(delivered));
     }
 
@@ -90,8 +101,16 @@ public class PresenceController {
      * 不通知一次的话，客户会一直停在"正在为您转接人工客服，请稍候"。</p>
      */
     @PostMapping("/internal/claimed")
-    public ApiResponse<DeliveredResult> claimed(@RequestBody ClaimedBody body) {
-        int delivered = handler.notifyClaimed(body.tenantCode(), body.sessionNo(), body.agentId());
+    @InternalServiceEndpoint(
+            target = "realtime",
+            callers = {"CUSTOMER"},
+            scope = "realtime:notify:claimed",
+            tenantScoped = true,
+            replayProtected = true
+    )
+    public ApiResponse<DeliveredResult> claimed(@RequestBody ClaimedBody body, HttpServletRequest request) {
+        InternalCallerContext caller = requireTenantMatch(request, body == null ? null : body.tenantCode());
+        int delivered = handler.notifyClaimed(caller.tenantCode(), body.sessionNo(), body.agentId());
         return ApiResponse.ok(new DeliveredResult(delivered));
     }
 
@@ -99,9 +118,17 @@ public class PresenceController {
      * 内部接口：customer-service 实时质检命中后调用，把预警推给这条会话的坐席。
      */
     @PostMapping("/internal/qa-alert")
-    public ApiResponse<DeliveredResult> qaAlert(@RequestBody QaAlertBody body) {
+    @InternalServiceEndpoint(
+            target = "realtime",
+            callers = {"CUSTOMER"},
+            scope = "realtime:notify:qa-alert",
+            tenantScoped = true,
+            replayProtected = true
+    )
+    public ApiResponse<DeliveredResult> qaAlert(@RequestBody QaAlertBody body, HttpServletRequest request) {
+        InternalCallerContext caller = requireTenantMatch(request, body == null ? null : body.tenantCode());
         int delivered = handler.notifyQaAlert(
-                body.tenantCode(), body.sessionNo(), body.agentId(), body.payload());
+                caller.tenantCode(), body.sessionNo(), body.agentId(), body.payload());
         return ApiResponse.ok(new DeliveredResult(delivered));
     }
 
@@ -112,8 +139,16 @@ public class PresenceController {
      * 有处理人发给处理人，没人认领就发给全租户坐席。</p>
      */
     @PostMapping("/internal/ticket-alert")
-    public ApiResponse<DeliveredResult> ticketAlert(@RequestBody TicketAlertBody body) {
-        int delivered = handler.notifyTicketAlert(body.tenantCode(), body.assigneeId(), body.payload());
+    @InternalServiceEndpoint(
+            target = "realtime",
+            callers = {"CUSTOMER"},
+            scope = "realtime:notify:ticket-alert",
+            tenantScoped = true,
+            replayProtected = true
+    )
+    public ApiResponse<DeliveredResult> ticketAlert(@RequestBody TicketAlertBody body, HttpServletRequest request) {
+        InternalCallerContext caller = requireTenantMatch(request, body == null ? null : body.tenantCode());
+        int delivered = handler.notifyTicketAlert(caller.tenantCode(), body.assigneeId(), body.payload());
         return ApiResponse.ok(new DeliveredResult(delivered));
     }
 
@@ -124,9 +159,17 @@ public class PresenceController {
      * 不推一次，访客就只能靠刷新页面才看到机器人回了什么。</p>
      */
     @PostMapping("/internal/message")
-    public ApiResponse<DeliveredResult> message(@RequestBody NotifyMessageBody body) {
+    @InternalServiceEndpoint(
+            target = "realtime",
+            callers = {"CUSTOMER"},
+            scope = "realtime:notify:message",
+            tenantScoped = true,
+            replayProtected = true
+    )
+    public ApiResponse<DeliveredResult> message(@RequestBody NotifyMessageBody body, HttpServletRequest request) {
+        InternalCallerContext caller = requireTenantMatch(request, body == null ? null : body.tenantCode());
         int delivered = handler.notifyMessage(
-                body.tenantCode(), body.sessionNo(), body.message(),
+                caller.tenantCode(), body.sessionNo(), body.message(),
                 body.refreshAgents() == null || body.refreshAgents());
         return ApiResponse.ok(new DeliveredResult(delivered));
     }
@@ -137,9 +180,17 @@ public class PresenceController {
      * <p>客户发完消息到机器人答上来有几秒，中间没有任何反馈，客户会怀疑消息没发出去。</p>
      */
     @PostMapping("/internal/typing")
-    public ApiResponse<DeliveredResult> typing(@RequestBody TypingBody body) {
+    @InternalServiceEndpoint(
+            target = "realtime",
+            callers = {"CUSTOMER"},
+            scope = "realtime:notify:typing",
+            tenantScoped = true,
+            replayProtected = true
+    )
+    public ApiResponse<DeliveredResult> typing(@RequestBody TypingBody body, HttpServletRequest request) {
+        InternalCallerContext caller = requireTenantMatch(request, body == null ? null : body.tenantCode());
         int delivered = handler.notifyTyping(
-                body.tenantCode(), body.sessionNo(), body.who(), body.typing() == null || body.typing());
+                caller.tenantCode(), body.sessionNo(), body.who(), body.typing() == null || body.typing());
         return ApiResponse.ok(new DeliveredResult(delivered));
     }
 
@@ -151,8 +202,22 @@ public class PresenceController {
      * 查起来很绕。这里把版本能力直接写在返回里。</p>
      */
     @GetMapping("/internal/health")
+    @InternalServiceEndpoint(
+            target = "realtime",
+            callers = {"CUSTOMER"},
+            scope = "realtime:health:read",
+            tenantScoped = false
+    )
     public ApiResponse<RealtimeHealthVO> health() {
         // internalMessage 这一项是"版本指纹"：旧版没有 /internal/message，机器人回复推不出去
         return ApiResponse.ok(new RealtimeHealthVO("UP", true, registry.totalConnections()));
+    }
+
+    private static InternalCallerContext requireTenantMatch(HttpServletRequest request, String tenantCode) {
+        InternalCallerContext caller = InternalCallerContext.from(request);
+        if (caller == null || !caller.tenantCode().equals(tenantCode)) {
+            throw new BizException(40303, "请求租户与服务认证上下文不一致");
+        }
+        return caller;
     }
 }

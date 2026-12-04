@@ -1,15 +1,21 @@
 package io.supportflow.gateway.support;
 
+import io.supportflow.common.auth.InternalServiceAuth;
+import io.supportflow.common.context.TenantContext;
 import io.supportflow.gateway.config.TenantGuardProperties;
 import io.supportflow.gateway.security.JwtTenantParser;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.reactive.function.client.WebClient;
 
+import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -26,10 +32,18 @@ public class TenantQuotaCache {
 
     private final TenantGuardProperties properties;
     private final WebClient webClient;
+    private final String tenantSecret;
     private final Map<String, Entry> cache = new ConcurrentHashMap<>();
 
     public TenantQuotaCache(TenantGuardProperties properties) {
+        this(properties, "");
+    }
+
+    @Autowired
+    public TenantQuotaCache(TenantGuardProperties properties,
+                            @Value("${SUPPORTFLOW_TENANT_GATEWAY_SECRET:}") String tenantSecret) {
         this.properties = properties;
+        this.tenantSecret = tenantSecret;
         this.webClient = WebClient.builder()
                 .baseUrl(properties.getTenantServiceUrl())
                 .build();
@@ -55,10 +69,19 @@ public class TenantQuotaCache {
     private Quota fetch(String tenantCode) {
         try {
             // 用 String 接响应（不引 JSON 库、也不依赖网关的 JSON 解码器配置）
-            String body = webClient.get()
+            String rawPath = "/api/tenant/internal/isolation/quota/" + tenantCode;
+            WebClient.RequestHeadersSpec<?> request = webClient.get()
                     .uri("/api/tenant/internal/isolation/quota/{tenantCode}", tenantCode)
-                    .accept(MediaType.APPLICATION_JSON)
-                    .retrieve()
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
+                    .accept(MediaType.APPLICATION_JSON);
+            if (InternalServiceAuth.usable(tenantSecret)) {
+                String credential = InternalServiceAuth.sign(
+                        tenantSecret, "GATEWAY", "tenant", tenantCode,
+                        "GET", rawPath, null, new byte[0],
+                        "tenant:quota:read", UUID.randomUUID().toString(), Clock.systemUTC());
+                request = request.header(InternalServiceAuth.HEADER, credential);
+            }
+            String body = request.retrieve()
                     .bodyToMono(String.class)
                     .block(Duration.ofSeconds(2));
             String data = extractData(body);

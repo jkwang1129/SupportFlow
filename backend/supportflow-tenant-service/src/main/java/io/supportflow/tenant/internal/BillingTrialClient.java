@@ -1,7 +1,10 @@
 package io.supportflow.tenant.internal;
 
+import io.supportflow.common.auth.InternalServiceAuth;
+import io.supportflow.common.context.TenantContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
@@ -21,8 +24,19 @@ public class BillingTrialClient {
 
     private final RestClient restClient;
 
-    public BillingTrialClient(@Value("${supportflow.billing.internal-base-url}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl).build();
+    public BillingTrialClient(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
+    public BillingTrialClient(
+            @Value("${supportflow.billing.internal-base-url}") String baseUrl,
+            @Value("${SUPPORTFLOW_BILLING_TENANT_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl);
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "TENANT", "billing", "billing:trial:write"));
+        }
+        this.restClient = builder.build();
     }
 
     /** 开一个免费版试用（按平台策略的试用天数）；失败只记日志——租户开通不能被计费服务拖住 */
@@ -33,6 +47,7 @@ public class BillingTrialClient {
                             .path("/api/billing/internal/tenants/{tenantCode}/trial")
                             .queryParamIfPresent("days", Optional.ofNullable(trialDays))
                             .build(tenantCode))
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .retrieve()
                     .toBodilessEntity();
             log.info("已为租户开通免费版试用 tenant={} trialDays={}", tenantCode, trialDays);

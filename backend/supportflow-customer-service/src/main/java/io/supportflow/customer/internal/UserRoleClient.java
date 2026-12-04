@@ -1,8 +1,11 @@
 package io.supportflow.customer.internal;
 
 import io.supportflow.common.api.ApiResponse;
+import io.supportflow.common.auth.InternalServiceAuth;
+import io.supportflow.common.context.TenantContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.stereotype.Component;
@@ -24,8 +27,19 @@ public class UserRoleClient {
 
     private final RestClient restClient;
 
-    public UserRoleClient(@Value("${supportflow.user.internal-base-url}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl).build();
+    public UserRoleClient(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
+    public UserRoleClient(
+            @Value("${supportflow.user.internal-base-url}") String baseUrl,
+            @Value("${SUPPORTFLOW_USER_CUSTOMER_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl);
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "CUSTOMER", "user", "user:roles:read"));
+        }
+        this.restClient = builder.build();
     }
 
     /**
@@ -44,6 +58,7 @@ public class UserRoleClient {
             ApiResponse<List<String>> response = restClient.get()
                     .uri("/api/user/internal/users/{userId}/roles?tenantCode={tenant}",
                             userId, tenantCode)
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .retrieve()
                     .body(new ParameterizedTypeReference<>() {
                     });

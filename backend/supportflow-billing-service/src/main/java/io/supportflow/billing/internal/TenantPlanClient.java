@@ -2,8 +2,11 @@ package io.supportflow.billing.internal;
 
 import io.supportflow.billing.dto.ActiveTenants;
 import io.supportflow.billing.dto.PlanInfo;
+import io.supportflow.common.auth.InternalServiceAuth;
+import io.supportflow.common.context.TenantContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
@@ -30,8 +33,27 @@ public class TenantPlanClient {
 
     private final RestClient restClient;
 
-    public TenantPlanClient(@Value("${supportflow.tenant.internal-base-url}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl).build();
+    public TenantPlanClient(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
+    public TenantPlanClient(
+            @Value("${supportflow.tenant.internal-base-url}") String baseUrl,
+            @Value("${SUPPORTFLOW_TENANT_BILLING_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl);
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "BILLING", "tenant", (method, rawPath) -> {
+                if ("/api/tenant/internal/tenants/active".equals(rawPath)) {
+                    return "tenant:active:read";
+                }
+                if ("/api/tenant/internal/isolation/usage/report".equals(rawPath)) {
+                    return "tenant:usage:write";
+                }
+                return "GET".equals(method) ? "tenant:plan:read" : "tenant:plan:write";
+            }));
+        }
+        this.restClient = builder.build();
     }
 
     /**
@@ -45,6 +67,7 @@ public class TenantPlanClient {
         try {
             Map<String, Object> body = restClient.get()
                     .uri("/api/tenant/internal/tenants/{tenantCode}/plan", tenantCode)
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .retrieve()
                     .body(Map.class);
             Map<String, Object> data = body == null ? null : (Map<String, Object>) body.get("data");
@@ -118,6 +141,7 @@ public class TenantPlanClient {
         try {
             restClient.post()
                     .uri("/api/tenant/internal/tenants/{tenantCode}/plan", tenantCode)
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(new PlanBody(planId, planName, cycle, amount,
                             qpsLimit, dailyRequestLimit, dailySessionLimit, aiDailyLimit, trialDays))

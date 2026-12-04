@@ -1,8 +1,11 @@
 package io.supportflow.ops.controller;
 
 import io.supportflow.common.api.ApiResponse;
+import io.supportflow.common.auth.InternalCallerContext;
+import io.supportflow.common.auth.InternalServiceEndpoint;
 import io.supportflow.ops.dto.CostGuardVO;
 import io.supportflow.ops.service.ObservabilityService;
+import jakarta.servlet.http.HttpServletRequest;
 import org.apache.ibatis.exceptions.PersistenceException;
 import org.springframework.dao.DataAccessException;
 import org.springframework.http.CacheControl;
@@ -28,8 +31,21 @@ public class InternalObservabilityController {
     }
 
     @GetMapping("/cost-guard")
-    public ResponseEntity<ApiResponse<CostGuardVO>> costGuard(@RequestParam(required = false) String tenantCode) {
+    @InternalServiceEndpoint(
+            target = "ops",
+            callers = {"CUSTOMER"},
+            scope = "ops:cost-guard:read",
+            tenantScoped = true
+    )
+    public ResponseEntity<ApiResponse<CostGuardVO>> costGuard(
+            @RequestParam(required = false) String tenantCode,
+            HttpServletRequest request) {
+        InternalCallerContext caller = InternalCallerContext.from(request);
         String tenant = tenantCode == null ? "" : tenantCode.trim();
+        if (caller == null || !caller.tenantCode().equals(tenant)) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).cacheControl(CacheControl.noStore())
+                    .body(ApiResponse.fail(40303, "请求租户与服务认证上下文不一致"));
+        }
         if (!TENANT_CODE.matcher(tenant).matches() || "PLATFORM".equalsIgnoreCase(tenant)) {
             return ResponseEntity.badRequest().cacheControl(CacheControl.noStore())
                     .body(ApiResponse.fail(40000, "无效的业务租户"));

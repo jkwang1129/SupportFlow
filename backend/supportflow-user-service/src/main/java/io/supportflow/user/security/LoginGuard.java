@@ -1,7 +1,9 @@
 package io.supportflow.user.security;
 
+import io.supportflow.common.auth.InternalServiceAuth;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -43,13 +45,23 @@ public class LoginGuard {
     private volatile boolean twoFactorRequired = false;
     private volatile int twoFactorScope = 1;
 
-    public LoginGuard(@Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl)
+    public LoginGuard(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
+    public LoginGuard(
+            @Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl,
+            @Value("${SUPPORTFLOW_OPS_USER_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl)
                 .requestFactory(new SimpleClientHttpRequestFactory() {{
                     setConnectTimeout(Duration.ofSeconds(1));
                     setReadTimeout(Duration.ofSeconds(2));
-                }})
-                .build();
+                }});
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "USER", "ops", "ops:security:login-policy:read"));
+        }
+        this.restClient = builder.build();
     }
 
     /** 是否被锁定；被锁定时返回剩余分钟（0 表示没锁） */

@@ -1,7 +1,10 @@
 package io.supportflow.customer.internal;
 
+import io.supportflow.common.auth.InternalServiceAuth;
+import io.supportflow.common.context.TenantContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
@@ -24,8 +27,25 @@ public class RealtimeNotifyClient {
 
     private final RestClient restClient;
 
-    public RealtimeNotifyClient(@Value("${supportflow.realtime.base-url:http://127.0.0.1:9096}") String baseUrl) {
-        this.restClient = RestClient.builder().baseUrl(baseUrl).build();
+    public RealtimeNotifyClient(String baseUrl) {
+        this(baseUrl, "");
+    }
+
+    @Autowired
+    public RealtimeNotifyClient(
+            @Value("${supportflow.realtime.base-url:http://127.0.0.1:9096}") String baseUrl,
+            @Value("${SUPPORTFLOW_REALTIME_CUSTOMER_SECRET:}") String secret) {
+        RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl);
+        if (InternalServiceAuth.usable(secret)) {
+            builder.requestInterceptor(InternalServiceAuth.signer(secret, "CUSTOMER", "realtime", (method, rawPath) -> {
+                if ("/api/realtime/internal/health".equals(rawPath)) {
+                    return "realtime:health:read";
+                }
+                String suffix = rawPath.substring("/api/realtime/internal/".length());
+                return "realtime:notify:" + suffix;
+            }));
+        }
+        this.restClient = builder.build();
     }
 
     /**
@@ -42,6 +62,7 @@ public class RealtimeNotifyClient {
             body.put("payload", payload);
             restClient.post()
                     .uri("/api/realtime/internal/qa-alert")
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body)
                     .retrieve()
@@ -66,6 +87,7 @@ public class RealtimeNotifyClient {
             body.put("payload", payload);
             restClient.post()
                     .uri("/api/realtime/internal/ticket-alert")
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body)
                     .retrieve()
@@ -84,6 +106,7 @@ public class RealtimeNotifyClient {
         try {
             restClient.post()
                     .uri("/api/realtime/internal/assigned")
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(Map.of(
                             "tenantCode", tenantCode,
@@ -117,6 +140,7 @@ public class RealtimeNotifyClient {
             body.put("refreshAgents", refreshAgents);
             restClient.post()
                     .uri("/api/realtime/internal/message")
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body)
                     .retrieve()
@@ -153,6 +177,7 @@ public class RealtimeNotifyClient {
             body.put("agentId", agentId);
             restClient.post()
                     .uri("/api/realtime/internal/claimed")
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body)
                     .retrieve()
@@ -180,6 +205,7 @@ public class RealtimeNotifyClient {
             body.put("typing", typing);
             restClient.post()
                     .uri("/api/realtime/internal/typing")
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body)
                     .retrieve()

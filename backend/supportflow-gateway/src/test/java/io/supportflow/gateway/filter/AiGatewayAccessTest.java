@@ -67,8 +67,19 @@ class AiGatewayAccessTest {
 
     @Test
     void customerServiceBoundariesAreNotBridgedThroughPublicRoutes() throws Exception {
+        String token = validTenantToken();
         assertDenied(404, send("POST", "/api/customer/internal/sessions/example/messages", null, null));
-        assertDenied(404, send("GET", "/api/customer/internal/sessions/example", validTenantToken(), "TENANT_A"));
+        assertDenied(404, send("GET", "/api/customer/internal/sessions/example", token, "TENANT_A"));
+        assertDenied(404, send("GET", "/api/user/internal/users/names?ids=1", null, null));
+        assertDenied(404, send("GET", "/api/user/internal/users/1/roles?tenantCode=TENANT_A", token, "TENANT_A"));
+        assertDenied(404, send("GET", "/api/tenant/internal/tenants/codes", null, null));
+        assertDenied(404, send("GET", "/api/tenant/internal/isolation/quota/TENANT_A", token, "TENANT_A"));
+        assertDenied(404, send("POST", "/api/billing/internal/tenants/TENANT_A/trial", token, "TENANT_A"));
+        assertDenied(404, send("GET", "/api/ops/internal/security/login-policy", null, null));
+        assertDenied(404, send("GET", "/api/ops/internal/observability/cost-guard?tenantCode=TENANT_A", token, "TENANT_A"));
+        assertDenied(404, send("GET", "/api/realtime/internal/health", null, null));
+        assertDenied(404, send("POST", "/api/realtime/internal/message", token, "TENANT_A"));
+        assertDenied(404, send("GET", "/actuator/gateway", null, null));
     }
 
     @Test
