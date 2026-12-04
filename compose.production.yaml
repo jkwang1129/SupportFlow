@@ -1,0 +1,324 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: supportflow
+      POSTGRES_PASSWORD: ${SUPPORTFLOW_DB_PASSWORD:?Set SUPPORTFLOW_DB_PASSWORD}
+      POSTGRES_DB: postgres
+      SUPPORTFLOW_USER_DB_PASSWORD: ${SUPPORTFLOW_USER_DB_PASSWORD:?Set SUPPORTFLOW_USER_DB_PASSWORD}
+      SUPPORTFLOW_TENANT_DB_PASSWORD: ${SUPPORTFLOW_TENANT_DB_PASSWORD:?Set SUPPORTFLOW_TENANT_DB_PASSWORD}
+      SUPPORTFLOW_CUSTOMER_DB_PASSWORD: ${SUPPORTFLOW_CUSTOMER_DB_PASSWORD:?Set SUPPORTFLOW_CUSTOMER_DB_PASSWORD}
+      SUPPORTFLOW_BILLING_DB_PASSWORD: ${SUPPORTFLOW_BILLING_DB_PASSWORD:?Set SUPPORTFLOW_BILLING_DB_PASSWORD}
+      SUPPORTFLOW_OPS_DB_PASSWORD: ${SUPPORTFLOW_OPS_DB_PASSWORD:?Set SUPPORTFLOW_OPS_DB_PASSWORD}
+      SUPPORTFLOW_AI_DB_PASSWORD: ${SUPPORTFLOW_AI_DB_PASSWORD:?Set SUPPORTFLOW_AI_DB_PASSWORD}
+      SUPPORTFLOW_KB_DB_PASSWORD: ${SUPPORTFLOW_KB_DB_PASSWORD:?Set SUPPORTFLOW_KB_DB_PASSWORD}
+      SUPPORTFLOW_CUSTOMER_PLATFORM_DB_PASSWORD: ${SUPPORTFLOW_CUSTOMER_PLATFORM_DB_PASSWORD:?Set SUPPORTFLOW_CUSTOMER_PLATFORM_DB_PASSWORD}
+    volumes:
+      - pg-prod-data:/var/lib/postgresql/data
+      - ./backend/deploy/db-init/db-init.sql:/docker-entrypoint-initdb.d/10-supportflow.sql:ro
+      - ./backend/deploy/db-init/channel-tenant-lookup.sql:/docker-entrypoint-initdb.d/20-channel-lookup.sql:ro
+      - ./backend/deploy/db-init/public-bot-avatar.sql:/docker-entrypoint-initdb.d/21-public-avatar.sql:ro
+      - ./backend/deploy/db-init/25-runtime-security.sql:/docker-entrypoint-initdb.d/25-runtime-security.sql:ro
+      - ./backend/deploy/db-init/30-usage-batches.sql:/docker-entrypoint-initdb.d/30-usage-batches.sql:ro
+      - ./backend/supportflow-customer-service/src/main/resources/schema/customer_db_runtime_security.sql:/opt/supportflow/customer_db_runtime_security.sql:ro
+      - ./backend/deploy/db-init/40-runtime-roles.sql:/docker-entrypoint-initdb.d/40-runtime-roles.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -h 127.0.0.1 -U supportflow -d user_db']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks: [supportflow-internal]
+
+  rustfs:
+    image: rustfs/rustfs@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
+    restart: unless-stopped
+    command: [/data]
+    environment:
+      RUSTFS_ACCESS_KEY: ${SUPPORTFLOW_RUSTFS_ACCESS_KEY:?Set SUPPORTFLOW_RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${SUPPORTFLOW_RUSTFS_SECRET_KEY:?Set SUPPORTFLOW_RUSTFS_SECRET_KEY}
+      RUSTFS_ADDRESS: ':9000'
+      RUSTFS_CONSOLE_ENABLE: 'false'
+    volumes:
+      - rustfs-prod-data:/data
+    healthcheck:
+      test: [CMD-SHELL, 'exec 3<>/dev/tcp/127.0.0.1/9000']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks: [supportflow-internal]
+
+  db-migrate:
+    build:
+      context: ./ai-service
+      dockerfile: Dockerfile
+    restart: 'no'
+    working_dir: /opt/supportflow
+    environment:
+      SUPPORTFLOW_DB_HOST: postgres
+      SUPPORTFLOW_DB_PORT: 5432
+      SUPPORTFLOW_MIGRATION_DB_USER: supportflow
+      SUPPORTFLOW_DB_PASSWORD: ${SUPPORTFLOW_DB_PASSWORD:?Set SUPPORTFLOW_DB_PASSWORD}
+    volumes:
+      - ./scripts:/opt/supportflow/scripts:ro
+      - ./backend/deploy:/opt/supportflow/backend/deploy:ro
+      - ./backend/supportflow-customer-service/src/main/resources/schema:/opt/supportflow/backend/supportflow-customer-service/src/main/resources/schema:ro
+    command:
+      - sh
+      - -c
+      - python scripts/db-migrate.py migrate && python scripts/db-migrate.py verify
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [supportflow-internal]
+
+  user-service:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        MODULE: supportflow-user-service
+        SERVER_PORT: 9091
+    restart: unless-stopped
+    environment:
+      SUPPORTFLOW_DB_HOST: postgres
+      SUPPORTFLOW_DB_PORT: 5432
+      SUPPORTFLOW_USER_DB_PASSWORD: ${SUPPORTFLOW_USER_DB_PASSWORD}
+      SUPPORTFLOW_JWT_SECRET: ${SUPPORTFLOW_JWT_SECRET:?Set SUPPORTFLOW_JWT_SECRET}
+      SUPPORTFLOW_USER_INTERNAL_SECRET: ${SUPPORTFLOW_USER_INTERNAL_SECRET:?Set SUPPORTFLOW_USER_INTERNAL_SECRET}
+      SUPPORTFLOW_OPS_INTERNAL_URL: http://ops-service:9095
+      SUPPORTFLOW_OPS_INTERNAL_SECRET: ${SUPPORTFLOW_OPS_INTERNAL_SECRET}
+    depends_on:
+      postgres: {condition: service_healthy}
+      db-migrate: {condition: service_completed_successfully}
+    deploy: {resources: {limits: {memory: 768M}}}
+    networks: [supportflow-internal]
+
+  tenant-service:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        MODULE: supportflow-tenant-service
+        SERVER_PORT: 9092
+    restart: unless-stopped
+    environment:
+      SUPPORTFLOW_DB_HOST: postgres
+      SUPPORTFLOW_DB_PORT: 5432
+      SUPPORTFLOW_TENANT_DB_PASSWORD: ${SUPPORTFLOW_TENANT_DB_PASSWORD}
+      SUPPORTFLOW_JWT_SECRET: ${SUPPORTFLOW_JWT_SECRET}
+      SUPPORTFLOW_TENANT_INTERNAL_SECRET: ${SUPPORTFLOW_TENANT_INTERNAL_SECRET:?Set SUPPORTFLOW_TENANT_INTERNAL_SECRET}
+      SUPPORTFLOW_AI_TENANT_SECRET: ${SUPPORTFLOW_AI_TENANT_SECRET}
+    depends_on:
+      postgres: {condition: service_healthy}
+      db-migrate: {condition: service_completed_successfully}
+    deploy: {resources: {limits: {memory: 768M}}}
+    networks: [supportflow-internal]
+
+  billing-service:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        MODULE: supportflow-billing-service
+        SERVER_PORT: 9094
+    restart: unless-stopped
+    environment:
+      SUPPORTFLOW_DB_HOST: postgres
+      SUPPORTFLOW_DB_PORT: 5432
+      SUPPORTFLOW_BILLING_DB_PASSWORD: ${SUPPORTFLOW_BILLING_DB_PASSWORD}
+      SUPPORTFLOW_JWT_SECRET: ${SUPPORTFLOW_JWT_SECRET}
+      SUPPORTFLOW_BILLING_INTERNAL_SECRET: ${SUPPORTFLOW_BILLING_INTERNAL_SECRET:?Set SUPPORTFLOW_BILLING_INTERNAL_SECRET}
+    depends_on:
+      postgres: {condition: service_healthy}
+      db-migrate: {condition: service_completed_successfully}
+    deploy: {resources: {limits: {memory: 512M}}}
+    networks: [supportflow-internal]
+
+  ops-service:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        MODULE: supportflow-ops-service
+        SERVER_PORT: 9095
+    restart: unless-stopped
+    environment:
+      SUPPORTFLOW_DB_HOST: postgres
+      SUPPORTFLOW_DB_PORT: 5432
+      SUPPORTFLOW_OPS_DB_PASSWORD: ${SUPPORTFLOW_OPS_DB_PASSWORD}
+      SUPPORTFLOW_JWT_SECRET: ${SUPPORTFLOW_JWT_SECRET}
+      SUPPORTFLOW_OPS_INTERNAL_SECRET: ${SUPPORTFLOW_OPS_INTERNAL_SECRET:?Set SUPPORTFLOW_OPS_INTERNAL_SECRET}
+      SUPPORTFLOW_AI_OPS_SECRET: ${SUPPORTFLOW_AI_OPS_SECRET}
+      SUPPORTFLOW_AI_BASE_URL: http://ai-service:9100
+    depends_on:
+      postgres: {condition: service_healthy}
+      db-migrate: {condition: service_completed_successfully}
+    deploy: {resources: {limits: {memory: 512M}}}
+    networks: [supportflow-internal]
+
+  realtime-service:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        MODULE: supportflow-realtime-service
+        SERVER_PORT: 9096
+    restart: unless-stopped
+    environment:
+      SUPPORTFLOW_DB_HOST: postgres
+      SUPPORTFLOW_DB_PORT: 5432
+      SUPPORTFLOW_CUSTOMER_DB_PASSWORD: ${SUPPORTFLOW_CUSTOMER_DB_PASSWORD}
+      SUPPORTFLOW_JWT_SECRET: ${SUPPORTFLOW_JWT_SECRET}
+      SUPPORTFLOW_REALTIME_INTERNAL_SECRET: ${SUPPORTFLOW_REALTIME_INTERNAL_SECRET:?Set SUPPORTFLOW_REALTIME_INTERNAL_SECRET}
+    depends_on:
+      postgres: {condition: service_healthy}
+      db-migrate: {condition: service_completed_successfully}
+    deploy: {resources: {limits: {memory: 512M}}}
+    networks: [supportflow-internal]
+
+  ai-service:
+    build:
+      context: ./ai-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      SUPPORTFLOW_AI_DATABASE_URL: postgresql://supportflow_ai:${SUPPORTFLOW_AI_DB_PASSWORD}@postgres:5432/ai_db
+      SUPPORTFLOW_AI_KB_DATABASE_URL: postgresql://supportflow_kb:${SUPPORTFLOW_KB_DB_PASSWORD}@postgres:5432/customer_db
+      SUPPORTFLOW_AI_GATEWAY_SECRET: ${SUPPORTFLOW_AI_GATEWAY_SECRET:?Set SUPPORTFLOW_AI_GATEWAY_SECRET}
+      SUPPORTFLOW_AI_CUSTOMER_SECRET: ${SUPPORTFLOW_AI_CUSTOMER_SECRET:?Set SUPPORTFLOW_AI_CUSTOMER_SECRET}
+      SUPPORTFLOW_AI_OPS_SECRET: ${SUPPORTFLOW_AI_OPS_SECRET:?Set SUPPORTFLOW_AI_OPS_SECRET}
+      SUPPORTFLOW_AI_TENANT_SECRET: ${SUPPORTFLOW_AI_TENANT_SECRET:?Set SUPPORTFLOW_AI_TENANT_SECRET}
+      SUPPORTFLOW_AI_CUSTOMER_RUNTIME_URL: http://customer-service:9093
+      SUPPORTFLOW_AI_RUNTIME_API_ENABLED: ${SUPPORTFLOW_AI_RUNTIME_API_ENABLED:-false}
+      SUPPORTFLOW_AI_RUNTIME_TICKET_ACTIONS_ENABLED: ${SUPPORTFLOW_AI_RUNTIME_TICKET_ACTIONS_ENABLED:-false}
+      SUPPORTFLOW_AI_RUNTIME_APPROVAL_REVIEW_ENABLED: ${SUPPORTFLOW_AI_RUNTIME_APPROVAL_REVIEW_ENABLED:-false}
+      SUPPORTFLOW_AI_UNIFIED_AGENT_HOST_ENABLED: ${SUPPORTFLOW_AI_UNIFIED_AGENT_HOST_ENABLED:-false}
+      SUPPORTFLOW_AI_CONTEXT_ENGINE_ENABLED: ${SUPPORTFLOW_AI_CONTEXT_ENGINE_ENABLED:-false}
+      SUPPORTFLOW_AI_CIRCUIT_BREAKER_ENABLED: ${SUPPORTFLOW_AI_CIRCUIT_BREAKER_ENABLED:-true}
+      SUPPORTFLOW_AI_QWEN_API_KEY: ${SUPPORTFLOW_AI_QWEN_API_KEY:-}
+      SUPPORTFLOW_AI_DEEPSEEK_API_KEY: ${SUPPORTFLOW_AI_DEEPSEEK_API_KEY:-}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
+    depends_on:
+      postgres: {condition: service_healthy}
+      db-migrate: {condition: service_completed_successfully}
+    deploy: {resources: {limits: {memory: 1G}}}
+    networks: [supportflow-internal]
+
+  ai-worker:
+    build:
+      context: ./ai-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ['python', '-m', 'ai.runtime.ticket_worker']
+    environment:
+      SUPPORTFLOW_AI_DATABASE_URL: postgresql://supportflow_ai:${SUPPORTFLOW_AI_DB_PASSWORD}@postgres:5432/ai_db
+      SUPPORTFLOW_AI_KB_DATABASE_URL: postgresql://supportflow_kb:${SUPPORTFLOW_KB_DB_PASSWORD}@postgres:5432/customer_db
+      SUPPORTFLOW_AI_GATEWAY_SECRET: ${SUPPORTFLOW_AI_GATEWAY_SECRET}
+      SUPPORTFLOW_AI_CUSTOMER_SECRET: ${SUPPORTFLOW_AI_CUSTOMER_SECRET}
+      SUPPORTFLOW_AI_OPS_SECRET: ${SUPPORTFLOW_AI_OPS_SECRET}
+      SUPPORTFLOW_AI_TENANT_SECRET: ${SUPPORTFLOW_AI_TENANT_SECRET}
+      SUPPORTFLOW_AI_CUSTOMER_RUNTIME_URL: http://customer-service:9093
+      SUPPORTFLOW_AI_UNIFIED_AGENT_HOST_ENABLED: ${SUPPORTFLOW_AI_UNIFIED_AGENT_HOST_ENABLED:-false}
+      SUPPORTFLOW_AI_CONTEXT_ENGINE_ENABLED: ${SUPPORTFLOW_AI_CONTEXT_ENGINE_ENABLED:-false}
+    depends_on:
+      ai-service: {condition: service_healthy}
+    deploy: {resources: {limits: {memory: 1G}}}
+    networks: [supportflow-internal]
+
+  customer-service:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        MODULE: supportflow-customer-service
+        SERVER_PORT: 9093
+    restart: unless-stopped
+    environment:
+      SUPPORTFLOW_DB_HOST: postgres
+      SUPPORTFLOW_DB_PORT: 5432
+      SUPPORTFLOW_CUSTOMER_DB_PASSWORD: ${SUPPORTFLOW_CUSTOMER_DB_PASSWORD}
+      SUPPORTFLOW_JWT_SECRET: ${SUPPORTFLOW_JWT_SECRET}
+      SUPPORTFLOW_TENANT_RLS_ENABLED: ${SUPPORTFLOW_TENANT_RLS_ENABLED:-true}
+      SUPPORTFLOW_USER_INTERNAL_URL: http://user-service:9091
+      SUPPORTFLOW_OPS_INTERNAL_URL: http://ops-service:9095
+      SUPPORTFLOW_BILLING_INTERNAL_URL: http://billing-service:9094
+      SUPPORTFLOW_REALTIME_INTERNAL_URL: http://realtime-service:9096
+      SUPPORTFLOW_CUSTOMER_INTERNAL_SECRET: ${SUPPORTFLOW_CUSTOMER_INTERNAL_SECRET}
+      SUPPORTFLOW_REALTIME_INTERNAL_SECRET: ${SUPPORTFLOW_REALTIME_INTERNAL_SECRET}
+      SUPPORTFLOW_RUSTFS_ENDPOINT: rustfs
+      SUPPORTFLOW_RUSTFS_PORT: 9000
+      SUPPORTFLOW_RUSTFS_ACCESS_KEY: ${SUPPORTFLOW_RUSTFS_ACCESS_KEY}
+      SUPPORTFLOW_RUSTFS_SECRET_KEY: ${SUPPORTFLOW_RUSTFS_SECRET_KEY}
+      SUPPORTFLOW_AI_QA_URL: http://ai-service:9100
+      SUPPORTFLOW_AI_KB_URL: http://ai-service:9100
+      SUPPORTFLOW_AI_BOT_URL: http://ai-service:9100
+      SUPPORTFLOW_AI_VISION_URL: http://ai-service:9100
+      SUPPORTFLOW_AI_SPEECH_URL: http://ai-service:9100
+      SUPPORTFLOW_AI_CUSTOMER_SECRET: ${SUPPORTFLOW_AI_CUSTOMER_SECRET}
+      SUPPORTFLOW_BOT_RUNTIME_SOURCE_ENABLED: ${SUPPORTFLOW_BOT_RUNTIME_SOURCE_ENABLED:-false}
+      SUPPORTFLOW_BOT_RUNTIME_RESULT_ENABLED: ${SUPPORTFLOW_BOT_RUNTIME_RESULT_ENABLED:-false}
+      SUPPORTFLOW_BOT_RUNTIME_READ_TOOLS_ENABLED: ${SUPPORTFLOW_BOT_RUNTIME_READ_TOOLS_ENABLED:-false}
+      SUPPORTFLOW_BOT_RUNTIME_TICKET_CREATE_ENABLED: ${SUPPORTFLOW_BOT_RUNTIME_TICKET_CREATE_ENABLED:-false}
+      SUPPORTFLOW_BOT_RUNTIME_TICKET_NOTICE_PUSH_ENABLED: ${SUPPORTFLOW_BOT_RUNTIME_TICKET_NOTICE_PUSH_ENABLED:-false}
+      SUPPORTFLOW_BOT_RUNTIME_APPROVAL_REVIEW_ENABLED: ${SUPPORTFLOW_BOT_RUNTIME_APPROVAL_REVIEW_ENABLED:-false}
+      SUPPORTFLOW_BOT_RUNTIME_DISPATCH_ENABLED: ${SUPPORTFLOW_BOT_RUNTIME_DISPATCH_ENABLED:-false}
+      SUPPORTFLOW_BOT_RUNTIME_SHADOW_ADMISSION_ENABLED: ${SUPPORTFLOW_BOT_RUNTIME_SHADOW_ADMISSION_ENABLED:-false}
+    depends_on:
+      postgres: {condition: service_healthy}
+      rustfs: {condition: service_healthy}
+      db-migrate: {condition: service_completed_successfully}
+      ai-service: {condition: service_healthy}
+    deploy: {resources: {limits: {memory: 1G}}}
+    networks: [supportflow-internal]
+
+  gateway:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        MODULE: supportflow-gateway
+        SERVER_PORT: 9090
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:${SUPPORTFLOW_GATEWAY_PORT:-9090}:9090'
+    environment:
+      SUPPORTFLOW_JWT_SECRET: ${SUPPORTFLOW_JWT_SECRET}
+      SUPPORTFLOW_TENANT_SERVICE_URL: http://tenant-service:9092
+      SUPPORTFLOW_USER_SERVICE_URL: http://user-service:9091
+      SUPPORTFLOW_CUSTOMER_SERVICE_URL: http://customer-service:9093
+      SUPPORTFLOW_BILLING_SERVICE_URL: http://billing-service:9094
+      SUPPORTFLOW_OPS_SERVICE_URL: http://ops-service:9095
+      SUPPORTFLOW_REALTIME_SERVICE_URL: http://realtime-service:9096
+      SUPPORTFLOW_AI_SERVICE_URL: http://ai-service:9100
+      SUPPORTFLOW_AI_GATEWAY_SECRET: ${SUPPORTFLOW_AI_GATEWAY_SECRET}
+      SUPPORTFLOW_TENANT_RATE_LIMIT_ENABLED: ${SUPPORTFLOW_TENANT_RATE_LIMIT_ENABLED:-true}
+    depends_on:
+      user-service: {condition: service_healthy}
+      tenant-service: {condition: service_healthy}
+      customer-service: {condition: service_healthy}
+    deploy: {resources: {limits: {memory: 768M}}}
+    networks: [supportflow-internal]
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:${SUPPORTFLOW_FRONTEND_PORT:-8080}:8080'
+    depends_on:
+      gateway: {condition: service_healthy}
+      realtime-service: {condition: service_healthy}
+    deploy: {resources: {limits: {memory: 256M}}}
+    networks: [supportflow-internal]
+
+volumes:
+  pg-prod-data:
+  rustfs-prod-data:
+
+networks:
+  supportflow-internal:
+    driver: bridge

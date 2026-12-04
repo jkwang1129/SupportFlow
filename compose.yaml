@@ -31,7 +31,7 @@ services:
       retries: 40
 
   rustfs:
-    image: rustfs/rustfs:latest
+    image: rustfs/rustfs@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
     profiles: [attachments]
     command: [/data]
     environment:
@@ -43,6 +43,11 @@ services:
       - '127.0.0.1:${SUPPORTFLOW_RUSTFS_PORT:-9000}:9000'
     volumes:
       - attachments-data:/data
+    healthcheck:
+      test: [CMD-SHELL, 'exec 3<>/dev/tcp/127.0.0.1/9000']
+      interval: 5s
+      timeout: 3s
+      retries: 20
 
 volumes:
   postgres-data:
