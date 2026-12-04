@@ -232,7 +232,8 @@ def node_verify(state: RagState) -> dict:
     if state.get("answer_generated") is False:
         return {"steps": _step(state, "verify", "保留检索原文和来源", kept=len(citations), dropped=[])}
 
-    kept, dropped = verify_citations(answer, citations)
+    strict = bool(state.get("require_grounded_reply") or getattr(get_settings(), "rag_strict_citations", False))
+    kept, dropped = verify_citations(answer, citations, strict=strict)
     oversized = bool(OVERSIZED_CITATION_INDEX.search(answer))
     if dropped or oversized:
         return {
@@ -241,6 +242,14 @@ def node_verify(state: RagState) -> dict:
             "enough": False,
             "abstention_reason": "invalid_citation",
             "steps": _step(state, "verify", "回答引用未通过校验", kept=0, dropped=dropped, oversized=oversized),
+        }
+    if strict and not kept:
+        return {
+            "answer": "回答缺少有效资料引用。请补充问题细节，或联系人工客服处理。",
+            "citations": [],
+            "enough": False,
+            "abstention_reason": "missing_citations",
+            "steps": _step(state, "verify", "回答缺少有效引用", kept=0, dropped=[]),
         }
     if state.get("extractive_only") and not has_extractive_support(answer, kept):
         return {

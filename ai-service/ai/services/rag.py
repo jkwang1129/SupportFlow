@@ -89,8 +89,8 @@ def extract_citation_indexes(answer: str) -> list[int]:
     return sorted({int(match) for match in _CITATION_INDEX.findall(answer or "")})
 
 
-def verify_citations(answer: str, citations: list[dict[str, Any]]) -> tuple[list[dict], list[int]]:
-    """只保留"回答里真的引用了、且编号在范围内"的来源。
+def verify_citations(answer: str, citations: list[dict[str, Any]], *, strict: bool = False) -> tuple[list[dict], list[int]]:
+    """只保留"回答里真的引用了、且编号在范围内"的来源；strict=True 时拒绝无引用回答。
 
     @return (保留的来源, 被剔除的越界编号)
     """
@@ -98,7 +98,9 @@ def verify_citations(answer: str, citations: list[dict[str, Any]]) -> tuple[list
     used = extract_citation_indexes(answer)
     out_of_range = [index for index in used if index not in valid]
     if not used:
-        # 模型没标引用（偶尔会）：全都留着，让用户自己看资料，但不假装它有出处
+        if strict:
+            return [], []
+        # 非严格兼容模式：未标引用时留着参考资料，严格模式需明确引用
         return list(citations), []
     kept = [item for item in citations if int(item["index"]) in used]
     return kept, out_of_range

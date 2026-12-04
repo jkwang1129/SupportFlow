@@ -348,6 +348,8 @@ def hybrid_search(
     doc_ids: list[int] | None = None,
     published_only: bool = False,
     embedding_model: str | None = None,
+    vector_weight: float = 1.0,
+    keyword_weight: float = 1.0,
 ) -> list[dict]:
     """Combine vector_search and keyword_search via Reciprocal Rank Fusion (RRF)."""
     doc_ids = document_scope(doc_ids)
@@ -397,6 +399,11 @@ def hybrid_search(
     merged: list[dict] = []
     key_to_slot: dict[object, int] = {}
 
+    weights = {
+        "vector": float(vector_weight) if float(vector_weight) > 0 else 1.0,
+        "keyword": float(keyword_weight) if float(keyword_weight) > 0 else 1.0,
+    }
+
     for leg_name, hits in (("vector", vector_hits), ("keyword", keyword_hits)):
         seen_slots: set[int] = set()
         for rank, raw_hit in enumerate(hits, start=1):
@@ -429,7 +436,7 @@ def hybrid_search(
                 continue
             seen_slots.add(slot)
             target = merged[slot]
-            target["rrf_score"] += 1.0 / (rrf_constant + rank)
+            target["rrf_score"] += weights[leg_name] / (rrf_constant + rank)
             target["best_rank"] = min(target["best_rank"], rank)
             leg_score = float(raw_hit.get("score") or 0.0)
             if leg_name == "vector":

@@ -112,9 +112,12 @@ class Settings(BaseSettings):
     rag_require_extractive_support: bool = False
     rag_require_grounded_reply: bool = False
     rag_require_policy_review: bool = False
+    rag_strict_citations: bool = False
     rag_search_mode: str = "auto"
     rag_hybrid_candidate_depth: int = Field(default=15, ge=1, le=50)
     rag_rrf_k: int = Field(default=60, ge=1, le=200)
+    rag_hybrid_vector_weight: float = Field(default=1.0, gt=0.0, le=10.0)
+    rag_hybrid_keyword_weight: float = Field(default=1.0, gt=0.0, le=10.0)
     rag_rerank_mode: str = "auto"
     rag_rerank_api_key: str = ""
     rag_rerank_url: str = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"

@@ -250,6 +250,8 @@ def _hybrid_pipeline_search(
     limit = max(1, min(int(top_k), 50))
     candidate_depth = max(limit, int(getattr(settings, "rag_hybrid_candidate_depth", 15) or 15))
     rrf_k = int(getattr(settings, "rag_rrf_k", 60) or 60)
+    vector_weight = float(getattr(settings, "rag_hybrid_vector_weight", 1.0) or 1.0)
+    keyword_weight = float(getattr(settings, "rag_hybrid_keyword_weight", 1.0) or 1.0)
 
     vectors, source = embedding_module.embed_texts(
         [query], tenant_code=tenant_code, trace_id=get_trace_id() or "-"
@@ -269,6 +271,8 @@ def _hybrid_pipeline_search(
             doc_ids=doc_ids,
             published_only=published_only,
             embedding_model=model_filter,
+            vector_weight=vector_weight,
+            keyword_weight=keyword_weight,
         )
         reranked = reranker.rerank_candidates(
             query,
@@ -307,6 +311,8 @@ def _hybrid_pipeline_search(
         doc_ids=doc_ids,
         published_only=published_only,
         embedding_model=model_filter,
+        vector_weight=vector_weight,
+        keyword_weight=keyword_weight,
     )
     logger.info(
         "知识库混合检索 trace=%s tenant=%s queryChars=%d 命中=%d 模式=hybrid 向量来源=%s",

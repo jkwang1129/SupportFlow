@@ -18,7 +18,7 @@ from pydantic.alias_generators import to_camel
 
 from ..core.trace import require_trace_id
 from ..rag import graph
-from ..rag.document_scope import document_scope
+from ..rag.document_scope import document_scope, published_policy
 
 logger = logging.getLogger(__name__)
 
@@ -32,10 +32,15 @@ class AskRequest(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     top_k: int = Field(default=5, ge=1, le=20)
     doc_ids: list[int] | None = Field(default=None, max_length=200)
+    published_only: bool = True
 
     @field_validator('doc_ids', mode='before')
     @classmethod
     def valid_document_scope(cls, value): return document_scope(value)
+
+    @field_validator('published_only', mode='before')
+    @classmethod
+    def valid_published_only(cls, value): return published_policy(value)
 
 
 @router.post("/ask")
@@ -49,6 +54,7 @@ async def ask(body: AskRequest, trace_id: str = Depends(require_trace_id)) -> di
             tenant_code=body.tenant_code,
             top_k=body.top_k,
             doc_ids=body.doc_ids,
+            published_only=body.published_only,
         )
     except Exception as exc:  # noqa: BLE001
         logger.error("知识问答失败 trace=%s code=RAG_ANSWER_FAILED errorType=%s", trace_id, type(exc).__name__)
