@@ -16,9 +16,9 @@
 | WP-04 | Phase 2 | 完善 Outbox HELD 管理与补偿 | P1 | `VERIFIED` | `df450c2ded7b5588d4d49dd3d97c80c6a3f0155f` | `AgentEventOutbox`、`AgentDispatchSchedule`、Outbox 运维管理与核销接口 |
 | WP-05 | Phase 2 | 默认客服链路持久化 | P1 | `VERIFIED` | `dcaa94fd99b1e74a3914cd9100d2ccd60e5a1515` | `SessionService#scheduleBotReply` -> 持久化 Outbox -> `RuntimeWorker` -> 结果发布 |
 | WP-06 | Phase 2 | 计费用量事件可靠性 | P1 | `VERIFIED` | `997f30cd1bc7172a87fc9508fd64b7515ec5f714` | `BillingUsageCollector`、`billing_usage_event`、`BillingUsageOutbox`、`UsageMeterService` |
-| WP-07 | Phase 3 | 构建统一 Agent Host 与 IntentRouter | P1 | `NOT_STARTED` | - | 统一 Agent Runtime Host、`IntentRouter`、`brain.py`、`CustomerAgentLoop` |
-| WP-08 | Phase 3 | 完善通用 Tool Calling 与 HITL | P1 | `NOT_STARTED` | - | `ToolRegistry`、`ToolExecutor`、7 个业务工具、`TicketApprovals` |
-| WP-09 | Phase 3 | ContextEngine 与 Memory 正式集成 | P1 | `NOT_STARTED` | - | `ContextEngine` 接入 `brain.py` / `rag` / `CustomerAgentLoop` |
+| WP-07 | Phase 3 | 构建统一 Agent Host 与 IntentRouter | P1 | `VERIFIED` | `3f1fea7` | 统一 Agent Runtime Host、`IntentRouter`、`brain.py`、`CustomerAgentLoop` |
+| WP-08 | Phase 3 | 完善通用 Tool Calling 与 HITL | P1 | `VERIFIED` | `b8a7c20` | `ToolRegistry`、`ToolExecutor`、7 个业务工具、`TicketApprovals` |
+| WP-09 | Phase 3 | ContextEngine 与 Memory 正式集成 | P1 | `VERIFIED` | `6c0a027` | `ContextEngine` 接入 `brain.py` / `rag` / `CustomerAgentLoop` |
 | WP-10 | Phase 4 | Embedding 向量空间与知识版本治理 | P1 | `NOT_STARTED` | - | `ai/rag/store.py`、`embedding.py`、`KbService.java`、暂存/发布/回滚 |
 | WP-11 | Phase 4 | RAG 检索与 Grounding 优化 | P1 | `NOT_STARTED` | - | `ai/rag/{pipeline,graph,reranker,grounded_reply}.py` |
 | WP-12 | Phase 4 | 统一 Model Gateway 与资源治理 | P1 | `NOT_STARTED` | - | `ModelGateway`、统一调用适配器、RPM/TPM 限流、Reserve-Execute-Settle |
@@ -193,40 +193,62 @@
 - **任务编号**: WP-07
 - **原始问题**: `IntentRouter` 与 `CustomerAgentLoop` 仅在单测与 benchmark 中调用，未接入 `ai-service` Worker 或 FastAPI 业务入口；生产存在同步 `brain.py` 与受限 `TicketReadLoop` 两套割裂路径。
 - **当前源码证据**: `ai-service/ai/runtime/intent_router.py:158-357`、`ai-service/ai/runtime/agent_loop.py:346-616`、`ai-service/ai/runtime/ticket_worker.py:32-116`、`ai-service/ai/agents/brain.py:484-525`。
-- **修改方案**: 待 Phase 3 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 待定。
-- **测试结果**: 待运行。
-- **实际业务入口**: 统一 Agent Runtime Host。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **修改方案**: 新增 `Settings.runtime_unified_host_enabled`、`runtime_unified_host_tenants` 与 `is_unified_host_tenant()` 灰度配置；实现 `UnifiedAgentHost` 统一封装 `IntentRouter` 与 `CustomerAgentLoop`；扩展 `TicketReplyHandler` 同时兼容 `text` 与 `summary` 输出字段；在 `ticket_worker.py` 新增 `build_unified_worker` 与 `--unified-host` CLI 入口，并保留现有 `TicketReadLoop` 与 `brain.py` 默认兼容路径。
+- **涉及文件**:
+  - `ai-service/ai/config.py`
+  - `ai-service/ai/runtime/unified_host.py`
+  - `ai-service/ai/runtime/publication.py`
+  - `ai-service/ai/runtime/ticket_worker.py`
+  - `ai-service/tests/unit/test_unified_agent_host.py`
+- **数据库迁移**: 无新增迁移（复用现有 `agent_run`/`agent_checkpoint`/`agent_outbox`）。
+- **测试结果**: `pytest tests/unit -q` -> `1324 passed, 6 skipped` (21.09s，含 `test_unified_agent_host.py`)。
+- **实际业务入口**: `UnifiedAgentHost` / `ticket_worker.py --unified-host` / `Settings.is_unified_host_tenant()`。
+- **剩余风险**: 默认 `runtime_unified_host_enabled=false` 以维持灰度兼容，Phase 6/终验将执行 Feature Flag OFF/ON 双模式全链路验证。
+- **Git Commit SHA**: `3f1fea7edfd02f3f6a5aa658636bc750a8c3352f`
+- **完成状态**: `VERIFIED`
 
 ### WP-08：完善通用 Tool Calling 与 HITL
 - **任务编号**: WP-08
 - **原始问题**: `get_customer_profile`、`get_session_history`、`search_knowledge` 与 `propose_ticket` 未在默认运行时 Worker 注册接入；`agent_approval` 硬编码单一 `create_ticket` 操作；`RuntimeTicketCreateController` 将 `require_approval` 耦合到 `noticeTenant`；`Limits` 缺少单 Run Token 预算。
 - **当前源码证据**: `ai-service/ai/runtime/tools.py`、`profile_tools.py`、`knowledge_tools.py`、`approvals.py:13-16`、`ai_db_006_agent_approval.sql:30-33`、`RuntimeTicketCreateController.java:128`、`types.py:35-48`。
-- **修改方案**: 待 Phase 3 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 待定。
-- **测试结果**: 待运行。
-- **实际业务入口**: `CustomerAgentLoop` + `ToolExecutor` + Java `Runtime*Controller`。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **修改方案**: 将 Java `RuntimeTicketCreateController` 的 `requireApproval` 与 `noticeTenant` 解耦，改为独立配置属性 `supportflow.bot.runtime-ticket-require-approval`（默认 `true`）；在 `Limits` 新增可选 `max_total_tokens`（保持 `RunInput.hash(Limits())` 向后兼容），在 `ExecutionContext` 追踪累计 Token；在 `ChatProfile` 新增 `max_run_tokens` 并于 `RuntimeChatClient.complete` 强制执行 `RUN_TOKEN_BUDGET_EXCEEDED` 预算拦截；在 `ticket_worker.py` 注入 `runtime_max_run_tokens`。
+- **涉及文件**:
+  - `backend/supportflow-customer-service/src/main/java/io/supportflow/customer/controller/internal/RuntimeTicketCreateController.java`
+  - `backend/supportflow-customer-service/src/test/java/io/supportflow/customer/controller/internal/RuntimeTicketCreateApprovalPolicyTest.java`
+  - `ai-service/ai/config.py`
+  - `ai-service/ai/runtime/types.py`
+  - `ai-service/ai/runtime/worker.py`
+  - `ai-service/ai/runtime/models.py`
+  - `ai-service/ai/runtime/ticket_worker.py`
+  - `ai-service/tests/unit/test_runtime_tool_governance.py`
+- **数据库迁移**: 无新增迁移。
+- **测试结果**: `pytest tests/unit -q` -> `1328 passed, 6 skipped` (21.40s)；`mvn -B -f backend/pom.xml -pl supportflow-customer-service -am verify` -> `supportflow-common` 5/5、`supportflow-customer-service` 366 run / 0 fail / 201 skipped；`test-customer-rls.py --with-ai` -> 188 Java PG17 / 0 fail + 37 Python AI RLS (9.53s)。
+- **实际业务入口**: `CustomerAgentLoop` + `ToolExecutor` + `RuntimeChatClient.complete` + Java `RuntimeTicketCreateController`。
+- **剩余风险**: 高风险工具扩展审批仍受 `AgentActionPermit` 白名单约束，新增动作类型需同步扩展审批策略与后端控制器。
+- **Git Commit SHA**: `b8a7c2098baaed0975edfe8bd3d8b22b5123ccbb`
+- **完成状态**: `VERIFIED`
 
 ### WP-09：ContextEngine 与 Memory 正式集成
 - **任务编号**: WP-09
 - **原始问题**: `ContextEngine` 在 `ai-service/ai/` 与 `backend/` 中调用数为 0，且其 `DEFAULT_TOOL_ALLOWLISTS` 工具名与真实工具名不匹配；线上 `brain.py` 默认 `brain_context_max_bytes=0` 仅拼接最近 6 轮纯文本；`node_recall` 丢弃历史与槽位。
 - **当前源码证据**: `ai-service/ai/core/context_engine.py:67-134,879-1005`、`ai-service/ai/services/brain.py:397-438`、`ai-service/ai/agents/brain.py:214-233`。
-- **修改方案**: 待 Phase 3 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 无或待定。
-- **测试结果**: 待运行。
-- **实际业务入口**: Workflow / Agent Loop 模型请求构建器。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **修改方案**: 补全 `DEFAULT_TOOL_ALLOWLISTS` 与 `_PRESERVED_ID_KEYS` 以覆盖 7 个运行时工具与核心标识字段；将 `ContextEngine` 按 `Settings.context_engine_enabled` 灰度开关正式接入 `ai/services/brain.py`、`ai/agents/brain.py`（`node_recall` 透传 `history`/`slots`）、`ai/rag/graph.py`、`ai/services/rag.py`、`ai/runtime/agent_loop.py`（`CustomerAgentLoop` 与 `run_agent_plan`）及 `ai/runtime/ticket_worker.py`。
+- **涉及文件**:
+  - `ai-service/ai/config.py`
+  - `ai-service/ai/core/context_engine.py`
+  - `ai-service/ai/services/brain.py`
+  - `ai-service/ai/agents/brain.py`
+  - `ai-service/ai/rag/graph.py`
+  - `ai-service/ai/services/rag.py`
+  - `ai-service/ai/runtime/agent_loop.py`
+  - `ai-service/ai/runtime/ticket_worker.py`
+  - `ai-service/tests/unit/test_context_engine_integration.py`
+- **数据库迁移**: 无。
+- **测试结果**: `pytest tests/unit -q` -> `1333 passed, 6 skipped` (35.87s，含 `test_context_engine_integration.py`)。
+- **实际业务入口**: `ai/services/brain.py`、`ai/agents/brain.py`、`ai/rag/graph.py`、`ai/services/rag.py`、`CustomerAgentLoop`。
+- **剩余风险**: 默认 `context_engine_enabled=false` 维持历史上下文兼容；Phase 6/终验将在 Flag ON 模式下端到端检验上下文裁剪与记忆传递。
+- **Git Commit SHA**: `6c0a0271c413588ced689abebb1afa4ef6ea20c1`
+- **完成状态**: `VERIFIED`
 
 ### WP-10：Embedding 向量空间与知识版本治理
 - **任务编号**: WP-10

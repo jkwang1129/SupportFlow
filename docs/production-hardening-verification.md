@@ -68,7 +68,14 @@
   - **Level 3 真实跨服务联调**: `test-security-flow.py` → `FRESH DEFAULT`、`LEGACY UPGRADE`、`FRESH CLI INIT` 全过（含真实调度器用量落库上报鉴权与 `billing_usage_batch` 只追加限制校验）。
 
 ### Phase 3 — 统一 Workflow + Agent Loop 架构（WP-07 ~ WP-09）
-- *待实施后写入。*
+1. **WP-07 统一 Agent Host 与 IntentRouter（Commit `3f1fea7edfd02f3f6a5aa658636bc750a8c3352f`）**:
+   - Level 1 (`pytest tests/unit -q`, `ai-service/.venv/Scripts/python.exe`): `1324 passed, 6 skipped` in 21.09s（含 `tests/unit/test_unified_agent_host.py`，验证 `UnifiedAgentHost`、`TicketReplyHandler` `text`/`summary` 兼容、以及 `Settings.is_unified_host_tenant()` 与 `--unified-host` Worker 构建）。
+2. **WP-08 通用 Tool Calling、HITL 与 Token 预算（Commit `b8a7c2098baaed0975edfe8bd3d8b22b5123ccbb`）**:
+   - Level 1 (`pytest tests/unit -q`, `ai-service/.venv/Scripts/python.exe`): `1328 passed, 6 skipped` in 21.40s（含 `tests/unit/test_runtime_tool_governance.py`，验证 `Limits.max_total_tokens` 哈希兼容、`ExecutionContext` Token 累计与 `RUN_TOKEN_BUDGET_EXCEEDED` 熔断）。
+   - Level 1/2 (`mvn -B -f backend/pom.xml -pl supportflow-customer-service -am verify`): `supportflow-common` 5 run / 0 fail；`supportflow-customer-service` 366 run / 0 fail / 201 skipped（含 `RuntimeTicketCreateApprovalPolicyTest` 验证 `requireApproval` 与 `noticeTenant` 解耦）。
+   - Level 2 (`python scripts/ci/test-customer-rls.py --with-ai`): PostgreSQL 17 实库 `188` Java RLS 测试 0 失败 + `37` Python AI RLS 测试 0 失败（9.53s）。
+3. **WP-09 ContextEngine 与 Memory 正式集成（Commit `6c0a0271c413588ced689abebb1afa4ef6ea20c1`）**:
+   - Level 1 (`pytest tests/unit -q`, `ai-service/.venv/Scripts/python.exe`): `1333 passed, 6 skipped` in 35.87s（含 `tests/unit/test_context_engine_integration.py`，验证 7 工具 `DEFAULT_TOOL_ALLOWLISTS`、`_PRESERVED_ID_KEYS` 以及 `brain.py` / `rag` / `CustomerAgentLoop` 在 `context_engine_enabled` 下的真实调用链）。
 
 ### Phase 4 — RAG 与统一 Model Gateway（WP-10 ~ WP-12）
 - *待实施后写入。*
