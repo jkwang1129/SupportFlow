@@ -1,6 +1,7 @@
 package io.supportflow.realtime.ws;
 
 import io.supportflow.common.exception.BizException;
+import io.supportflow.common.logging.LogSanitizer;
 import io.supportflow.realtime.client.SessionApiClient;
 import io.supportflow.realtime.config.RealtimeProperties;
 import io.supportflow.realtime.dto.AgentLoadView;
@@ -74,12 +75,8 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
     /** 访客离线超过多少分钟自动结束会话（0 表示不自动结束） */
     private final long visitorOfflineCloseMinutes;
 
-    /** sessionNo → 访客离线时间；访客重连就移除，扫描到超时再结束会话 */
-    private final Map<String, OfflineVisitor> offlineVisitors = new ConcurrentHashMap<>();
-
-    /** 访客离线标记（租户 + 断开时刻） */
-    private record OfflineVisitor(String tenantCode, long offlineAt) {
-    }
+    /** (tenantCode, sessionNo) → 访客离线时间；访客重连就移除，扫描到超时再结束会话 */
+    private final Map<SessionKey, Long> offlineVisitors = new ConcurrentHashMap<>();
 
     public RealtimeWebSocketHandler(
             ConnectionRegistry registry,
@@ -104,8 +101,9 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         WebSocketSession socket = new ConcurrentWebSocketSessionDecorator(
                 rawSession, properties.getSendTimeLimitMs(), properties.getSendBufferSizeLimit());
         registry.bind(socket, principal);
-        log.info("长连接建立 userId={} identity={} tenant={} 当前连接数={}",
-                principal.id(), principal.identity(), principal.tenantCode(), registry.totalConnections());
+        log.info("长连接建立 userId={} identity={} tenant={} 租户连接数={}",
+                principal.id(), principal.identity(), principal.tenantCode(),
+                registry.tenantConnections(principal.tenantCode()));
 
         Map<String, Object> info = new LinkedHashMap<>();
         info.put("id", principal.id());
@@ -113,7 +111,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         info.put("identity", principal.identity().name());
         info.put("tenantCode", principal.tenantCode());
         info.put("sessionNo", principal.sessionNo());
-        info.put("online", registry.totalConnections());
+        info.put("online", registry.tenantConnections(principal.tenantCode()));
         if (!principal.isVisitor()) {
             // 坐席刚上线/重连：先给一份"哪些会话的客户此刻在线"的快照，列表状态点就不会猜错
             info.put("onlineSessions", registry.onlineVisitorSessions(principal.tenantCode()));
@@ -143,7 +141,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             }
             if (session != null) {
                 // 客户回来了：撤销离线标记，并让所有坐席把状态点切回"在线"
-                offlineVisitors.remove(session.sessionNo());
+                offlineVisitors.remove(new SessionKey(principal.tenantCode(), session.sessionNo()));
                 notifySessionChanged(principal.tenantCode(), session.sessionNo(), "VISITOR_ONLINE", true);
             }
         } else {
@@ -176,9 +174,8 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         try {
             inbound = objectMapper.readValue(textMessage.getPayload(), RealtimeMessage.class);
         } catch (Exception e) {
-            // 解析失败以前只回一句错误给客户端，服务端没留痕；这类问题多半是协议对不上
-            log.warn("长连接消息格式不正确 socketId={} payload={} error={}",
-                    rawSession.getId(), preview(textMessage.getPayload()), e.getMessage());
+            log.warn("长连接消息格式不正确 socketId={} payloadLength={} errorType={}",
+                    rawSession.getId(), textMessage.getPayloadLength(), e.getClass().getSimpleName());
             send(client.socket(), RealtimeMessage.error(40000, "消息格式不正确"));
             return;
         }
@@ -230,19 +227,11 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         // 访客的连接绑定在一条会话上，前端不发 sessionNo；坐席要显式指定会话
         String sessionNo = client.principal().isVisitor()
                 ? client.principal().sessionNo() : inbound.sessionNo();
-        log.info("收到上行消息 type={} identity={} userId={} session={} clientMsgNo={} 长度={} 内容={}",
-                type, client.principal().identity(), client.principal().id(), sessionNo,
-                inbound.clientMsgNo(), inbound.content() == null ? 0 : inbound.content().length(),
-                preview(inbound.content()));
-    }
-
-    /** 日志里的内容预览：换行压平，超长截断 */
-    private String preview(String content) {
-        if (content == null || content.isBlank()) {
-            return "-";
-        }
-        String flat = content.replaceAll("\\s+", " ").trim();
-        return flat.length() <= 60 ? flat : flat.substring(0, 60) + "…";
+        log.info("收到上行消息 type={} tenant={} identity={} userId={} session={} clientMsgNo={} 长度={} digest={}",
+                type, client.principal().tenantCode(), client.principal().identity(), client.principal().id(),
+                sessionNo, inbound.clientMsgNo(),
+                inbound.content() == null ? 0 : inbound.content().length(),
+                LogSanitizer.digestPrefix(inbound.content()));
     }
 
     @Override
@@ -251,16 +240,18 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         if (client == null) {
             return;
         }
-        log.info("长连接断开 userId={} identity={} code={} 当前连接数={}",
-                client.principal().id(), client.principal().identity(), status.getCode(), registry.totalConnections());
+        log.info("长连接断开 tenant={} userId={} identity={} code={} 租户连接数={}",
+                client.principal().tenantCode(), client.principal().id(),
+                client.principal().identity(), status.getCode(),
+                registry.tenantConnections(client.principal().tenantCode()));
         if (client.principal().isVisitor()) {
             String sessionNo = client.principal().sessionNo();
-            if (sessionNo != null) {
-                offlineVisitors.put(sessionNo, new OfflineVisitor(
-                        client.principal().tenantCode(), System.currentTimeMillis()));
-                broadcastPresence(sessionNo);
+            String tenantCode = client.principal().tenantCode();
+            if (sessionNo != null && tenantCode != null) {
+                offlineVisitors.put(new SessionKey(tenantCode, sessionNo), System.currentTimeMillis());
+                broadcastPresence(tenantCode, sessionNo);
                 // 客户走了：坐席端立刻标记离线，不用等刷新
-                notifySessionChanged(client.principal().tenantCode(), sessionNo, "VISITOR_OFFLINE", false);
+                notifySessionChanged(tenantCode, sessionNo, "VISITOR_OFFLINE", false);
             }
         } else {
             String tenantCode = client.principal().tenantCode();
@@ -317,7 +308,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         RealtimeMessage message = RealtimeMessage.withData("QA_ALERT", sessionNo, data);
         Set<String> sent = new HashSet<>();
         int delivered = 0;
-        for (String socketId : registry.subscribersOf(sessionNo)) {
+        for (String socketId : registry.subscribersOf(new SessionKey(tenantCode, sessionNo))) {
             ConnectionRegistry.Client client = registry.get(socketId);
             if (client == null || client.principal().isVisitor()) {
                 continue;
@@ -432,7 +423,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             notifySessionChanged(tenantCode, sessionNo, "SESSION_CLAIMED", null);
             log.info("同步会话已接入状态 tenant={} sessionNo={} agentId={}",
                     tenantCode, sessionNo, session.agentId() != null ? session.agentId() : agentId);
-            return registry.subscribersOf(sessionNo).size();
+            return registry.onlineCount(new SessionKey(tenantCode, sessionNo));
         } catch (Exception e) {
             log.warn("同步会话已接入状态失败 tenant={} sessionNo={} error={}",
                     tenantCode, sessionNo, e.getMessage());
@@ -451,14 +442,14 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
      * @return 实际送达的连接数
      */
     public int notifyTyping(String tenantCode, String sessionNo, String who, boolean typing) {
-        if (sessionNo == null || sessionNo.isBlank()) {
+        if (tenantCode == null || tenantCode.isBlank() || sessionNo == null || sessionNo.isBlank()) {
             return 0;
         }
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("sessionNo", sessionNo);
         payload.put("who", who == null || who.isBlank() ? "BOT" : who);
         payload.put("typing", typing);
-        int delivered = broadcast(sessionNo,
+        int delivered = broadcast(tenantCode, sessionNo,
                 RealtimeMessage.withData("TYPING", sessionNo, payload), null, false);
         log.debug("广播输入状态 tenant={} sessionNo={} who={} typing={} 送达连接数={}",
                 tenantCode, sessionNo, payload.get("who"), typing, delivered);
@@ -477,22 +468,30 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
      */
     public int notifyMessage(String tenantCode, String sessionNo, Map<String, Object> message,
                              boolean refreshAgents) {
-        if (sessionNo == null || sessionNo.isBlank() || message == null || message.isEmpty()) {
+        if (tenantCode == null || tenantCode.isBlank() || sessionNo == null || sessionNo.isBlank()
+                || message == null || message.isEmpty()) {
             return 0;
         }
-        int delivered = broadcast(sessionNo,
-                RealtimeMessage.withData("MESSAGE", sessionNo, message), null, false);
-        if (refreshAgents) {
+        boolean agentOnly = isAgentOnly(message.get("visibleTo"));
+        int delivered = broadcast(tenantCode, sessionNo,
+                RealtimeMessage.withData("MESSAGE", sessionNo, message), null, agentOnly);
+        if (refreshAgents && !agentOnly) {
             notifySessionChanged(tenantCode, sessionNo, "BOT_MESSAGE", null);
         }
-        log.info("广播机器人/系统消息 tenant={} sessionNo={} 送达连接数={} msgNo={}",
-                tenantCode, sessionNo, delivered, message.get("msgNo"));
+        log.info("广播机器人/系统消息 tenant={} sessionNo={} agentOnly={} 送达连接数={} msgNo={}",
+                tenantCode, sessionNo, agentOnly, delivered, message.get("msgNo"));
         return delivered;
     }
 
     public void notifyTicketNotice(String tenantCode, String sessionNo, MessageView message) {
+        if (tenantCode == null || tenantCode.isBlank() || sessionNo == null || sessionNo.isBlank() || message == null) {
+            return;
+        }
+        if (Integer.valueOf(VISIBLE_AGENT_ONLY).equals(message.visibleTo())) {
+            return;
+        }
         var frame = RealtimeMessage.withData("MESSAGE", sessionNo, message);
-        for (String socketId : registry.subscribersOf(sessionNo)) {
+        for (String socketId : registry.subscribersOf(new SessionKey(tenantCode, sessionNo))) {
             var client = registry.get(socketId);
             if (client != null && client.principal().isVisitor()
                     && tenantCode.equals(client.principal().tenantCode()) && sessionNo.equals(client.principal().sessionNo())) {
@@ -501,15 +500,22 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         }
     }
 
+    private static boolean isAgentOnly(Object visibleTo) {
+        if (visibleTo instanceof Number number) {
+            return number.intValue() == VISIBLE_AGENT_ONLY;
+        }
+        if (visibleTo instanceof String text) {
+            return String.valueOf(VISIBLE_AGENT_ONLY).equals(text.trim());
+        }
+        return false;
+    }
+
     /**
      * 访客离线超时自动结束会话。
      *
      * <p>客户关掉页面就不再有连接，会话如果一直挂着，坐席的待接待列表会越来越脏。
      * 这里每 30 秒扫一次离线标记：超过阈值且期间没有重连，就自动结束会话
      * （流转记录的操作人是系统，结束原因写清楚），并广播给坐席。</p>
-     *
-     * <p>单实例内存实现，够跑通单机；多实例部署要先把离线标记挪到 Redis，
-     * 否则"访客连在 A 实例、扫描在 B 实例"会漏判。</p>
      */
     @Scheduled(fixedDelay = OFFLINE_SWEEP_MILLIS)
     public void closeOfflineSessions() {
@@ -517,35 +523,37 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             return;
         }
         long deadline = System.currentTimeMillis() - visitorOfflineCloseMinutes * 60_000L;
-        for (Map.Entry<String, OfflineVisitor> entry : offlineVisitors.entrySet()) {
-            String sessionNo = entry.getKey();
-            OfflineVisitor mark = entry.getValue();
-            if (mark.offlineAt() > deadline) {
+        for (Map.Entry<SessionKey, Long> entry : offlineVisitors.entrySet()) {
+            SessionKey key = entry.getKey();
+            Long offlineAt = entry.getValue();
+            if (offlineAt == null || offlineAt > deadline) {
                 continue;
             }
             // 先摘掉标记再处理：重连（remove）与超时结束（remove）只会有一方成功
-            if (!offlineVisitors.remove(sessionNo, mark)) {
+            if (!offlineVisitors.remove(key, offlineAt)) {
                 continue;
             }
+            String tenantCode = key.tenantCode();
+            String sessionNo = key.sessionNo();
             // 兜底再确认一次：扫描前一刻客户又回来了就不结束
-            if (registry.onlineVisitorSessions(mark.tenantCode()).contains(sessionNo)) {
+            if (registry.onlineVisitorSessions(tenantCode).contains(sessionNo)) {
                 continue;
             }
             try {
-                SessionInfo session = sessionApi.requireSession(mark.tenantCode(), sessionNo);
+                SessionInfo session = sessionApi.requireSession(tenantCode, sessionNo);
                 if (session.closed()) {
                     continue;
                 }
-                SessionInfo closed = sessionApi.close(mark.tenantCode(), sessionNo, SYSTEM_OPERATOR_ID,
+                SessionInfo closed = sessionApi.close(tenantCode, sessionNo, SYSTEM_OPERATOR_ID,
                         "客户已离线超过 " + visitorOfflineCloseMinutes + " 分钟，系统自动结束会话");
-                broadcastSession(mark.tenantCode(), sessionNo, closed);
-                notifySessionChanged(mark.tenantCode(), sessionNo, "SESSION_CLOSED_BY_TIMEOUT", null);
-                broadcastAgents(mark.tenantCode());
+                broadcastSession(tenantCode, sessionNo, closed);
+                notifySessionChanged(tenantCode, sessionNo, "SESSION_CLOSED_BY_TIMEOUT", null);
+                broadcastAgents(tenantCode);
                 log.info("访客离线超时，会话已自动结束 tenant={} sessionNo={} 离线时长={} 分钟",
-                        mark.tenantCode(), sessionNo, visitorOfflineCloseMinutes);
+                        tenantCode, sessionNo, visitorOfflineCloseMinutes);
             } catch (Exception e) {
                 log.warn("访客离线超时自动结束会话失败 tenant={} sessionNo={} error={}",
-                        mark.tenantCode(), sessionNo, e.getMessage());
+                        tenantCode, sessionNo, e.getMessage());
             }
         }
     }
@@ -570,6 +578,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         RealtimePrincipal principal = client.principal();
         String sessionNo = resolveSessionNo(principal, requestedSessionNo);
 
+        SessionKey key = new SessionKey(principal.tenantCode(), sessionNo);
         SessionInfo session = sessionApi.requireSession(principal.tenantCode(), sessionNo);
         if (session.closed()) {
             if (principal.isVisitor()) {
@@ -577,16 +586,13 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
                 send(socket, RealtimeMessage.error(40301, "会话已结束"));
                 return session;
             }
-            // 坐席侧：已结束的会话改成只读查看（"全部会话"里点开就是这种），
-            // 直接回 JOINED 带上历史，前端能正常渲染，也不会再弹"会话已结束"的提示；
-            // 想发消息会被 customer-service 的落库校验挡下来（会话已结束，无法继续发送消息）
-            registry.subscribe(socket.getId(), sessionNo);
+            registry.subscribe(socket.getId(), key);
             sendJoined(socket, principal, session);
             return session;
         }
-        registry.subscribe(socket.getId(), sessionNo);
+        registry.subscribe(socket.getId(), key);
         sendJoined(socket, principal, session);
-        broadcastPresence(sessionNo);
+        broadcastPresence(principal.tenantCode(), sessionNo);
         return session;
     }
 
@@ -595,13 +601,14 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
      */
     private void sendJoined(WebSocketSession socket, RealtimePrincipal principal, SessionInfo session) {
         String sessionNo = session.sessionNo();
+        SessionKey key = new SessionKey(principal.tenantCode(), sessionNo);
         List<MessageView> messages = sessionApi.history(
                 principal.tenantCode(), sessionNo, null, JOIN_HISTORY_LIMIT, !principal.isVisitor());
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("session", session);
         payload.put("messages", messages);
-        payload.put("online", registry.onlineCount(sessionNo));
-        payload.put("agents", registry.agentIdsInSession(sessionNo));
+        payload.put("online", registry.onlineCount(key));
+        payload.put("agents", registry.agentIdsInSession(key));
         // 告诉前端"还有没有更早的消息"，工作台的「更早消息」按钮据此置灰
         payload.put("hasMore", messages.size() >= JOIN_HISTORY_LIMIT);
         // 会话当前最大序号：客户端拿本地最大序号一比，就知道断线期间有没有漏消息
@@ -648,19 +655,21 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
                 visibleTo,
                 inbound.clientMsgNo()
         );
+        boolean persistedAgentOnly = Integer.valueOf(VISIBLE_AGENT_ONLY).equals(saved.visibleTo());
+        if (principal.isVisitor() && persistedAgentOnly) {
+            throw new BizException(40301, "无权访问内部备注");
+        }
 
         send(client.socket(), new RealtimeMessage("ACK", sessionNo, inbound.clientMsgNo(), null, null, null,
                 null, null, saved, System.currentTimeMillis(), null, null));
-        int delivered = broadcast(sessionNo,
+        int delivered = broadcast(principal.tenantCode(), sessionNo,
                 new RealtimeMessage("MESSAGE", sessionNo, null, null, null, null, null, null,
                         saved, System.currentTimeMillis(), null, null),
                 client.socket().getId(),
-                visibleTo == VISIBLE_AGENT_ONLY);
-        // 一条消息走完"落库 → 回执 → 广播"三个动作，结果写一行：
-        // 送达连接数为 0 就说明对端没在线（客户发了、但坐席那边没连上），这是常见的一种"没收到"
-        log.info("消息已落库并广播 session={} msgNo={} seq={} senderType={} 内部备注={} 送达连接数={} clientMsgNo={}",
-                sessionNo, saved.msgNo(), saved.seq(), senderType,
-                visibleTo == VISIBLE_AGENT_ONLY, delivered, saved.clientMsgNo());
+                persistedAgentOnly);
+        log.info("消息已落库并广播 tenant={} session={} msgNo={} seq={} senderType={} 内部备注={} 送达连接数={} clientMsgNo={}",
+                principal.tenantCode(), sessionNo, saved.msgNo(), saved.seq(), senderType,
+                persistedAgentOnly, delivered, saved.clientMsgNo());
 
         // 访客说话：提醒租户内所有坐席刷新列表（最后一条消息、排队会话都会变）
         if (principal.isVisitor()) {
@@ -705,7 +714,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         RealtimePrincipal principal = requireAgent(client);
         String sessionNo = resolveSessionNo(principal, inbound.sessionNo());
         SessionInfo session = sessionApi.claim(principal.tenantCode(), sessionNo, principal.id());
-        registry.subscribe(client.socket().getId(), sessionNo);
+        registry.subscribe(client.socket().getId(), new SessionKey(principal.tenantCode(), sessionNo));
         broadcastSession(principal.tenantCode(), sessionNo, session);
         // "人工客服已接入"这类系统提示要立刻出现在双方的对话窗口里，不能等刷新
         broadcastLatestMessage(principal.tenantCode(), sessionNo);
@@ -772,7 +781,10 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
                 return;
             }
             MessageView message = latest.get(latest.size() - 1);
-            broadcast(sessionNo,
+            if (Integer.valueOf(VISIBLE_AGENT_ONLY).equals(message.visibleTo())) {
+                return;
+            }
+            broadcast(tenantCode, sessionNo,
                     new RealtimeMessage("MESSAGE", sessionNo, null, null, null, null, null, null,
                             message, System.currentTimeMillis(), null, null),
                     null,
@@ -803,11 +815,12 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         return requested;
     }
 
-    private void broadcastPresence(String sessionNo) {
+    private void broadcastPresence(String tenantCode, String sessionNo) {
+        SessionKey key = new SessionKey(tenantCode, sessionNo);
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("online", registry.onlineCount(sessionNo));
-        payload.put("agents", registry.agentIdsInSession(sessionNo));
-        broadcast(sessionNo, RealtimeMessage.withData("PRESENCE", sessionNo, payload), null, false);
+        payload.put("online", registry.onlineCount(key));
+        payload.put("agents", registry.agentIdsInSession(key));
+        broadcast(tenantCode, sessionNo, RealtimeMessage.withData("PRESENCE", sessionNo, payload), null, false);
     }
 
     /**
@@ -815,11 +828,16 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
      * 租户内其它在线坐席也收一份，保证左侧列表和不属于自己但已流转的会话同步。
      */
     private void broadcastSession(String tenantCode, String sessionNo, SessionInfo session) {
+        if (tenantCode == null || tenantCode.isBlank() || sessionNo == null || sessionNo.isBlank()) {
+            return;
+        }
         Set<String> delivered = new LinkedHashSet<>();
         RealtimeMessage message = RealtimeMessage.withData("SESSION", sessionNo, session);
-        for (String socketId : registry.subscribersOf(sessionNo)) {
+        for (String socketId : registry.subscribersOf(new SessionKey(tenantCode, sessionNo))) {
             ConnectionRegistry.Client client = registry.get(socketId);
-            if (client != null && delivered.add(socketId)) {
+            if (client != null
+                    && tenantCode.equals(client.principal().tenantCode())
+                    && delivered.add(socketId)) {
                 send(client.socket(), message);
             }
         }
@@ -881,9 +899,13 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
     }
 
     /** @return 实际送达的连接数（调用方大多不关心，机器人回复的推送会记进日志） */
-    private int broadcast(String sessionNo, RealtimeMessage message, String excludeSocketId, boolean agentOnly) {
+    private int broadcast(String tenantCode, String sessionNo, RealtimeMessage message,
+                          String excludeSocketId, boolean agentOnly) {
+        if (tenantCode == null || tenantCode.isBlank() || sessionNo == null || sessionNo.isBlank()) {
+            return 0;
+        }
         int delivered = 0;
-        for (String socketId : registry.subscribersOf(sessionNo)) {
+        for (String socketId : registry.subscribersOf(new SessionKey(tenantCode, sessionNo))) {
             if (socketId.equals(excludeSocketId)) {
                 continue;
             }
@@ -891,7 +913,14 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             if (client == null) {
                 continue;
             }
-            if (agentOnly && client.principal().isVisitor()) {
+            RealtimePrincipal principal = client.principal();
+            if (!tenantCode.equals(principal.tenantCode())) {
+                continue;
+            }
+            if (principal.isVisitor() && !sessionNo.equals(principal.sessionNo())) {
+                continue;
+            }
+            if (agentOnly && principal.isVisitor()) {
                 continue;
             }
             send(client.socket(), message);

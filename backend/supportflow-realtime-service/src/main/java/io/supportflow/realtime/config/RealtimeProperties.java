@@ -26,4 +26,12 @@ public class RealtimeProperties {
 
     /** 单次发送超时（毫秒） */
     private int sendTimeLimitMs = 10000;
+
+    /** 允许建立 WebSocket 握手的 Origin 模式 */
+    private String[] allowedOriginPatterns = new String[]{
+            "http://localhost:*",
+            "http://127.0.0.1:*",
+            "https://localhost:*",
+            "https://127.0.0.1:*"
+    };
 }

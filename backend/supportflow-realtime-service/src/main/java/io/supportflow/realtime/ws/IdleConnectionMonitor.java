@@ -19,10 +19,16 @@ public class IdleConnectionMonitor {
 
     private final ConnectionRegistry registry;
     private final RealtimeProperties properties;
+    private final RealtimeWebSocketHandler handler;
 
-    public IdleConnectionMonitor(ConnectionRegistry registry, RealtimeProperties properties) {
+    public IdleConnectionMonitor(
+            ConnectionRegistry registry,
+            RealtimeProperties properties,
+            RealtimeWebSocketHandler handler
+    ) {
         this.registry = registry;
         this.properties = properties;
+        this.handler = handler;
     }
 
     @Scheduled(fixedDelay = 30000L, initialDelay = 30000L)
@@ -33,13 +39,22 @@ public class IdleConnectionMonitor {
         }
         idle.forEach((socketId, client) -> {
             try {
-                client.socket().close(CloseStatus.SESSION_NOT_RELIABLE);
+                if (client.socket().isOpen()) {
+                    client.socket().close(CloseStatus.SESSION_NOT_RELIABLE);
+                }
             } catch (Exception e) {
                 log.debug("关闭空闲连接失败 socketId={} error={}", socketId, e.getMessage());
+            } finally {
+                // Ensure offline visitor tracking & unbind run even if close() did not trigger afterConnectionClosed.
+                if (registry.get(socketId) != null) {
+                    handler.afterConnectionClosed(client.socket(), CloseStatus.SESSION_NOT_RELIABLE);
+                }
             }
-            registry.unbind(socketId);
-            log.info("心跳超时断开连接 userId={} identity={} 当前连接数={}",
-                    client.principal().id(), client.principal().identity(), registry.totalConnections());
+            log.info("心跳超时断开连接 tenant={} userId={} identity={} 租户连接数={}",
+                    client.principal().tenantCode(),
+                    client.principal().id(),
+                    client.principal().identity(),
+                    registry.tenantConnections(client.principal().tenantCode()));
         });
     }
 }

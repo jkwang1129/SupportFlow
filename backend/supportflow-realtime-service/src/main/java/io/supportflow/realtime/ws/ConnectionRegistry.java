@@ -1,5 +1,6 @@
 package io.supportflow.realtime.ws;
 
+import io.supportflow.common.exception.BizException;
 import io.supportflow.realtime.security.RealtimePrincipal;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.WebSocketSession;
@@ -13,10 +14,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 连接注册表：谁在线、连在哪个会话上。
- *
- * <p>单机内存实现，够跑通单实例；多实例部署时把这份映射换到 Redis
- * （按 sessionNo 记路由，推送时定位到具体实例）即可水平扩容。</p>
+ * 连接注册表：谁在线、连在哪个租户会话上。
  */
 @Component
 public class ConnectionRegistry {
@@ -26,8 +24,8 @@ public class ConnectionRegistry {
         private final WebSocketSession socket;
         private final RealtimePrincipal principal;
         private volatile long lastActiveAt = System.currentTimeMillis();
-        private volatile long windowStart = System.currentTimeMillis();
-        private volatile int windowCount = 0;
+        private long windowStart = System.currentTimeMillis();
+        private int windowCount = 0;
 
         Client(WebSocketSession socket, RealtimePrincipal principal) {
             this.socket = socket;
@@ -53,7 +51,7 @@ public class ConnectionRegistry {
         /**
          * 单连接限流：每秒最多 maxPerSecond 条上行消息。
          */
-        public boolean allow(int maxPerSecond) {
+        public synchronized boolean allow(int maxPerSecond) {
             long now = System.currentTimeMillis();
             if (now - windowStart >= 1000) {
                 windowStart = now;
@@ -65,7 +63,7 @@ public class ConnectionRegistry {
     }
 
     private final Map<String, Client> clients = new ConcurrentHashMap<>();
-    private final Map<String, Set<String>> sessionSubscribers = new ConcurrentHashMap<>();
+    private final Map<SessionKey, Set<String>> sessionSubscribers = new ConcurrentHashMap<>();
 
     public void bind(WebSocketSession socket, RealtimePrincipal principal) {
         clients.put(socket.getId(), new Client(socket, principal));
@@ -77,24 +75,48 @@ public class ConnectionRegistry {
 
     public Client unbind(String socketId) {
         Client client = clients.remove(socketId);
-        for (Set<String> ids : sessionSubscribers.values()) {
-            ids.remove(socketId);
+        for (Map.Entry<SessionKey, Set<String>> entry : sessionSubscribers.entrySet()) {
+            Set<String> ids = entry.getValue();
+            if (ids.remove(socketId) && ids.isEmpty()) {
+                sessionSubscribers.computeIfPresent(entry.getKey(), (ignored, current) -> current.isEmpty() ? null : current);
+            }
         }
         return client;
     }
 
-    /** 订阅某个会话（坐席可同时订阅多个，访客只订阅自己那一个）。 */
-    public void subscribe(String socketId, String sessionNo) {
-        sessionSubscribers.computeIfAbsent(sessionNo, key -> ConcurrentHashMap.newKeySet()).add(socketId);
+    /** 订阅某个租户下的会话（严格校验连接主体所属租户与访客会话归属）。 */
+    public void subscribe(String socketId, SessionKey key) {
+        Client client = clients.get(socketId);
+        if (client == null) {
+            return;
+        }
+        RealtimePrincipal principal = client.principal();
+        if (!key.tenantCode().equals(principal.tenantCode())) {
+            throw new BizException(40301, "无权订阅其他租户会话");
+        }
+        if (principal.isVisitor() && !key.sessionNo().equals(principal.sessionNo())) {
+            throw new BizException(40301, "无权订阅该会话");
+        }
+        sessionSubscribers.computeIfAbsent(key, ignored -> ConcurrentHashMap.newKeySet()).add(socketId);
     }
 
-    public Set<String> subscribersOf(String sessionNo) {
-        return sessionSubscribers.getOrDefault(sessionNo, Set.of());
+    public Set<String> subscribersOf(SessionKey key) {
+        if (key == null) {
+            return Set.of();
+        }
+        return sessionSubscribers.getOrDefault(key, Set.of());
     }
 
-    /** 该会话当前在线的连接数（含访客与坐席）。 */
-    public int onlineCount(String sessionNo) {
-        return subscribersOf(sessionNo).size();
+    /** 该租户会话当前在线的连接数（含访客与坐席）。 */
+    public int onlineCount(SessionKey key) {
+        int count = 0;
+        for (String socketId : subscribersOf(key)) {
+            Client client = clients.get(socketId);
+            if (client != null && key.tenantCode().equals(client.principal().tenantCode())) {
+                count++;
+            }
+        }
+        return count;
     }
 
     /**
@@ -113,6 +135,19 @@ public class ConnectionRegistry {
 
     public int totalConnections() {
         return clients.size();
+    }
+
+    public int tenantConnections(String tenantCode) {
+        if (tenantCode == null || tenantCode.isBlank()) {
+            return 0;
+        }
+        int count = 0;
+        for (Client client : clients.values()) {
+            if (tenantCode.equals(client.principal().tenantCode())) {
+                count++;
+            }
+        }
+        return count;
     }
 
     /**
@@ -143,9 +178,6 @@ public class ConnectionRegistry {
 
     /**
      * 该租户当前在线的访客会话号。
-     *
-     * <p>坐席上线时拿它做一次快照，工作台左侧列表的"客户在线/已离线"状态点
-     * 从第一帧就是准的，不用等下一次上下线事件。</p>
      */
     public Set<String> onlineVisitorSessions(String tenantCode) {
         Set<String> sessions = new LinkedHashSet<>();
@@ -161,13 +193,15 @@ public class ConnectionRegistry {
     }
 
     /**
-     * 正在某个会话里的坐席（一个会话可以被多个坐席同时看着：主接 + 协助）。
+     * 正在某个租户会话里的坐席（一个会话可以被多个坐席同时看着：主接 + 协助）。
      */
-    public Set<Long> agentIdsInSession(String sessionNo) {
+    public Set<Long> agentIdsInSession(SessionKey key) {
         Set<Long> ids = new LinkedHashSet<>();
-        for (String socketId : subscribersOf(sessionNo)) {
+        for (String socketId : subscribersOf(key)) {
             Client client = clients.get(socketId);
-            if (client != null && client.principal().identity() == RealtimePrincipal.Identity.AGENT) {
+            if (client != null
+                    && key.tenantCode().equals(client.principal().tenantCode())
+                    && client.principal().identity() == RealtimePrincipal.Identity.AGENT) {
                 ids.add(client.principal().id());
             }
         }

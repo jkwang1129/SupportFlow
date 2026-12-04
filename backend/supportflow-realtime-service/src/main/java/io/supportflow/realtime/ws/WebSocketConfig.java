@@ -31,7 +31,6 @@ public class WebSocketConfig implements WebSocketConfigurer {
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
         registry.addHandler(handler, properties.getPath())
                 .addInterceptors(authInterceptor)
-                // 访客来自企业自己的网站/小程序，域名不可枚举，这里放开跨域；生产建议按渠道域名白名单收紧
-                .setAllowedOriginPatterns("*");
+                .setAllowedOriginPatterns(properties.getAllowedOriginPatterns());
     }
 }
