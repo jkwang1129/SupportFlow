@@ -84,6 +84,19 @@ jobs:
         run: python scripts/benchmarks/fault_recovery_suite.py --output .local/verification/fault-recovery-50.json
       - name: Run 200-case Golden Dataset evaluation & 100% trace coverage audit
         run: python scripts/benchmarks/golden_eval_runner.py --output .local/verification/golden-200-offline.json
+      - name: Run balanced 40-case LLM-as-a-Judge calibration gate
+        run: python scripts/benchmarks/llm_judge_calibration.py --output .local/verification/judge-calibration-40-v2.json
+      - name: Run 50-case PG17 fault recovery suite
+        run: python scripts/benchmarks/fault_recovery_suite.py --postgres --output .local/verification/fault-recovery-50-pg17.json
+      - name: Verify security hygiene, image pinning, and migration manifest registration
+        run: python scripts/ci/check_security_hygiene.py
+      - name: Verify N-1 application rollback compatibility against latest PG17 schema
+        run: python scripts/verify/test-migration-rollback-compat.py
+      - name: Validate Compose configuration and AI container build
+        run: |
+          docker compose -f compose.yaml --env-file .env.example config -q
+          docker compose -f compose.production.yaml --env-file .env.example config -q
+          docker build -t supportflow-ai:ci ./ai-service
       - name: Verify evaluation gate negative cases
         run: python -m unittest discover -s scripts/tests -p 'test_*.py' -v
       - name: Verify fresh and legacy runtime database privileges
