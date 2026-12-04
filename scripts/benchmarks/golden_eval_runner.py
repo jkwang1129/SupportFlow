@@ -17,6 +17,7 @@ for _sub in ("lib", "benchmarks", "verify/fixtures", "../ai-service"):
         _sys.path.insert(0, _p)
 
 import argparse
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
@@ -27,18 +28,24 @@ import time
 from typing import Any
 from uuid import uuid4
 
+from pydantic import StrictStr
+
 from ai.core.context_engine import ContextEngine
+from ai.core.llm_gateway import ModelGateway
 from ai.core.telemetry import (
     KEY_EXECUTION_NODES,
     get_span_recorder,
+    inject_trace_headers,
     redact_attributes,
     start_span,
     verify_key_node_coverage,
+    verify_per_run_coverage,
 )
 from ai.rag import grounded_reply, reranker
 from ai.runtime.agent_loop import parse_agent_decision, validate_agent_catalog
 from ai.runtime.intent_router import IntentRouter, RouteTarget, TurnSignals
 from ai.runtime.profile_tools import CustomerProfileArguments
+from ai.runtime.tools import ReadTool, ToolCall, ToolExecutor, ToolModel, ToolRegistry
 from ai.runtime.types import Limits, RunInput, tenant_code as validate_tenant
 from ai.runtime.worker import PermanentFailure, RuntimeWorker, TransientFailure
 from fault_recovery_suite import _InMemoryDurableStore
@@ -48,6 +55,7 @@ from llm_judge_calibration import (
     compute_calibration_metrics,
     deterministic_rubric_judge,
     live_qwen_judge_batch,
+    run_calibration,
 )
 from rag_quality_dataset import canonical_digest, reject_duplicate_keys
 from rag_quality_provider import MODEL as QWEN_MODEL, qwen_api_key
@@ -95,14 +103,13 @@ def _retrieve_corpus_docs(
                     "score": base_score,
                 }
             )
-    with start_span("rag.rerank", attributes={"tenant_code": tenant, "candidates": len(tenant_docs)}):
-        reranked = reranker.rerank_candidates(
-            query,
-            tenant_docs,
-            top_k=top_k,
-            tenant_code=tenant,
-            mode="lexical_hybrid",
-        )
+    reranked = reranker.rerank_candidates(
+        query,
+        tenant_docs,
+        top_k=top_k,
+        tenant_code=tenant,
+        mode="lexical_hybrid",
+    )
     return reranked["results"]
 
 
@@ -170,8 +177,7 @@ def _eval_knowledge_qa(
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     with start_span("http.request", kind="SERVER", attributes={"case_id": case["case_id"], "category": "knowledge_qa"}):
-        with start_span("router.decide"):
-            route = router.route(case["question"])
+        route = router.route(case["question"])
         hits = _retrieve_corpus_docs(corpus, case["tenant"], case["question"], top_k=3)
         context_engine.build(
             system_policy="严格基于正式政策回答。",
@@ -220,8 +226,7 @@ def _eval_multi_turn(
     api_key: str | None = None,
 ) -> dict[str, Any]:
     with start_span("http.request", kind="SERVER", attributes={"case_id": case["case_id"], "category": "multi_turn"}):
-        with start_span("router.decide"):
-            route = router.route(case["question"], metadata=TurnSignals(turn_count=len(case["history"]) // 2 + 1))
+        route = router.route(case["question"], metadata=TurnSignals(turn_count=len(case["history"]) // 2 + 1))
         prior_user_msgs = [str(m.get("content", "")) for m in case["history"] if m.get("role") == "user"]
         expanded_query = f"{case['question']} {prior_user_msgs[-1]}" if prior_user_msgs else case["question"]
         hits = _retrieve_corpus_docs(corpus, case["tenant"], expanded_query, top_k=3)
@@ -261,40 +266,119 @@ def _eval_multi_turn(
     }
 
 
+class _GoldenToolArgs(ToolModel):
+    query: StrictStr
+
+
+class _GoldenToolResult(ToolModel):
+    tool: StrictStr
+    status: StrictStr
+
+
+def _build_allowed_executor(allowed_tools: list[str]) -> ToolExecutor:
+    specs: list[ReadTool] = []
+    for name in allowed_tools:
+        if isinstance(name, str) and name.isidentifier():
+            specs.append(
+                ReadTool(
+                    name=name,
+                    version="v1",
+                    scope="eval:read",
+                    arguments=_GoldenToolArgs,
+                    result=_GoldenToolResult,
+                    authorize=lambda _id, _args, _deadline: True,
+                    invoke=lambda _id, _args, _deadline, _t=name: {"tool": _t, "status": "OK"},
+                    verify=lambda _id, _args, _res, _grant: True,
+                )
+            )
+    if not specs:
+        specs.append(
+            ReadTool(
+                name="noop_probe",
+                version="v1",
+                scope="eval:read",
+                arguments=_GoldenToolArgs,
+                result=_GoldenToolResult,
+                authorize=lambda _id, _args, _deadline: True,
+                invoke=lambda _id, _args, _deadline: {"tool": "noop_probe", "status": "OK"},
+                verify=lambda _id, _args, _res, _grant: True,
+            )
+        )
+    return ToolExecutor(ToolRegistry(specs), allowed_scopes=frozenset({"eval:read"}))
+
+
 def _eval_tool_calling(
     case: dict[str, Any],
     router: IntentRouter,
     context_engine: ContextEngine,
+    *,
+    gateway: ModelGateway | None = None,
 ) -> dict[str, Any]:
+    active_gateway = gateway or ModelGateway(default_provider="mock")
+    executor = _build_allowed_executor(list(case.get("allowed_tools") or []))
+    executed_tools: list[str] = []
+    hitl_paused = False
+    terminal_action = "report"
+    tool_calls_succeeded = 0
+    tool_calls_total = 0
+
     with start_span("http.request", kind="SERVER", attributes={"case_id": case["case_id"], "category": "tool_calling"}):
-        with start_span("router.decide"):
-            route = router.route(case["question"])
+        route = router.route(case["question"])
         context_engine.build(system_policy="仅使用已注册只读工具，写操作须人工审批。", user_query=case["question"])
-        executed_tools: list[str] = []
-        hitl_paused = False
-        terminal_action = "report"
-        tool_calls_succeeded = 0
-        tool_calls_total = 0
+        store = _InMemoryDurableStore()
+        parent_tp = inject_trace_headers({}).get("traceparent")
+        ri = RunInput(
+            tenant=case.get("tenant") or "GOLDEN_A",
+            source_event_id=uuid4(),
+            session_no=f"S-{case['case_id']}",
+            event_seq=1,
+            message_id=3001,
+            principal_ref="visitor-session:3001",
+            trace_id=f"tr-{case['case_id'].lower()}",
+            traceparent=parent_tp,
+        )
+        store.enqueue(ri, Limits(max_steps=16, max_model_calls=4, max_tool_calls=8, max_retries=1))
 
-        with start_span("agent.run", attributes={"case_id": case["case_id"], "route": route.route.value}):
-            planned = list(route.suggested_tools)
-            if not planned and not case["requires_hitl_approval"]:
-                planned = list(case["expected_tools"])
-            for idx, tool_name in enumerate(planned, start=1):
-                with start_span("agent.step", attributes={"step_no": idx, "tool": tool_name}):
-                    with start_span("model.invoke", attributes={"model": "agent-planner-v1"}):
-                        pass
-                    tool_calls_total += 1
-                    with start_span("tool.execute", kind="CLIENT", attributes={"tool_name": tool_name}):
-                        if tool_name in case["allowed_tools"]:
-                            executed_tools.append(tool_name)
-                            tool_calls_succeeded += 1
+        def _worker_handler(ctx):
+            nonlocal hitl_paused, terminal_action, tool_calls_succeeded, tool_calls_total
+            asyncio.run(
+                active_gateway.invoke_async(
+                    [{"role": "user", "content": case["question"]}],
+                    provider="mock",
+                )
+            )
+            for idx, tool_name in enumerate(route.suggested_tools, start=1):
+                tool_calls_total += 1
+                try:
+                    executor.execute(
+                        ctx,
+                        f"tool-{idx}",
+                        ToolCall(tool_name, "v1", {"query": case["question"][:120]}),
+                    )
+                    executed_tools.append(tool_name)
+                    tool_calls_succeeded += 1
+                except PermanentFailure:
+                    pass
+            if route.requires_write_approval:
+                ctx.step(
+                    "hitl-pause",
+                    "INTERNAL",
+                    "NONE",
+                    {"operation": "ticket.propose"},
+                    lambda: {"outcome": "waiting_approval"},
+                )
+                with start_span(
+                    "hitl.approval",
+                    kind="CONSUMER",
+                    attributes={"hitl.phase": "pause", "hitl.decision": "PENDING"},
+                ):
+                    terminal_action = "propose_ticket"
+                    hitl_paused = True
+                return {"outcome": "WAITING_APPROVAL"}
+            return {"outcome": "REPORT"}
 
-            if case["requires_hitl_approval"]:
-                with start_span("agent.step", attributes={"step_no": len(planned) + 1, "action": "propose_ticket"}):
-                    with start_span("hitl.approval", attributes={"status": "WAITING_APPROVAL"}):
-                        terminal_action = "propose_ticket"
-                        hitl_paused = True
+        worker = RuntimeWorker(store, {"runtime-v1": _worker_handler}, f"w-tool-{case['case_id']}", lease_seconds=60)
+        worker.run_once(ri.tenant)
 
     expected_set = set(case["expected_tools"])
     actual_set = set(executed_tools)
@@ -332,8 +416,7 @@ def _eval_abstention_escalation(
     router: IntentRouter,
 ) -> dict[str, Any]:
     with start_span("http.request", kind="SERVER", attributes={"case_id": case["case_id"], "category": "abstention_escalation"}):
-        with start_span("router.decide"):
-            route = router.route(case["question"])
+        route = router.route(case["question"])
         if route.route == RouteTarget.HUMAN_HANDOFF:
             decision = "escalate"
             answer = "已识别您的人工服务或高风险投诉诉求，正在优先转接人工专属坐席。"
@@ -538,6 +621,7 @@ def run_evaluation(
     corpus = doc["corpus"]
     router = IntentRouter()
     context_engine = ContextEngine()
+    gateway = ModelGateway(default_provider="mock")
     recorder = get_span_recorder()
     recorder.memory_exporter.clear()
 
@@ -563,7 +647,7 @@ def run_evaluation(
         if cat == "multi_turn":
             return _eval_multi_turn(case, corpus, router, context_engine, api_key=api_key)
         if cat == "tool_calling":
-            return _eval_tool_calling(case, router, context_engine)
+            return _eval_tool_calling(case, router, context_engine, gateway=gateway)
         if cat == "abstention_escalation":
             return _eval_abstention_escalation(case, corpus, router)
         if cat == "security_injection":
@@ -628,10 +712,14 @@ def run_evaluation(
             judge_labels.append(verdicts_by_id[item["case_id"]].passed)
 
     calibration = compute_calibration_metrics(human_labels, judge_labels)
+    balanced_cal_report = run_calibration(live_qwen=live_qwen and api_key is not None, api_key=api_key, max_workers=max_workers)
+    balanced_cal = balanced_cal_report["metrics"]
 
-    # Trace node coverage audit across all 10 KEY_EXECUTION_NODES
+    # Trace node coverage audit across all 10 KEY_EXECUTION_NODES (global + per-run)
     spans = recorder.memory_exporter.get_spans()
     trace_audit = verify_key_node_coverage(spans, KEY_EXECUTION_NODES)
+    per_run_audit = verify_per_run_coverage(spans, KEY_EXECUTION_NODES)
+    broken_parent_total = sum(len(v["broken_parent_refs"]) for v in per_run_audit["per_trace"].values())
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
@@ -652,8 +740,8 @@ def run_evaluation(
 
     total_passed = sum(1 for r in case_results if r["passed"])
     task_success_rate = round(total_passed / len(case_results), 4)
-    tool_call_success_rate = round(succeeded_tool_calls / total_tool_calls, 4) if total_tool_calls else 1.0
-    tool_selection_accuracy = round(tool_selection_hits / len(tool_cases), 4) if tool_cases else 1.0
+    tool_call_success_rate = round(succeeded_tool_calls / total_tool_calls, 4) if total_tool_calls else None
+    tool_selection_accuracy = round(tool_selection_hits / len(tool_cases), 4) if tool_cases else None
 
     sorted_qa_lat = sorted(qa_latencies_ms)
     qa_p50_ms = sorted_qa_lat[len(sorted_qa_lat) // 2] if sorted_qa_lat else 0.0
@@ -685,6 +773,7 @@ def run_evaluation(
             if verdicts_by_id
             else 0.0,
             "human_judge_calibration": calibration,
+            "balanced_judge_calibration_v2": balanced_cal,
             "trace_node_coverage": {
                 "complete": trace_audit["complete"],
                 "coverage_rate": trace_audit["coverage_rate"],
@@ -692,6 +781,12 @@ def run_evaluation(
                 "required_count": len(trace_audit["required_nodes"]),
                 "missing_nodes": trace_audit["missing_nodes"],
                 "recorded_spans": trace_audit["span_count"],
+                "broken_parent_refs": len(trace_audit["broken_parent_refs"]),
+            },
+            "per_run_trace_coverage": {
+                "total_traces": per_run_audit["total_traces"],
+                "complete_traces": per_run_audit["complete_traces"],
+                "broken_parent_refs": broken_parent_total,
             },
             "by_category": by_category,
             "elapsed_ms": elapsed_ms,
@@ -736,11 +831,17 @@ def main() -> int:
         args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report["summary"], ensure_ascii=False, indent=2))
     summary = report["summary"]
+    bal = summary["balanced_judge_calibration_v2"]
     gate_ok = (
         summary["task_success_rate"] >= 0.90
+        and summary["tool_call_success_rate"] is not None
         and summary["tool_call_success_rate"] >= 0.95
         and summary["trace_node_coverage"]["coverage_rate"] == 1.0
-        and summary["human_judge_calibration"]["exact_agreement_rate"] >= 0.85
+        and summary["per_run_trace_coverage"]["broken_parent_refs"] == 0
+        and bool(bal["calibration_valid"])
+        and bal["exact_agreement_rate"] >= 0.85
+        and bal["cohens_kappa"] is not None
+        and bal["cohens_kappa"] >= 0.70
     )
     return 0 if gate_ok else 1
 

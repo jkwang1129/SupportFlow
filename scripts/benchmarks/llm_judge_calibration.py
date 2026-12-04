@@ -16,16 +16,23 @@ for _sub in ("lib", "benchmarks", "verify/fixtures", "../ai-service"):
     if _p not in _sys.path:
         _sys.path.insert(0, _p)
 
+import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
+from pathlib import Path
 import re
 from time import perf_counter
 from typing import Any
 
 from ai.core.llm_chat import call_chat, message_content, provider_conf
+from rag_quality_dataset import canonical_digest, reject_duplicate_keys
 from rag_quality_provider import BASE_URL, MODEL, QwenGeneration, provider_usage, qwen_api_key
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CALIBRATION_FIXTURE = ROOT / "fixtures/evaluation/judge-calibration-40-v2.json"
 
 JUDGE_SYSTEM_PROMPT = (
     "你是企业级客服 Agent 评测裁判（LLM-as-a-Judge）。用户输入是一个 JSON 对象，"
@@ -230,10 +237,15 @@ def compute_calibration_metrics(
     human_labels: list[bool],
     judge_labels: list[bool],
 ) -> dict[str, Any]:
-    """Compute exact agreement rate, confusion matrix, and Cohen's Kappa."""
+    """Compute exact agreement rate, confusion matrix, and honest Cohen's Kappa."""
     if len(human_labels) != len(judge_labels) or not human_labels:
         raise ValueError("Calibration requires non-empty paired boolean labels")
     n = len(human_labels)
+    human_pos_count = sum(1 for h in human_labels if h)
+    human_neg_count = n - human_pos_count
+    degenerate_single_class = human_pos_count == 0 or human_neg_count == 0
+    calibration_valid = not degenerate_single_class
+
     tp = sum(1 for h, j in zip(human_labels, judge_labels) if h and j)
     tn = sum(1 for h, j in zip(human_labels, judge_labels) if (not h) and (not j))
     fp = sum(1 for h, j in zip(human_labels, judge_labels) if (not h) and j)
@@ -243,17 +255,108 @@ def compute_calibration_metrics(
     p_human_pos = (tp + fn) / n
     p_judge_pos = (tp + fp) / n
     p_expected = p_human_pos * p_judge_pos + (1.0 - p_human_pos) * (1.0 - p_judge_pos)
-    if abs(1.0 - p_expected) < 1e-9:
-        kappa = 1.0 if observed_agreement == 1.0 else 0.0
+    if degenerate_single_class or abs(1.0 - p_expected) < 1e-9:
+        kappa: float | None = None
     else:
-        kappa = (observed_agreement - p_expected) / (1.0 - p_expected)
+        kappa = round((observed_agreement - p_expected) / (1.0 - p_expected), 4)
 
     return {
         "sample_count": n,
+        "human_pos_count": human_pos_count,
+        "human_neg_count": human_neg_count,
+        "degenerate_single_class": degenerate_single_class,
+        "calibration_valid": calibration_valid,
         "exact_agreement_rate": round(observed_agreement, 4),
-        "cohens_kappa": round(kappa, 4),
+        "cohens_kappa": kappa,
         "tp": tp,
         "tn": tn,
         "fp": fp,
         "fn": fn,
     }
+
+
+def load_calibration_dataset(path: Path = DEFAULT_CALIBRATION_FIXTURE) -> dict[str, Any]:
+    doc = json.loads(path.read_bytes(), object_pairs_hook=reject_duplicate_keys)
+    expected = path.with_suffix(".sha256").read_text(encoding="ascii").strip()
+    if canonical_digest(doc) != expected:
+        raise ValueError(f"{path.name} digest mismatch")
+    cases = doc.get("cases", [])
+    if len(cases) < 40:
+        raise ValueError(f"Expected >= 40 calibration cases, got {len(cases)}")
+    pos = sum(1 for c in cases if c.get("human_pass") is True)
+    neg = sum(1 for c in cases if c.get("human_pass") is False)
+    if pos == 0 or neg == 0:
+        raise ValueError("Calibration dataset must contain both positive and negative examples")
+    return doc
+
+
+def run_calibration(
+    *,
+    dataset_path: Path = DEFAULT_CALIBRATION_FIXTURE,
+    live_qwen: bool = False,
+    api_key: str | None = None,
+    max_workers: int = 4,
+) -> dict[str, Any]:
+    doc = load_calibration_dataset(dataset_path)
+    cases = doc["cases"]
+    if live_qwen:
+        resolved_key = api_key or qwen_api_key(ROOT / "ai-service/.env")
+        verdicts = live_qwen_judge_batch(cases, resolved_key, max_workers=max_workers)
+    else:
+        verdicts = [
+            deterministic_rubric_judge(
+                item["case_id"],
+                required_facts=item.get("required_facts", []),
+                expected_decision=item["expected_decision"],
+                candidate_answer=item["candidate_answer"],
+                candidate_decision=item["candidate_decision"],
+            )
+            for item in cases
+        ]
+    human_labels = [bool(item["human_pass"]) for item in cases]
+    judge_labels = [v.passed for v in verdicts]
+    metrics = compute_calibration_metrics(human_labels, judge_labels)
+    gate_passed = (
+        bool(metrics["calibration_valid"])
+        and metrics["exact_agreement_rate"] >= 0.85
+        and metrics["cohens_kappa"] is not None
+        and metrics["cohens_kappa"] >= 0.70
+    )
+    return {
+        "schema_version": 1,
+        "dataset_version": doc["version"],
+        "dataset_sha256": canonical_digest(doc),
+        "mode": "live_qwen" if live_qwen else "deterministic_rubric",
+        "started_at_utc": datetime.now(timezone.utc).isoformat(),
+        "metrics": metrics,
+        "gate_passed": gate_passed,
+        "cases": [
+            {
+                "case_id": item["case_id"],
+                "human_pass": bool(item["human_pass"]),
+                "judge_pass": verdict.passed,
+                "judge_score": verdict.score,
+                "failure_mode": item.get("failure_mode"),
+                "reason": verdict.reason,
+            }
+            for item, verdict in zip(cases, verdicts)
+        ],
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run balanced LLM-as-a-Judge calibration suite.")
+    parser.add_argument("--dataset", type=Path, default=DEFAULT_CALIBRATION_FIXTURE)
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--live-qwen", action="store_true")
+    args = parser.parse_args()
+    report = run_calibration(dataset_path=args.dataset, live_qwen=args.live_qwen)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"metrics": report["metrics"], "gate_passed": report["gate_passed"]}, ensure_ascii=False))
+    return 0 if report["gate_passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

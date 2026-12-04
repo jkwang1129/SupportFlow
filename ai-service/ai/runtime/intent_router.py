@@ -41,7 +41,7 @@ _NEGATIVE_EMOTION_LABELS = _SEVERE_EMOTION_LABELS | frozenset({
 
 _TICKET_NO_RE = re.compile(r'\b(?:TK|RTK|TICKET|WO)[-_]?[A-Za-z0-9][A-Za-z0-9_-]{0,31}\b', re.IGNORECASE)
 _TICKET_CREATE_RE = re.compile(
-    r'(?:(?:创建|新建|提交?|开|建|申请|登记)(?:一?个)?工单|帮我(?:创建|新建|提交?|开|建)单'
+    r'(?:(?:创建|新建|提交?|开|建|申请|登记)(?:一?[个张份条])?[^\s，。；！？,.;!?]{0,12}工单|帮我(?:创建|新建|提交?|开|建)单'
     r'|create\s+(?:a\s+)?ticket|open\s+(?:a\s+)?ticket|submit\s+(?:a\s+)?ticket|file\s+(?:a\s+)?ticket)',
     re.IGNORECASE,
 )
@@ -132,6 +132,7 @@ class RouteDecision:
     reason: str
     confidence: float
     suggested_tools: tuple[str, ...] = ()
+    requires_write_approval: bool = False
 
     def __post_init__(self):
         try:
@@ -143,6 +144,8 @@ class RouteDecision:
         if type(self.confidence) not in (int, float) or isinstance(self.confidence, bool) or not 0.0 <= float(self.confidence) <= 1.0:
             raise ValueError('Confidence must be between 0.0 and 1.0')
         object.__setattr__(self, 'confidence', round(float(self.confidence), 4))
+        if type(self.requires_write_approval) is not bool:
+            raise ValueError('requires_write_approval must be bool')
         if isinstance(self.suggested_tools, str) or not isinstance(self.suggested_tools, Iterable):
             raise ValueError('suggested_tools must be a sequence of tool names')
         deduped = []
@@ -151,8 +154,8 @@ class RouteDecision:
                 raise ValueError('Unknown suggested tool')
             if name not in deduped:
                 deduped.append(name)
-        if target == RouteTarget.HUMAN_HANDOFF and deduped:
-            raise ValueError('HUMAN_HANDOFF cannot suggest automated tools')
+        if target == RouteTarget.HUMAN_HANDOFF and (deduped or self.requires_write_approval):
+            raise ValueError('HUMAN_HANDOFF cannot suggest automated tools or write approvals')
         object.__setattr__(self, 'suggested_tools', tuple(deduped))
 
 
@@ -209,6 +212,7 @@ class IntentRouter:
                 'router.target': decision.route.value,
                 'router.reason': decision.reason,
                 'router.confidence': decision.confidence,
+                'router.requires_write_approval': decision.requires_write_approval,
             })
             return decision
 
@@ -245,7 +249,7 @@ class IntentRouter:
         # 2. Explicit ticket command shortcut.
         first_line = text.partition('\n')[0].removesuffix('\r')
         if first_line == '/ticket-request':
-            return RouteDecision(RouteTarget.AGENT_LOOP, 'explicit_ticket_shortcut', 1.0, ())
+            return RouteDecision(RouteTarget.AGENT_LOOP, 'explicit_ticket_shortcut', 1.0, (), requires_write_approval=True)
 
         # 3. Deterministic business-state & action inspection signals -> AGENT_LOOP.
         wants_ticket_create = bool(_TICKET_CREATE_RE.search(text))
@@ -278,7 +282,13 @@ class IntentRouter:
             else:
                 reason = reasons[0]
                 confidence = 0.93
-            return RouteDecision(RouteTarget.AGENT_LOOP, reason, confidence, filtered)
+            return RouteDecision(
+                RouteTarget.AGENT_LOOP,
+                reason,
+                confidence,
+                filtered,
+                requires_write_approval=wants_ticket_create,
+            )
 
         # 4. Optional bounded LLM classifier for nuanced or implicit phrasing.
         if self.classifier is not None and not wants_policy:

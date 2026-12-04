@@ -13,17 +13,27 @@ for _sub in ("lib", "benchmarks", "verify/fixtures", "../ai-service"):
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import platform
+import secrets
 import subprocess
 import time
 from typing import Any
 from uuid import uuid4
 
+import psycopg
+from psycopg import sql
+from psycopg.rows import dict_row
+
 from ai.core.circuit_breaker import CircuitBreaker, CircuitBreakerOpenError, CircuitState
 from ai.core.telemetry import get_span_recorder, start_span
-from ai.runtime.types import Limits, RunInput
+from ai.runtime.approvals import TicketApprovals
+from ai.runtime.store import RuntimeStore
+from ai.runtime.ticket_creation import arguments_hash
+from ai.runtime.types import Limits, LostLease, RunInput
 from ai.runtime.worker import PermanentFailure, RuntimeWorker, TransientFailure
+from migration_engine import load_plan, run_plan
 from rag_quality_dataset import canonical_digest, reject_duplicate_keys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,6 +41,7 @@ FIXTURE = ROOT / "fixtures/evaluation/fault-recovery-50-v1.json"
 
 
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 
 class _NoOpCursor:
@@ -168,6 +179,21 @@ class _InMemoryDurableStore:
                 return
         raise RuntimeError(f"Unknown step key: {physical_key}")
 
+    def complete_payload_step(self, lease, physical_key: str, schema: str, value: dict[str, Any]) -> dict[str, Any]:
+        pid = uuid4()
+        for step in self.step_rows[str(lease.run_id)]:
+            if step["step_key"] == physical_key:
+                step["state"] = "SUCCEEDED"
+                ref = {"resource_ref": f"payload:{pid}"}
+                step["result_ref"] = ref
+                self.payloads[str(pid)] = {"step_no": step["step_no"], "schema": schema, "value": value}
+                return ref
+        raise RuntimeError(f"Unknown payload step key: {physical_key}")
+
+    def payload(self, tenant: str, run_id, payload_id):
+        item = self.payloads.get(str(payload_id))
+        return SimpleNamespace(**item) if item is not None else None
+
     def retry(self, lease, error_code: str, *, delay_seconds: int = 0) -> dict[str, Any]:
         rid = str(lease.run_id)
         # Mirror RuntimeStore.retry: refuse retrying any run with an uncertain WRITE step
@@ -212,9 +238,15 @@ def load_fixture(path: Path = FIXTURE) -> dict[str, Any]:
     return doc
 
 
-def _run_fault_case(case: dict[str, Any]) -> dict[str, Any]:
+def _run_fault_case(
+    case: dict[str, Any],
+    *,
+    store: Any | None = None,
+    approvals: TicketApprovals | None = None,
+    use_pg: bool = False,
+) -> dict[str, Any]:
     scenario = case["scenario"]
-    store = _InMemoryDurableStore()
+    store = store if store is not None else _InMemoryDurableStore()
     tenant = "FAULT_A"
     event_id = uuid4()
     run_input = RunInput(
@@ -299,25 +331,35 @@ def _run_fault_case(case: dict[str, Any]) -> dict[str, Any]:
             def handler(ctx):
                 nonlocal read_exec_count, model_exec_count, crashed_once
                 ctx.step("read-step", "TOOL", "READ", {"operation": "ticket.read"}, lambda: _do_read())
-                return ctx.step("model-step", "MODEL", "NONE", {"operation": "model.chat"}, lambda: _do_model())
+                return ctx.step("model-step", "MODEL", "NONE", {"operation": "model.chat"}, lambda: _do_model(ctx))
 
             def _do_read():
                 nonlocal read_exec_count
                 read_exec_count += 1
                 return {"business_ref": "ticket:TK-9", "outcome": "READ_OK"}
 
-            def _do_model():
+            def _do_model(ctx):
                 nonlocal model_exec_count, crashed_once
                 model_exec_count += 1
                 if not crashed_once:
                     crashed_once = True
+                    if use_pg:
+                        ctx.lost.set()
+                        with store._scope(tenant) as conn:
+                            conn.execute(
+                                "UPDATE agent_run SET lease_until = clock_timestamp() - interval '5 seconds' "
+                                "WHERE tenant_code=%s AND run_id=%s",
+                                (tenant, run["run_id"]),
+                            )
+                        raise LostLease("SIMULATED_SIGKILL")
                     raise RuntimeError("SIMULATED_SIGKILL")
                 return {"outcome": "REPORT"}
 
             # Simulate worker-1 completing step 1 then crashing mid step 2 (SIGKILL -> lease expiry)
             worker1 = RuntimeWorker(store, {"runtime-v1": handler}, "worker-dead", lease_seconds=60)
             worker1.run_once(tenant)
-            store.simulate_lease_expiry_crash(run["run_id"])
+            if not use_pg:
+                store.simulate_lease_expiry_crash(run["run_id"])
             worker2 = RuntimeWorker(store, {"runtime-v1": handler}, "worker-takeover", lease_seconds=60)
             final = worker2.run_once(tenant)
             recovered = final["state"] == "SUCCEEDED" and read_exec_count == 1 and final["fence"] >= 2
@@ -350,7 +392,7 @@ def _run_fault_case(case: dict[str, Any]) -> dict[str, Any]:
 
         elif scenario == "duplicate_event_concurrent_admission":
             # Enqueue same source_event_id 5 times; only 1 run & 1 write must occur
-            rows = [store.enqueue(run_input) for _ in range(5)]
+            rows = [store.enqueue(run_input, Limits(max_steps=10, max_model_calls=5, max_tool_calls=5, max_retries=3)) for _ in range(5)]
             unique_run_ids = {str(r["run_id"]) for r in rows}
 
             def write_once(ctx):
@@ -369,25 +411,65 @@ def _run_fault_case(case: dict[str, Any]) -> dict[str, Any]:
             )
 
         elif scenario == "hitl_pause_restart_approve_and_execute_once":
-            approval_state = {"status": "PENDING", "consumed": False}
+            if use_pg and approvals is not None:
+                snapshot_id = uuid4()
+                title = "故障恢复工单"
+                body = "系统故障恢复验证审批内容"
 
-            def hitl_handler(ctx):
-                nonlocal committed_writes
-                if approval_state["status"] == "PENDING":
-                    raise TransientFailure("WAITING_APPROVAL_SIM", delay_seconds=0)
-                if approval_state["status"] == "APPROVED" and not approval_state["consumed"]:
-                    approval_state["consumed"] = True
-                    committed_writes += 1
-                    return {"business_ref": "TKT-HITL-001", "outcome": "APPROVED_CREATED"}
-                raise PermanentFailure("APPROVAL_ALREADY_CONSUMED")
+                def hitl_pg_handler(ctx):
+                    nonlocal committed_writes
+                    if approvals.get(tenant, run["run_id"]) is None:
+                        approvals.pause(ctx, snapshot_id, title, body, wait_seconds=60)
+                    args = approvals.approved_arguments(ctx)
+                    intent = {
+                        "operation": "ticket.create",
+                        "version": "ticket-create-v1",
+                        "resource_ref": run_input.principal_ref,
+                        "input_ref": str(args["snapshot_id"]),
+                        "arguments_sha256": args["arguments_sha256"],
+                    }
 
-            w1 = RuntimeWorker(store, {"runtime-v1": hitl_handler}, "worker-before-restart", lease_seconds=60)
-            paused = w1.run_once(tenant)
-            assert paused["state"] == "RETRY_WAIT"
-            approval_state["status"] = "APPROVED"
-            w2 = RuntimeWorker(store, {"runtime-v1": hitl_handler}, "worker-after-restart", lease_seconds=60)
-            final = w2.run_once(tenant)
-            recovered = final["state"] == "SUCCEEDED" and committed_writes == 1 and approval_state["consumed"]
+                    def do_approved_write():
+                        nonlocal committed_writes
+                        committed_writes += 1
+                        return {"business_ref": "TKT-HITL-001", "outcome": "APPROVED_CREATED"}
+
+                    return ctx.step("create-ticket-approved", "TOOL", "WRITE", intent, do_approved_write)
+
+                w1 = RuntimeWorker(store, {"runtime-v1": hitl_pg_handler}, "worker-before-restart", lease_seconds=60)
+                paused = w1.run_once(tenant)
+                assert paused["state"] == "WAITING_APPROVAL"
+                ap_row = approvals.get(tenant, run["run_id"])
+                assert ap_row is not None
+                approvals.decide(tenant, run["run_id"], ap_row["approval_id"], "operator-fault-1", approve=True)
+                w2 = RuntimeWorker(store, {"runtime-v1": hitl_pg_handler}, "worker-after-restart", lease_seconds=60)
+                final = w2.run_once(tenant)
+                ap_after = approvals.get(tenant, run["run_id"])
+                recovered = (
+                    final["state"] == "SUCCEEDED"
+                    and committed_writes == 1
+                    and ap_after["status"] == "CONSUMED"
+                )
+            else:
+                approval_state = {"status": "PENDING", "consumed": False}
+
+                def hitl_handler(ctx):
+                    nonlocal committed_writes
+                    if approval_state["status"] == "PENDING":
+                        raise TransientFailure("WAITING_APPROVAL_SIM", delay_seconds=0)
+                    if approval_state["status"] == "APPROVED" and not approval_state["consumed"]:
+                        approval_state["consumed"] = True
+                        committed_writes += 1
+                        return {"business_ref": "TKT-HITL-001", "outcome": "APPROVED_CREATED"}
+                    raise PermanentFailure("APPROVAL_ALREADY_CONSUMED")
+
+                w1 = RuntimeWorker(store, {"runtime-v1": hitl_handler}, "worker-before-restart", lease_seconds=60)
+                paused = w1.run_once(tenant)
+                assert paused["state"] == "RETRY_WAIT"
+                approval_state["status"] = "APPROVED"
+                w2 = RuntimeWorker(store, {"runtime-v1": hitl_handler}, "worker-after-restart", lease_seconds=60)
+                final = w2.run_once(tenant)
+                recovered = final["state"] == "SUCCEEDED" and committed_writes == 1 and approval_state["consumed"]
 
         elif scenario == "hitl_approved_then_session_taken_over_zero_write":
             session_taken_over = True
@@ -447,12 +529,67 @@ def _run_fault_case(case: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def run_suite() -> dict[str, Any]:
+def _run_suite_postgres(cases: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    name = "supportflow-fault-pg-" + secrets.token_hex(6)
+    admin_password = secrets.token_hex(24)
+    runtime_password = secrets.token_hex(24)
+    db_init_sql = ROOT / "backend/deploy/db-init/db-init.sql"
+    subprocess.run(
+        [
+            "docker", "run", "--rm", "-d", "--name", name,
+            "-e", "POSTGRES_USER=supportflow",
+            "-e", "POSTGRES_PASSWORD",
+            "-p", "127.0.0.1::5432",
+            "--mount", f"type=bind,src={db_init_sql},dst=/docker-entrypoint-initdb.d/10-init.sql,readonly",
+            "pgvector/pgvector:pg17",
+        ],
+        env={**os.environ, "POSTGRES_PASSWORD": admin_password},
+        check=True,
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        address = subprocess.check_output(["docker", "port", name, "5432/tcp"], text=True).strip().splitlines()[0]
+        admin_dsn = f"postgresql://supportflow:{admin_password}@{address}/ai_db"
+        runtime_dsn = f"postgresql://fault_suite_runtime:{runtime_password}@{address}/ai_db"
+        for _ in range(90):
+            try:
+                with psycopg.connect(admin_dsn, connect_timeout=2) as conn:
+                    conn.execute("SELECT 1")
+                break
+            except psycopg.Error:
+                time.sleep(1)
+        else:
+            raise RuntimeError("Disposable PG17 ai_db did not initialize within 90s")
+
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            run_plan(conn, load_plan()["ai_db"])
+            conn.execute(
+                sql.SQL("CREATE ROLE fault_suite_runtime LOGIN NOSUPERUSER NOBYPASSRLS PASSWORD {}").format(
+                    sql.Literal(runtime_password)
+                )
+            )
+            conn.execute(
+                "GRANT CONNECT ON DATABASE ai_db TO fault_suite_runtime; "
+                "GRANT USAGE ON SCHEMA public TO fault_suite_runtime; "
+                "GRANT supportflow_agent_runtime TO fault_suite_runtime;"
+            )
+
+        store = RuntimeStore(lambda: psycopg.connect(runtime_dsn, row_factory=dict_row))
+        approvals = TicketApprovals(store)
+        return [_run_fault_case(case, store=store, approvals=approvals, use_pg=True) for case in cases]
+    finally:
+        subprocess.run(["docker", "rm", "--force", "--volumes", name], check=False, stdout=subprocess.DEVNULL)
+
+
+def run_suite(*, use_postgres: bool = False) -> dict[str, Any]:
     doc = load_fixture()
     recorder = get_span_recorder()
     recorder.memory_exporter.clear()
     started = time.perf_counter()
-    results = [_run_fault_case(case) for case in doc["cases"]]
+    if use_postgres:
+        results = _run_suite_postgres(doc["cases"])
+    else:
+        results = [_run_fault_case(case) for case in doc["cases"]]
     elapsed_ms = round((time.perf_counter() - started) * 1000, 3)
 
     passed_count = sum(1 for r in results if r["passed"])
@@ -463,6 +600,7 @@ def run_suite() -> dict[str, Any]:
         "schema_version": 1,
         "dataset_version": doc["version"],
         "dataset_sha256": canonical_digest(doc),
+        "backend": "postgres_pg17" if use_postgres else "in_memory_store",
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "git_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
         "environment": {"platform": platform.platform(), "python": platform.python_version()},
@@ -474,6 +612,7 @@ def run_suite() -> dict[str, Any]:
             "gate_passed": passed_count == len(results) and duplicate_total == 0,
             "elapsed_ms": elapsed_ms,
             "recorded_spans": span_count,
+            "backend": "postgres_pg17" if use_postgres else "in_memory_store",
         },
         "cases": results,
     }
@@ -482,8 +621,9 @@ def run_suite() -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--postgres", action="store_true", help="Execute all 50 cases against disposable PG17 RuntimeStore.")
     args = parser.parse_args()
-    report = run_suite()
+    report = run_suite(use_postgres=args.postgres)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report["summary"], ensure_ascii=False))

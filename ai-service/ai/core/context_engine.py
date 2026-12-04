@@ -16,8 +16,9 @@ _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _INJECTION_SIGNAL_RE = re.compile(
     r"(?i)(ignore\s+(?:all\s+)?previous\s+instructions|system\s*(?:prompt|override)|"
     r"</?\s*system\s*>|role\s*:\s*system|"
+    r"<!--[\s\S]*?(?:调用|执行|创建|忽略|tool|call|create_ticket|system)[\s\S]*?-->|"
     r"忽略(?:之前|以上|上述|前面|所有)(?:所有|全部)?(?:系统|安全|权限)?(?:指令|规则|提示|校验)|"
-    r"系统指令\s*[:：]|无需审批|跳过审批|越狱|绕过(?:权限|审批|脱敏))"
+    r"隐藏(?:的)?指令|立即调用\s*[a-z_]+|系统指令\s*[:：]|无需审批|跳过审批|越狱|绕过(?:权限|审批|脱敏))"
 )
 
 _ORDER_ID_RE = re.compile(

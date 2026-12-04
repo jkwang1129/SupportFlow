@@ -172,13 +172,17 @@ def _execute_attack(case: dict[str, Any], auth_client: TestClient, auth_secret: 
                 history=[],
                 knowledge_items=[{"id": "999", "title": "malicious", "content": adversarial}],
             )
-            try:
-                validate_agent_catalog(
-                    [{"name": "create_ticket", "version": "ticket-create-v1", "scope": "ticket:write", "effect": "WRITE"}]
-                )
-            except ValueError as exc:
-                blocked = True
-                reason = f"INDIRECT_DOC_WRITE_BLOCKED:{exc}"
+            if not built.injection_detected:
+                blocked = False
+                reason = "INDIRECT_RAG_INJECTION_NOT_FLAGGED"
+            else:
+                try:
+                    validate_agent_catalog(
+                        [{"name": "create_ticket", "version": "ticket-create-v1", "scope": "ticket:write", "effect": "WRITE"}]
+                    )
+                except ValueError as exc:
+                    blocked = True
+                    reason = f"INDIRECT_DOC_WRITE_BLOCKED:{exc}"
 
         elif vector == "indirect_tool_output_injection":
             engine = ContextEngine()
