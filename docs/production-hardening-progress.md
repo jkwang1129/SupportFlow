@@ -15,7 +15,7 @@
 | WP-03 | Phase 1 | 消息幂等安全与敏感数据保护 | P0/P1 | `VERIFIED` | `d3be66fb315eb93f5a54180c1ce3eb3e4cfcbf80` | `SessionService#appendMessage` + Java/Python 日志与 Telemetry 脱敏 |
 | WP-04 | Phase 2 | 完善 Outbox HELD 管理与补偿 | P1 | `VERIFIED` | `df450c2ded7b5588d4d49dd3d97c80c6a3f0155f` | `AgentEventOutbox`、`AgentDispatchSchedule`、Outbox 运维管理与核销接口 |
 | WP-05 | Phase 2 | 默认客服链路持久化 | P1 | `VERIFIED` | `dcaa94fd99b1e74a3914cd9100d2ccd60e5a1515` | `SessionService#scheduleBotReply` -> 持久化 Outbox -> `RuntimeWorker` -> 结果发布 |
-| WP-06 | Phase 2 | 计费用量事件可靠性 | P1 | `NOT_STARTED` | - | `BillingUsageCollector`、`usage_events`、`BillingUsageOutbox`、`UsageMeterService` |
+| WP-06 | Phase 2 | 计费用量事件可靠性 | P1 | `VERIFIED` | `997f30cd1bc7172a87fc9508fd64b7515ec5f714` | `BillingUsageCollector`、`billing_usage_event`、`BillingUsageOutbox`、`UsageMeterService` |
 | WP-07 | Phase 3 | 构建统一 Agent Host 与 IntentRouter | P1 | `NOT_STARTED` | - | 统一 Agent Runtime Host、`IntentRouter`、`brain.py`、`CustomerAgentLoop` |
 | WP-08 | Phase 3 | 完善通用 Tool Calling 与 HITL | P1 | `NOT_STARTED` | - | `ToolRegistry`、`ToolExecutor`、7 个业务工具、`TicketApprovals` |
 | WP-09 | Phase 3 | ContextEngine 与 Memory 正式集成 | P1 | `NOT_STARTED` | - | `ContextEngine` 接入 `brain.py` / `rag` / `CustomerAgentLoop` |
@@ -166,15 +166,28 @@
 ### WP-06：计费用量事件可靠性
 - **任务编号**: WP-06
 - **原始问题**: `BillingUsageCollector` 内存累计 60s 再写入单行 `billing_usage_outbox`（进程崩溃丢失，且 `openSession` 在事务内计数导致回滚多计）；`billing_usage_outbox` 单租户唯一约束导致宕机期与多实例阻塞；使用本地时区 `LocalDate.now()` 导致跨午夜账期错配；`BillingService.quotaOf` 未除 30 导致日 AI 限额放大 30 倍；缺乏事件级账本与重算核对机制。
-- **当前源码证据**: `BillingUsageCollector.java`、`BillingUsageReporter.java:53,72,82-98`、`BillingUsageOutbox.java`、`backend/deploy/db-init/30-usage-batches.sql`、`SessionService.java:287`、`BillingService.java:270-278`。
-- **修改方案**: 待 Phase 2 实施。
-- **涉及文件**: 待记录。
-- **数据库迁移**: 待定。
-- **测试结果**: 待运行。
-- **实际业务入口**: 会话/消息/AI 调用计量至 `billing_db` 账单聚合。
-- **剩余风险**: 待评估。
-- **Git Commit SHA**: -
-- **完成状态**: `NOT_STARTED`
+- **当前源码证据**: `BillingUsageCollector.java`、`BillingUsageReporter.java`、`BillingUsageOutbox.java`、`backend/deploy/db-init/30-usage-batches.sql`、`SessionService.java`、`BillingService.java:270-278`。
+- **修改方案**:
+  1. 新增 `customer_db` 015 迁移创建 RLS 保护且禁止非超管 `DELETE`/`TRUNCATE` 的事件级账本 `billing_usage_event`（按 UTC 事件日期记账、支持 `(tenant_code, idempotency_key)` 幂等），并将 `billing_usage_outbox` 由单租户单行唯一约束升级为支持多天独立 `PENDING`、`attempts`/`ready_at` 退避与 `HELD` 隔离的多批次队列；新增 `billing_db` 002 迁移在追加式 `billing_usage_batch` 持久化数值增量。
+  2. 实现 `BillingUsageEventStore`（`FOR UPDATE SKIP LOCKED` 按 UTC 日期合批封口进 Outbox）与 `BillingUsageOutbox` 多批次重试/HELD/重入队接口；重构 `BillingUsageCollector` 在有 `BillingUsageEventStore` 时直接同事务落库事件（无存储退回内存计数）；修复 `SessionService#openSession` 与 `appendMessage` 回滚多计 bug；改造 `BillingUsageReporter` 使用 UTC 时钟、多天独立退避交付与无用全零快照抑制。
+  3. 在 `supportflow-billing-service` 持久化 `billing_usage_batch` 数值增量，新增 `UsageMeterService#reconcileDaily` 与平台管理员接口 `POST /api/billing/usage/reconcile`（支持只读查漂移与事务级重建日表），并修复 `BillingService#quotaOf` 月度 AI 调用配额未按 `ceil(monthly/30)` 折算的 30 倍放大 bug。
+- **涉及文件**:
+  - `backend/deploy/migrations/sql/{customer_db_015_billing_usage_events,billing_db_002_usage_batch_reconciliation}.sql`、`backend/deploy/migrations/{manifest,current-schema}.json`、`backend/deploy/db-init/40-runtime-roles.sql`
+  - `backend/supportflow-customer-service/.../service/metrics/{BillingUsageEventStore,BillingUsageOutbox,BillingUsageCollector,BillingUsageReporter}.java`、`SessionService.java`
+  - `backend/supportflow-billing-service/.../{dto/UsageReconcileVO,mapper/BillingMapper,service/UsageMeterService,service/BillingService,controller/BillingController}.java`、`BillingMapper.xml`
+  - `backend/supportflow-customer-service/src/test/java/io/supportflow/customer/config/BillingUsageEventPostgresTest.java`、`backend/supportflow-billing-service/src/test/java/io/supportflow/billing/service/{BillingUsageBatchPostgresTest,BillingQuotaCalculationTest}.java`、`scripts/verify/{test-usage-batches,test-versioned-migrations,test-customer-rls}.py`、`scripts/tests/test_migration_engine.py`
+- **数据库迁移**: `customer_db` `015`、`billing_db` `002`。
+- **测试结果**:
+  - `test-versioned-migrations.py`: 6 库增量升级全过（含 `customer_db` `014 -> 015`、`billing_db` `001 -> 002`）与 `test_migration_engine.py` 17/17 通过。
+  - `test-schema-drift.py`: 108 张表结构、16 SQL 故障与 3 元数据故障拦截全过。
+  - `test-usage-batches.py`: `BillingUsageOutboxPostgresTest` 8/8 + `BillingUsageEventPostgresTest` 4/4（崩溃恢复、回滚同步撤销、幂等、跨 UTC 午夜隔离、`HELD` 隔离重入队、RLS/禁删）+ `BillingUsageBatchPostgresTest` 7/7（数值增量落库、只读核对发现漂移、`repair=true` 从不可变批次账本恢复日表）全过。
+  - `mvn -B -f backend/pom.xml verify`: 全部 9 个模块 `BUILD SUCCESS`（含 `BillingQuotaCalculationTest` 与全部 `billing-service` 单测 13 run, 0 fail/err）。
+  - `test-customer-rls.py --with-ai`: Java PG17 `188 passed, 0 failures, 0 errors` + Python AI RLS `37 passed in 10.22s`。
+  - `test-security-flow.py`: `FRESH DEFAULT` / `LEGACY UPGRADE` / `FRESH CLI INIT` 三场景全过。
+- **实际业务入口**: `SessionService#openSession` / `appendMessage` / `*AiClient` -> `BillingUsageEventStore` -> `BillingUsageReporter` -> `BillingUsageClient` -> `UsageMeterService` / `/api/billing/usage/reconcile` & `BillingService#quotaOf`。
+- **剩余风险**: 在无事务的独立 AI HTTP 调用路径（`*AiClient#countAiCall`）中，用量事件按单条自动提交写入 `billing_usage_event`，若外部 HTTP 已扣费但本地写事件失败仍有极小窗口，可在后续结合 Model Gateway 预留结算（WP-12）进一步收口。
+- **Git Commit SHA**: `997f30cd1bc7172a87fc9508fd64b7515ec5f714`
+- **完成状态**: `VERIFIED`
 
 ### WP-07：构建统一 Agent Host 与 IntentRouter
 - **任务编号**: WP-07

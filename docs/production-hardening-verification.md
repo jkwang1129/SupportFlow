@@ -61,7 +61,11 @@
 - **WP-05（默认客服链路持久化）— `dcaa94fd99b1e74a3914cd9100d2ccd60e5a1515`**:
   - **Level 1**: `mvn -B -f backend/pom.xml -pl supportflow-customer-service -am verify` → `BUILD SUCCESS`（`supportflow-common`: 5/5；`supportflow-customer-service`: 361 run, 0 failures, 0 errors, 197 PG-gated skipped）；Python `pytest tests/unit -q` → `1319 passed, 6 skipped in 30.16s`（含 `test_ticket_worker.py` `--publish-reply` 接线测试）。
   - **Level 2 真实 PG17 业务集成**: `ai-service\.venv\Scripts\python.exe scripts/verify/test-customer-rls.py --with-ai` → Java `188 passed, 0 failures, 0 errors, 0 skipped`（含 `AgentDurableExecutionPostgresTest` 3 项：持久化入队与同事务回滚、TOCTOU 认领/关单互斥拦截、提交后实时消息事件发布与异步 `cancelRun`）+ Python AI RLS `37 passed in 6.41s`。
-- *WP-06 待实施后补充。*
+- **WP-06（计费用量事件可靠性）— `997f30cd1bc7172a87fc9508fd64b7515ec5f714`**:
+  - **Level 1**: `mvn -B -f backend/pom.xml verify` → 全部 9 个模块 `BUILD SUCCESS`（含 `BillingQuotaCalculationTest` 验证 `quotaOf` 月度配额按 `ceil(monthly/30)` 折算，无 30 倍放大；`supportflow-billing-service` 13 run, 0 failures/errors, 7 PG-gated skipped）。
+  - **Level 2 真实 PG17 迁移与漂移**: `test-versioned-migrations.py` → 17/17 + 6 库增量升级全过（含 `customer_db` `014 -> 015`、`billing_db` `001 -> 002`）；`test-schema-drift.py` → 108 张表结构、16 SQL 故障与 3 元数据故障拦截全过。
+  - **Level 2 真实 PG17 用量账本、对账与 RLS**: `test-usage-batches.py` → `BillingUsageOutboxPostgresTest` 8/8、`BillingUsageEventPostgresTest` 4/4（崩溃恢复、回滚撤销、幂等、跨 UTC 午夜隔离、`HELD` 重入队、RLS 禁删）与 `BillingUsageBatchPostgresTest` 7/7（数字增量落库、`reconcileDaily` 漂移检查与修复、`DELETE` 拒绝）全过；`test-customer-rls.py --with-ai` → Java `188 passed, 0 failures, 0 errors` + Python AI RLS `37 passed in 10.22s`。
+  - **Level 3 真实跨服务联调**: `test-security-flow.py` → `FRESH DEFAULT`、`LEGACY UPGRADE`、`FRESH CLI INIT` 全过（含真实调度器用量落库上报鉴权与 `billing_usage_batch` 只追加限制校验）。
 
 ### Phase 3 — 统一 Workflow + Agent Loop 架构（WP-07 ~ WP-09）
 - *待实施后写入。*
