@@ -139,6 +139,12 @@ public final class AgentActionPermit {
             Instant now,
             boolean requireApproval
     ) {
+        return verify(root, request, secret, "", now, requireApproval);
+    }
+
+    static AgentActionPermit verify(
+            JsonNode root, Request request, String secret, String secondary, Instant now, boolean requireApproval
+    ) {
         if (root == null || !root.isObject() || root.size() != FIELDS.size()) {
             throw invalid();
         }
@@ -190,11 +196,12 @@ public final class AgentActionPermit {
             throw invalid();
         }
         try {
-            var mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
-            byte[] actual = mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8));
             byte[] expected = HexFormat.of().parseHex(signature);
-            if (!MessageDigest.isEqual(actual, expected)) {
+            boolean verified = MessageDigest.isEqual(mac(canonical, secret), expected);
+            if (secondary != null && secondary.getBytes(StandardCharsets.UTF_8).length >= 32 && !secret.equals(secondary)) {
+                verified |= MessageDigest.isEqual(mac(canonical, secondary), expected);
+            }
+            if (!verified) {
                 throw invalid();
             }
         } catch (GeneralSecurityException error) {
@@ -204,6 +211,12 @@ public final class AgentActionPermit {
         var permit = new AgentActionPermit(request, step, stepNo, Instant.ofEpochMilli(expires), requireApproval);
         permit.requireValidAt(now);
         return permit;
+    }
+
+    private static byte[] mac(String canonical, String key) throws GeneralSecurityException {
+        var mac = Mac.getInstance("HmacSHA256");
+        mac.init(new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+        return mac.doFinal(canonical.getBytes(StandardCharsets.UTF_8));
     }
 
     private static boolean identifier(String value) {

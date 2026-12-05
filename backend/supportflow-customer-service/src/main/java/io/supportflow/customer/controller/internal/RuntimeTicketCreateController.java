@@ -56,7 +56,8 @@ public class RuntimeTicketCreateController {
             @Value("${supportflow.bot.runtime-ticket-require-approval:true}") boolean requireApproval,
             @Value("${supportflow.bot.runtime-ticket-create-enabled:false}") boolean enabled,
             @Value("${supportflow.ai.bot-base-url:http://127.0.0.1:9100}") String ai,
-            @Value("${SUPPORTFLOW_AI_CUSTOMER_SECRET:}") String secret
+            @Value("${SUPPORTFLOW_AI_CUSTOMER_SECRET:}") String secret,
+            @Value("${SUPPORTFLOW_AI_CUSTOMER_SECONDARY_SECRET:}") String secondary
     ) {
         this(
                 jdbc,
@@ -70,6 +71,7 @@ public class RuntimeTicketCreateController {
                         ? new AgentRuntimeClient(
                                 URI.create(ai.replaceAll("/+$", "") + "/api/ai/v1/runtime/runs"),
                                 secret,
+                                secondary,
                                 Duration.ofSeconds(3))
                         : null
         );

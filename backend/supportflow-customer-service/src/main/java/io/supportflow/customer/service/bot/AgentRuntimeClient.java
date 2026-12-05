@@ -52,19 +52,24 @@ public final class AgentRuntimeClient implements AutoCloseable {
     private final HttpClient client;
     private final URI endpoint;
     private final String secret;
+    private final String secondary;
     private final Duration deadline;
 
     public AgentRuntimeClient(URI endpoint, String secret) { this(endpoint, secret, Duration.ofSeconds(10)); }
 
     /** Smaller deadlines support deterministic local fault injection. Maximum stays 10s. */
     public AgentRuntimeClient(URI endpoint, String secret, Duration deadline) {
+        this(endpoint, secret, "", deadline);
+    }
+
+    public AgentRuntimeClient(URI endpoint, String secret, String secondary, Duration deadline) {
         if (endpoint == null || endpoint.getRawPath() == null
                 || !endpoint.getRawPath().matches("(?:/[A-Za-z0-9_-]+)*/ai/v1/runtime/runs"))
             throw new IllegalArgumentException("Expected the runtime admission endpoint");
         if (deadline == null || deadline.compareTo(Duration.ofMillis(100)) < 0 || deadline.compareTo(Duration.ofSeconds(10)) > 0)
             throw new IllegalArgumentException("Invalid runtime delivery deadline");
         AgentRuntimeProtocol.request(endpoint, "POST", "CONFIG_CHECK", new byte[0], secret);
-        this.endpoint = endpoint; this.secret = secret; this.deadline = deadline;
+        this.endpoint = endpoint; this.secret = secret; this.secondary = secondary; this.deadline = deadline;
         this.client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
                 .followRedirects(HttpClient.Redirect.NEVER).version(HttpClient.Version.HTTP_1_1).build();
     }
@@ -419,7 +424,7 @@ public final class AgentRuntimeClient implements AutoCloseable {
         if (code != 200) throw new DeliveryFailure(code == 408 || code == 425 || code == 429 || code >= 500, "AUTHORITY_HTTP_" + code);
         if (!hasPlainJsonBody(response))
             throw new DeliveryFailure(false, "INVALID_ACTION_PERMIT");
-        try { return AgentActionPermit.verify(mapper.readTree(response.body()), action, secret, Instant.now(), requireApproval); }
+        try { return AgentActionPermit.verify(mapper.readTree(response.body()), action, secret, secondary, Instant.now(), requireApproval); }
         catch (Exception invalid) { throw new DeliveryFailure(false, "INVALID_ACTION_PERMIT"); }
     }
 

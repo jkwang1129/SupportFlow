@@ -4,6 +4,7 @@ import io.supportflow.common.api.ApiResponse;
 import io.supportflow.common.auth.CustomerInternalCredential;
 import io.supportflow.common.auth.CustomerInternalCredential.Caller;
 import io.supportflow.common.context.TenantContext;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
@@ -29,15 +30,31 @@ import java.util.regex.Pattern;
 public class CustomerInternalAccess implements WebMvcConfigurer {
     private static final Pattern TENANT = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_-]{0,15}");
     private final Map<Caller, String> keys;
+    private final Map<Caller, String> secondary;
 
+    @Autowired
     public CustomerInternalAccess(@Value("${SUPPORTFLOW_CUSTOMER_REALTIME_SECRET:}") String realtime,
                                   @Value("${SUPPORTFLOW_CUSTOMER_OPS_SECRET:}") String ops,
-                                  @Value("${SUPPORTFLOW_CUSTOMER_TENANT_SECRET:}") String tenant) {
+                                  @Value("${SUPPORTFLOW_CUSTOMER_TENANT_SECRET:}") String tenant,
+                                  @Value("${SUPPORTFLOW_CUSTOMER_REALTIME_SECONDARY_SECRET:}") String realtimeSecondary,
+                                  @Value("${SUPPORTFLOW_CUSTOMER_OPS_SECONDARY_SECRET:}") String opsSecondary,
+                                  @Value("${SUPPORTFLOW_CUSTOMER_TENANT_SECONDARY_SECRET:}") String tenantSecondary) {
         keys = Map.of(Caller.REALTIME, realtime, Caller.OPS, ops, Caller.TENANT, tenant);
-        var configured = keys.values().stream().filter(CustomerInternalCredential::usable).toList();
-        if (new HashSet<>(configured).size() != configured.size()) {
-            throw new IllegalArgumentException("Customer service credentials must be distinct");
+        secondary = Map.of(Caller.REALTIME, realtimeSecondary, Caller.OPS, opsSecondary, Caller.TENANT, tenantSecondary);
+        var configured = new HashSet<String>();
+        for (Caller caller : keys.keySet()) {
+            String active = keys.get(caller);
+            String alternate = secondary.get(caller);
+            if ((CustomerInternalCredential.usable(active) && !configured.add(active))
+                    || (!alternate.isBlank() && (!CustomerInternalCredential.usable(alternate)
+                    || (!alternate.equals(active) && !configured.add(alternate))))) {
+                throw new IllegalArgumentException("Customer service credentials must be distinct and valid");
+            }
         }
+    }
+
+    public CustomerInternalAccess(String realtime, String ops, String tenant) {
+        this(realtime, ops, tenant, "", "", "");
     }
 
     @Override
@@ -76,7 +93,7 @@ public class CustomerInternalAccess implements WebMvcConfigurer {
                 String tenant = tenants.isEmpty() ? null : tenants.getFirst();
                 Caller caller = guard.value();
                 if (signatures.size() != 1 || tenants.size() > 1 ||
-                        !CustomerInternalCredential.verify(signatures.getFirst(), keys.get(caller), caller,
+                        !CustomerInternalCredential.verify(signatures.getFirst(), keys.get(caller), secondary.get(caller), caller,
                                 request.getMethod(), request.getRequestURI(), request.getQueryString(),
                                 tenant, Clock.systemUTC())) {
                     response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);

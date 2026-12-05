@@ -45,6 +45,11 @@ public final class CustomerInternalCredential {
 
     public static boolean verify(String credential, String secret, Caller caller, String method, String rawPath,
                                  String rawQuery, String tenant, Clock clock) {
+        return verify(credential, secret, "", caller, method, rawPath, rawQuery, tenant, clock);
+    }
+
+    public static boolean verify(String credential, String secret, String secondary, Caller caller, String method,
+                                 String rawPath, String rawQuery, String tenant, Clock clock) {
         if (!usable(secret) || credential == null) {
             return false;
         }
@@ -55,9 +60,13 @@ public final class CustomerInternalCredential {
         String expires = match.group(1);
         long seconds = Long.parseLong(expires);
         long now = clock.instant().getEpochSecond();
-        return seconds > now && seconds <= now + TTL_SECONDS + 5
-                && MessageDigest.isEqual(HexFormat.of().parseHex(match.group(2)),
-                digest(secret, caller, expires, method, rawPath, rawQuery, tenant));
+        if (seconds <= now || seconds > now + TTL_SECONDS + 5) return false;
+        byte[] signature = HexFormat.of().parseHex(match.group(2));
+        boolean verified = MessageDigest.isEqual(signature, digest(secret, caller, expires, method, rawPath, rawQuery, tenant));
+        if (usable(secondary) && !secret.equals(secondary)) {
+            verified |= MessageDigest.isEqual(signature, digest(secondary, caller, expires, method, rawPath, rawQuery, tenant));
+        }
+        return verified;
     }
 
     public static boolean usable(String secret) {

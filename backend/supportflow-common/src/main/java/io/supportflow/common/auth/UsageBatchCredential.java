@@ -24,12 +24,21 @@ public final class UsageBatchCredential {
     }
 
     public static boolean verify(String credential, String secret, UsageBatch batch, Clock clock) {
+        return verify(credential, secret, "", batch, clock);
+    }
+
+    public static boolean verify(String credential, String secret, String secondary, UsageBatch batch, Clock clock) {
         if (!usable(secret) || credential == null || batch == null) return false;
         var match = FORMAT.matcher(credential);
         if (!match.matches()) return false;
         long expires = Long.parseLong(match.group(1)), now = clock.instant().getEpochSecond();
-        return expires > now && expires <= now + 35 && MessageDigest.isEqual(
-                HexFormat.of().parseHex(match.group(2)), digest(secret, batch, match.group(1)));
+        if (expires <= now || expires > now + 35) return false;
+        byte[] signature = HexFormat.of().parseHex(match.group(2));
+        boolean verified = MessageDigest.isEqual(signature, digest(secret, batch, match.group(1)));
+        if (usable(secondary) && !secret.equals(secondary)) {
+            verified |= MessageDigest.isEqual(signature, digest(secondary, batch, match.group(1)));
+        }
+        return verified;
     }
 
     private static boolean usable(String secret) {

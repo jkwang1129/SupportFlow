@@ -44,6 +44,17 @@ class UsageBatchAccessTest {
         verifyNoInteractions(service);
     }
 
+    @Test void previousKeyCanVerifyOnlyTheOriginalBatchDuringOverlap() {
+        var service = mock(UsageMeterService.class);
+        var original = batch(2, "TENANT_A");
+        String signed = UsageBatchCredential.sign(SECRET, original, Clock.systemUTC());
+        String current = "fixture-new-billing-key-".repeat(2);
+        assertEquals(200, new InternalUsageController(service, current, SECRET).report(original, signed).getStatusCode().value());
+        assertEquals(403, new InternalUsageController(service, current, SECRET).report(batch(3, "TENANT_A"), signed).getStatusCode().value());
+        assertEquals(403, new InternalUsageController(service, current).report(original, signed).getStatusCode().value());
+        verify(service).report(original);
+    }
+
     @Test void invalidIdentityDateCountersAndStorageAreRejectedBeforeHashing() {
         String id = UUID.randomUUID().toString();
         assertThrows(IllegalArgumentException.class,()->new UsageBatch("bad","TENANT_A",LocalDate.now(),0,0,0,0,BigDecimal.ZERO));

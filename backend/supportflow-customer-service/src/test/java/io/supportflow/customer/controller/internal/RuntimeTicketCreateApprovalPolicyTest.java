@@ -10,6 +10,7 @@ import io.supportflow.customer.service.bot.AgentTicketArguments;
 import io.supportflow.customer.service.ticket.TicketService;
 import io.supportflow.customer.testkit.RuntimeReceiverStub;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -62,7 +63,7 @@ class RuntimeTicketCreateApprovalPolicyTest {
     @Test
     void productionDefaultRequiresApprovalForEveryTenantWithoutCouplingToNoticeTenant() throws Exception {
         Constructor<?> autowiredCtor = java.util.Arrays.stream(RuntimeTicketCreateController.class.getConstructors())
-                .filter(c -> c.getParameterCount() == 10)
+                .filter(c -> c.isAnnotationPresent(Autowired.class))
                 .findFirst()
                 .orElseThrow();
         Parameter reqApprovalParam = autowiredCtor.getParameters()[6];

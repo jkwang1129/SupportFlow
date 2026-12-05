@@ -38,6 +38,7 @@ public final class RuntimeSourceAccessFilter extends OncePerRequestFilter {
     private final ObjectMapper mapper = new ObjectMapper().enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private final String secret;
+    private final String secondary;
     private final boolean sourceEnabled;
     private final boolean resultEnabled;
     private final boolean readToolsEnabled;
@@ -46,15 +47,26 @@ public final class RuntimeSourceAccessFilter extends OncePerRequestFilter {
 
     @Autowired
     public RuntimeSourceAccessFilter(@Value("${SUPPORTFLOW_AI_CUSTOMER_SECRET:}") String secret,
+                                     @Value("${SUPPORTFLOW_AI_CUSTOMER_SECONDARY_SECRET:}") String secondary,
                                      @Value("${supportflow.bot.runtime-source-enabled:false}") boolean enabled,
                                      @Value("${supportflow.bot.runtime-result-enabled:false}") boolean resultEnabled,
                                      @Value("${supportflow.bot.runtime-read-tools-enabled:false}") boolean readToolsEnabled,
                                      @Value("${supportflow.bot.runtime-ticket-create-enabled:false}") boolean ticketCreateEnabled,
                                      @Value("${SUPPORTFLOW_CUSTOMER_REALTIME_SECRET:}") String realtime,
                                      @Value("${SUPPORTFLOW_CUSTOMER_OPS_SECRET:}") String ops,
-                                     @Value("${SUPPORTFLOW_CUSTOMER_TENANT_SECRET:}") String tenant) {
-        this(secret, enabled, resultEnabled, readToolsEnabled,ticketCreateEnabled, List.of(realtime, ops, tenant), Clock.systemUTC());
+                                     @Value("${SUPPORTFLOW_CUSTOMER_TENANT_SECRET:}") String tenant,
+                                     @Value("${SUPPORTFLOW_CUSTOMER_REALTIME_SECONDARY_SECRET:}") String realtimeSecondary,
+                                     @Value("${SUPPORTFLOW_CUSTOMER_OPS_SECONDARY_SECRET:}") String opsSecondary,
+                                     @Value("${SUPPORTFLOW_CUSTOMER_TENANT_SECONDARY_SECRET:}") String tenantSecondary) {
+        this(secret, secondary, enabled, resultEnabled, readToolsEnabled, ticketCreateEnabled,
+                List.of(realtime, ops, tenant, realtimeSecondary, opsSecondary, tenantSecondary), Clock.systemUTC());
     }
+
+    public RuntimeSourceAccessFilter(String secret, boolean enabled, boolean resultEnabled, boolean readToolsEnabled,
+                                     boolean ticketCreateEnabled, String realtime, String ops, String tenant) {
+        this(secret, enabled, resultEnabled, readToolsEnabled, ticketCreateEnabled, List.of(realtime, ops, tenant), Clock.systemUTC());
+    }
+
     public RuntimeSourceAccessFilter(String secret,boolean enabled,boolean resultEnabled,boolean readToolsEnabled,String realtime,String ops,String tenant){
         this(secret,enabled,resultEnabled,readToolsEnabled,false,List.of(realtime,ops,tenant),Clock.systemUTC());
     }
@@ -74,10 +86,19 @@ public final class RuntimeSourceAccessFilter extends OncePerRequestFilter {
         this(secret,enabled,resultEnabled,readToolsEnabled,false,otherSecrets,clock);
     }
     RuntimeSourceAccessFilter(String secret, boolean enabled, boolean resultEnabled, boolean readToolsEnabled,boolean ticketCreateEnabled, List<String> otherSecrets, Clock clock) {
+        this(secret, "", enabled, resultEnabled, readToolsEnabled, ticketCreateEnabled, otherSecrets, clock);
+    }
+    RuntimeSourceAccessFilter(String secret, String secondary, boolean enabled, boolean resultEnabled,
+                              boolean readToolsEnabled, boolean ticketCreateEnabled, List<String> otherSecrets, Clock clock) {
         if ((enabled || resultEnabled || readToolsEnabled || ticketCreateEnabled) && !CustomerInternalCredential.usable(secret)) throw new IllegalArgumentException("Runtime service credential is not configured");
-        if (CustomerInternalCredential.usable(secret) && otherSecrets.stream().filter(CustomerInternalCredential::usable).anyMatch(secret::equals))
+        if (!secondary.isBlank() && !CustomerInternalCredential.usable(secondary))
+            throw new IllegalArgumentException("Runtime alternate credential is too short");
+        if (otherSecrets.stream().filter(CustomerInternalCredential::usable)
+                .anyMatch(candidate -> candidate.equals(secret) || candidate.equals(secondary)))
             throw new IllegalArgumentException("Runtime source credential must be distinct from other callers");
-        this.secret = secret; this.sourceEnabled = enabled; this.resultEnabled=resultEnabled; this.readToolsEnabled=readToolsEnabled; this.ticketCreateEnabled=ticketCreateEnabled; this.clock = clock;
+        this.secret = secret; this.secondary = secondary; this.sourceEnabled = enabled;
+        this.resultEnabled = resultEnabled; this.readToolsEnabled = readToolsEnabled;
+        this.ticketCreateEnabled = ticketCreateEnabled; this.clock = clock;
     }
 
     @Override protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
@@ -94,7 +115,15 @@ public final class RuntimeSourceAccessFilter extends OncePerRequestFilter {
         String tenant = tenants.getFirst();
         String canonical = String.join("\n", AUDIENCE, "ai", parsed.group(1), request.getMethod(), request.getRequestURI(),
                 request.getQueryString() == null ? "" : request.getQueryString(), tenant, parsed.group(2));
-        if (expiry <= now || expiry > now + 35 || !MessageDigest.isEqual(HexFormat.of().parseHex(parsed.group(3)), mac(canonical))) {
+        if (expiry <= now || expiry > now + 35) {
+            reject(response, 401, "Invalid runtime service credential"); return;
+        }
+        byte[] signature = HexFormat.of().parseHex(parsed.group(3));
+        boolean verified = MessageDigest.isEqual(signature, mac(canonical, secret));
+        if (CustomerInternalCredential.usable(secondary) && !secret.equals(secondary)) {
+            verified |= MessageDigest.isEqual(signature, mac(canonical, secondary));
+        }
+        if (!verified) {
             reject(response, 401, "Invalid runtime service credential"); return;
         }
         var route = ROUTE.matcher(path);
@@ -150,9 +179,9 @@ public final class RuntimeSourceAccessFilter extends OncePerRequestFilter {
         chain.doFilter(request, response);
     }
 
-    private byte[] mac(String value) {
+    private static byte[] mac(String value, String key) {
         try {
-            var mac = Mac.getInstance("HmacSHA256"); mac.init(new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+            var mac = Mac.getInstance("HmacSHA256"); mac.init(new SecretKeySpec(key.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
             return mac.doFinal(value.getBytes(StandardCharsets.UTF_8));
         } catch (java.security.GeneralSecurityException unavailable) { throw new IllegalStateException("Runtime authentication unavailable", unavailable); }
     }

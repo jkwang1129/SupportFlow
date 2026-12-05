@@ -5,6 +5,7 @@ import io.supportflow.common.context.TenantContext;
 import io.supportflow.realtime.client.SessionApiClient;
 import io.supportflow.realtime.ws.RealtimeWebSocketHandler;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -18,14 +19,22 @@ import java.util.Collections;
 @RestController
 public final class TicketNoticeController {
     private final String secret;
+    private final String secondary;
     private final SessionApiClient sessions;
     private final RealtimeWebSocketHandler realtime;
 
+    @Autowired
     public TicketNoticeController(@Value("${SUPPORTFLOW_CUSTOMER_REALTIME_SECRET:}") String secret,
+                                  @Value("${SUPPORTFLOW_CUSTOMER_REALTIME_SECONDARY_SECRET:}") String secondary,
                                   SessionApiClient sessions, RealtimeWebSocketHandler realtime) {
         this.secret = secret;
+        this.secondary = secondary;
         this.sessions = sessions;
         this.realtime = realtime;
+    }
+
+    public TicketNoticeController(String secret, SessionApiClient sessions, RealtimeWebSocketHandler realtime) {
+        this(secret, "", sessions, realtime);
     }
 
     @PostMapping("/api/realtime/internal/ticket-notices/{sessionNo}/{sequence}/{messageId}")
@@ -34,7 +43,7 @@ public final class TicketNoticeController {
         var tenants = Collections.list(request.getHeaders(TenantContext.HEADER_TENANT_CODE));
         var signatures = Collections.list(request.getHeaders(CustomerInternalCredential.HEADER));
         if (tenants.size() != 1 || signatures.size() != 1
-                || !CustomerInternalCredential.verify(signatures.getFirst(), secret,
+                || !CustomerInternalCredential.verify(signatures.getFirst(), secret, secondary,
                         CustomerInternalCredential.Caller.CUSTOMER_NOTICE, request.getMethod(),
                         request.getRequestURI(), request.getQueryString(), tenants.getFirst(), Clock.systemUTC())) {
             return ResponseEntity.status(401).build();

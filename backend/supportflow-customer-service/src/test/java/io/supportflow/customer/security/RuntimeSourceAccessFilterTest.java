@@ -61,6 +61,18 @@ class RuntimeSourceAccessFilterTest {
         assertEquals(401, reject(request));
     }
 
+    @Test void secondaryKeyPreservesTheOriginalBodyAndAuthorizationChecks() throws Exception {
+        String current = "fixture-runtime-active-".repeat(2);
+        Clock clock = Clock.fixed(Instant.ofEpochSecond(NOW), ZoneOffset.UTC);
+        var rotating = new RuntimeSourceAccessFilter(current, KEY, true, false, false, false, List.of(), clock);
+        var request = request("POST", PATH, "TENANT_A", new byte[]{'{','}'}, NOW + 20);
+        var called = new AtomicBoolean();
+        rotating.doFilter(request, new MockHttpServletResponse(), (ignored, response) -> called.set(true));
+        assertTrue(called.get());
+        assertThrows(IllegalArgumentException.class,
+                () -> new RuntimeSourceAccessFilter(current, KEY, true, false, false, false, List.of(KEY), clock));
+    }
+
     @Test void signatureBindsMethodRawPathQueryTenantBodyAndExpiry() throws Exception {
         for (String tamper : new String[]{"method","path","query","tenant","body","expired","far-future"}) {
             var request = request("POST", PATH, "TENANT_A", new byte[]{'{','}'}, NOW+20);
