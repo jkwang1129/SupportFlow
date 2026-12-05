@@ -5,12 +5,13 @@
 | 门禁 | 命令 | 实测与原始报告 |
 | --- | --- | --- |
 | Java 双副本登录状态 | `python scripts/verify/test-production-compose-smoke.py --coordination` | 两副本跨节点签发、消费和冷却，二次验证码并发时仅一次成功。见 `acceptance-otp-coordination.json`。 |
-| 前版回滚 SQL 与当前 Schema | `python scripts/verify/test-migration-rollback-compat.py`、`python scripts/verify/test-schema-drift.py` | 验证 `ai_db_020`、`customer_db_019`、`ops_db_003`、`user_db_003` 的升级和前版 SQL。六库共 117 张表，拒绝 16 类 SQL 漂移与 3 类元数据漂移。 |
+| 前版回滚 SQL 与当前 Schema | `python scripts/verify/test-migration-rollback-compat.py`、`python scripts/verify/test-schema-drift.py` | 验证 `ai_db_020`、`customer_db_020`、`ops_db_003`、`user_db_003` 的升级和前版 SQL。六库共 118 张表，拒绝 16 类 SQL 漂移与 3 类元数据漂移。 |
 | PostgreSQL WAL 归档与 RustFS 共同恢复点 | `python scripts/verify/test-postgres-pitr.py --scale 1` | 提升到时间线 2，恢复预定 LSN。已确认的恢复点前两条记录均保留，恢复点后记录排除。六库、4 条活跃对象引用、205 个对象及 HNSW 检索校验通过，存储层耗时 16.328 秒。见 `acceptance-postgres-pitr-scale.json`。 |
 | Runtime Java/Python 工单与结果交付 | `python scripts/verify/test-agent-runtime.py --with-java-delivery` | 493 项 PG 用例通过。5 条真实进程审批、3 条旧版工单 API、10 条旧版副作用工具、10 条跨服务轨迹，以及回复丢确认后核销通过。见 `acceptance-ticket-gate-rerun.log`。 |
 | PostgreSQL 主备切换与复归 | `python scripts/verify/test-postgres-ha-failover.py --jdbc-jar <本地驱动>` | JDBC 和 psycopg 找到新主，40 条确认写入全部保留。2.875 秒恢复首次写入，15.578 秒完成备库重建、只读校验与重新同步。见 `acceptance-postgres-ha-rejoin.json`。 |
 | JWT 与 WebSocket 轮换 | `python scripts/verify/test-production-compose-smoke.py --rotation` | 使用独立生产 Compose 夹具验证坐席与访客重连、访客 SYNC 补拉、旧钥撤销及 Java/Python 混合 HMAC。见 `acceptance-ws-rotation.json`。 |
 | WebSocket 多副本消息交付 | `python scripts/verify/test-production-compose-smoke.py --realtime-feed` | 两个实时节点验证跨节点消息幂等投递、坐席内部备注、同号异租户隔离、数据库监听断开补齐和访客重连 SYNC。受限数据库角色无法读取消息正文。客服真库回归通过 Java 191 项、Python 37 项。见 `acceptance-realtime-feed.json` 和 `acceptance-realtime-customer-rls.log`。 |
+| WebSocket 访客在线状态和离线超时 | `python scripts/verify/test-production-compose-smoke.py --realtime-feed` | 坐席从另一节点读取同租户访客在线快照。单条连接断开不清除另一条连接。强制终止节点后观察租约自然到期，两个扫表副本仅产生一条关闭事件，异租户同号会话仍在线。真库回归 Java 191 项、Python 37 项通过。见 `acceptance-visitor-presence.json` 和 `acceptance-visitor-presence-customer-rls.log`。 |
 | Snowflake 多服务租约 | `python scripts/verify/test-snowflake-worker-lease.py`、`python scripts/verify/test-production-compose-smoke.py --coordination` | 真 PostgreSQL 验证 20,000 个并发 ID、失租拒绝和复用上界。两个用户服务副本实际写入的 ID 分别使用 Worker 69 与 70。同宿主机 HA 演练保留租约时间上界。见 `acceptance-snowflake-worker-lease.log`、`acceptance-snowflake-compose.json`、`acceptance-snowflake-ha.json`。 |
 | 月度出账多节点调度 | `python scripts/verify/test-production-compose-smoke.py --billing-schedule` | 两个计费副本争用同一数据库锁。停止首个出账副本后，另一副本补齐遗漏租户。重复触发保留既有账单，计费 Maven 模块通过。见 `acceptance-billing-schedule.json`。 |
 | 上一版镜像回滚 | `python scripts/verify/test-production-compose-smoke.py --image-project <候选项目> --rollback-image-project <上一版项目>` | 从 `964dc15` 构建本地上一版镜像。按三个不同的镜像 ID 替换用户、客服、AI 后，22.75 秒内完成登录与访客回复。六库迁移历史、两个 Runtime 回执在往返切换后保持一致。见 `acceptance-previous-image-rollback.json`。 |

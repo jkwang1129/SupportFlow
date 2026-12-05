@@ -36,6 +36,8 @@
 
 实时服务升级前执行 `customer_db_019`，配置独立的 `SUPPORTFLOW_REALTIME_FEED_DB_PASSWORD`，并向现有客服库重新执行运行角色授权。就绪探针确认实时节点可以读取会话消息序号。PostgreSQL 在消息事务提交后唤醒节点，通知不含正文或身份信息。监听中断期间，节点会按持久化序号补齐消息，正文经客服服务的签名接口按会话权限读取。所有实时副本完成升级后，运行 `test-production-compose-smoke.py --realtime-feed` 验证跨节点普通消息、内部备注和断线补拉。
 
+访客在线状态使用 `customer_db_020`。客服和实时服务使用相同的 `SUPPORTFLOW_WS_CLUSTER_PRESENCE` 和 `SUPPORTFLOW_WS_VISITOR_OFFLINE_CLOSE_MINUTES`。多副本滚动升级前将离线自动结束阈值设为 `0`，先部署新版客服，再更新全部实时副本并验证跨节点在线快照，最后恢复约定的阈值。实时节点每十秒续约，数据库租约 45 秒到期。节点在无法续约时先停止接收已失去本地许可的访客连接帧。访客自动结束由客服事务锁定会话并复核所有租约后执行。关闭共享状态开关的应用回滚使用单实时副本。
+
 ## 3. Feature Flag 渐进放量建议
 
 1. 初始阶段保持所有 `SUPPORTFLOW_BOT_RUNTIME_*` 与 `SUPPORTFLOW_AI_*_ENABLED` 为默认 `false`，验证基础多租户认证、WebSocket、RAG 与计费通路。

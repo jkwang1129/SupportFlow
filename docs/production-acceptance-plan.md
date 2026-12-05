@@ -27,6 +27,7 @@
 | Snowflake Worker ID | 验证冲突、失租和编号复用。单节点回退期间保留集群唯一编号。 |
 | 全局定时任务协调 | 按任务或共享同一执行约束的任务组提交，验证双实例、重复触发与接管。 |
 | WebSocket 多节点通知 | 验证跨节点推送、同号双租户、重连补拉和可见性。保留客户端按序补拉能力。 |
+| WebSocket 访客在线状态 | 验证降级、节点崩溃、租约到期和一次关闭。混合版本部署期间暂停自动结束会话。 |
 | Handoff 结果协议 | 对 Java、Python、回执和兼容迁移一起验证。回退前停止引入新协议写入，处置已接收的 Run。 |
 | RAG、模型配额、评测和 Trace | 按索引版本、配额治理、用量账本、评测和遥测拆分，各自保留复跑证据。 |
 | 镜像发布和灰度 | 固定候选和 `N-1` 镜像摘要，在升级后的 Schema 上验证上一版实际读写。 |
@@ -105,7 +106,7 @@
 - **JWT 与 HMAC 双密钥轮换。** JWT 覆盖 Gateway、六个 Java 服务以及坐席和访客 Token。使用 `SUPPORTFLOW_JWT_SECRET`、`SUPPORTFLOW_JWT_SECONDARY_SECRET` 执行验签方先行、签发方切换、旧密钥撤销。按实际 Token 有效期和时钟偏差设置宽限期。HMAC 按调用方和签验协议逐组演练。复用已有本地双密钥和撤旧证据，在预生产补验在途请求、现有 WebSocket 连接及断线重连，并记录轮换时间线和验签命中计数。
 - **登录状态。** `CaptchaStore`、`LoginGuard` 已通过本地双副本验证，在同拓扑预生产复验。将 `PasswordResetStore`、`RegisterCodeStore`、`TwoFactorStore` 的验证码、冷却和尝试计数接入 PostgreSQL，验证异节点消费、并发只消费一次、过期及次数上限。
 - **Snowflake。** 在 PostgreSQL 原子分配并续租 Worker ID。每次发号检查安全租期和持久化时间上界。编号回收后新实例从旧持有者已保留的时间窗口之后发号。验收覆盖重复配置、失租、进程挂起后恢复、主备切换、编号复用和回拨。
-- **定时任务。** 逐项登记 12 个 `@Scheduled`。本机连接清理和 Gateway 本机计数由各实例运行。队列用 `FOR UPDATE SKIP LOCKED` 领取。关闭离线会话前按租户和会话确认全节点无有效连接，并由业务写入侧在同一协调边界复核。全局互斥使用有明确作用域的 Advisory Lock，同周期最多一次另用持久化周期或业务幂等键。逐项验证 SLA、质检、邮件、用量、对账、标签和指标聚合的接管和副作用幂等。[PostgreSQL 17 队列行锁](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE)
+- **定时任务。** 逐项登记基线的 12 个 `@Scheduled` 及新增的访客心跳。本机连接清理和 Gateway 本机计数由各实例运行。队列用 `FOR UPDATE SKIP LOCKED` 领取。关闭离线会话前按租户和会话确认全节点无有效连接，并由业务写入侧在同一协调边界复核。全局互斥使用有明确作用域的 Advisory Lock，同周期最多一次另用持久化周期或业务幂等键。逐项验证 SLA、质检、邮件、用量、对账、标签和指标聚合的接管和副作用幂等。[PostgreSQL 17 队列行锁](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE)
 - **WebSocket。** 在业务事务中保存可恢复的通知事件引用，`LISTEN/NOTIFY` 唤醒各节点。通知投递前核对租户与可见性，按事件标识去重、按会话序号补齐。双节点验证同号会话、不同主体、内部备注、节点掉线和 `SYNC` 恢复。在线状态按节点连接设置过期时间。日志和实际导出的 Trace 用合成敏感值做脱敏验证。[PostgreSQL 17 通知语义](https://www.postgresql.org/docs/17/sql-notify.html)
 
 **退出条件**是原清单的六项安全验收、多实例认证、ID 分配和任务协调都有实测证据，并覆盖数据库切换和节点重启。
@@ -116,6 +117,7 @@
 | `BillingUsageReporter.flush` | 保留实例本地待上报用量与持久批次。事件封口用数据库锁，接收按租户和批次 ID 幂等。继续验证两个实例并发传输、重试状态与席位和存储快照。 |
 | `ObservabilityEvaluator.evaluate` | 启用实际调度。自动和人工入口协调同一评估，按告警事件 ID 验证通知的提交、回执丢失及重试。 |
 | `RealtimeWebSocketHandler.closeOfflineSessions` | 关闭会话前检查全节点 Presence，业务写入侧按同一会话键复核。 |
+| `PostgresVisitorPresence.heartbeat` | 各实时副本仅续约自己的访客连接。验证断开不影响同一会话的其它连接，副本退出后租约自动到期。 |
 | `IdleConnectionMonitor.sweep` | 只关闭本机连接，由每个实时副本运行。 |
 | `TenantUsageReporter.flush` | 每个 Gateway 副本处理自己的本地计数，持久化上报总量与重复请求验证覆盖双副本。 |
 | 客服 SLA 扫描 | 按任务互斥，验证重复周期、单节点退出及同一工单状态的通知幂等。 |
