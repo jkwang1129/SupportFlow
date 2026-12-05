@@ -28,6 +28,7 @@ supportflow:
     jwt-expire-seconds: ${SUPPORTFLOW_JWT_EXPIRE_SECONDS:43200}
     # 验证码调试模式：仅本地联调时显式开启，默认与生产必须为 false
     captcha-debug: ${SUPPORTFLOW_CAPTCHA_DEBUG:false}
+    postgres-login-state: ${SUPPORTFLOW_AUTH_POSTGRES_LOGIN_STATE:false}
     # 忘记密码验证码调试模式：默认关闭，仅在本地未配置 SMTP 需联调时用环境变量置 true
     reset-code-debug: ${SUPPORTFLOW_RESET_CODE_DEBUG:false}
     # 登录双因素验证码调试模式：默认关闭。开启后登录响应里会带 debugCode（明文验证码），

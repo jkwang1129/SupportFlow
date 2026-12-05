@@ -88,6 +88,11 @@ REVOKE ALL ON SCHEMA public FROM supportflow_user,supportflow_tenant,supportflow
 REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO supportflow_user;
 GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO supportflow_user;
+DO $$ BEGIN
+ IF to_regclass('public.auth_captcha_challenge') IS NOT NULL THEN
+   REVOKE UPDATE,TRUNCATE ON public.auth_captcha_challenge FROM supportflow_user;
+ END IF;
+END $$;
 GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO supportflow_user;
 \connect tenant_db
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM supportflow_user,supportflow_tenant,supportflow_customer,supportflow_billing,supportflow_ops,supportflow_ai,supportflow_kb,supportflow_customer_platform;

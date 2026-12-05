@@ -11,7 +11,9 @@ import org.springframework.web.client.RestClient;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -22,7 +24,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * ops 不可用时用<b>保守默认值</b>（5 次 / 15 分钟、白名单不生效）：宁可保护弱一点，
  * 也不能因为运维服务抖一下就把所有人锁在门外。</p>
  *
- * <p>锁定状态放在进程内存里（和验证码同一套做法，单机够用）；生产多实例时应换成 Redis。</p>
+ * <p>生产使用 PostgreSQL 存储锁定状态，单进程开发模式继续使用内存。</p>
  */
 @Component
 public class LoginGuard {
@@ -33,6 +35,7 @@ public class LoginGuard {
     private static final long CACHE_MILLIS = 30_000L;
 
     private final RestClient restClient;
+    private final PostgresLoginState shared;
     /** 账号 → [失败次数, 锁定到（epoch 秒，0 表示没锁）] */
     private final Map<String, long[]> failures = new ConcurrentHashMap<>();
 
@@ -49,10 +52,15 @@ public class LoginGuard {
         this(baseUrl, "");
     }
 
+    public LoginGuard(String baseUrl, String secret) {
+        this(baseUrl, secret, Optional.empty());
+    }
+
     @Autowired
     public LoginGuard(
             @Value("${supportflow.ops.internal-base-url:http://127.0.0.1:9095}") String baseUrl,
-            @Value("${SUPPORTFLOW_OPS_USER_SECRET:}") String secret) {
+            @Value("${SUPPORTFLOW_OPS_USER_SECRET:}") String secret,
+            Optional<PostgresLoginState> shared) {
         RestClient.Builder builder = RestClient.builder().baseUrl(baseUrl)
                 .requestFactory(new SimpleClientHttpRequestFactory() {{
                     setConnectTimeout(Duration.ofSeconds(1));
@@ -62,11 +70,16 @@ public class LoginGuard {
             builder.requestInterceptor(InternalServiceAuth.signer(secret, "USER", "ops", "ops:security:login-policy:read"));
         }
         this.restClient = builder.build();
+        this.shared = shared.orElse(null);
     }
 
     /** 是否被锁定；被锁定时返回剩余分钟（0 表示没锁） */
     public int lockedMinutes(String account) {
-        long[] state = failures.get(normalize(account));
+        String key = normalize(account);
+        if (shared != null) {
+            return shared.lockedMinutes(key);
+        }
+        long[] state = failures.get(key);
         if (state == null) {
             return 0;
         }
@@ -81,21 +94,31 @@ public class LoginGuard {
     public void recordFailure(String account) {
         refreshPolicy();
         String key = normalize(account);
+        if (shared != null) {
+            if (shared.recordFailure(key, failThreshold, lockMinutes)) {
+                log.warn("账号连续失败达到阈值，已锁定 {} 分钟 threshold={}", lockMinutes, failThreshold);
+            }
+            return;
+        }
         long[] state = failures.computeIfAbsent(key, k -> new long[]{0L, 0L});
         synchronized (state) {
             state[0]++;
             if (failThreshold > 0 && state[0] >= failThreshold) {
                 state[1] = Instant.now().getEpochSecond() + (long) lockMinutes * 60;
                 state[0] = 0;
-                log.warn("账号连续失败达到阈值，已锁定 {} 分钟 account={} threshold={}",
-                        lockMinutes, key, failThreshold);
+                log.warn("账号连续失败达到阈值，已锁定 {} 分钟 threshold={}", lockMinutes, failThreshold);
             }
         }
     }
 
     /** 登录成功清空失败计数 */
     public void recordSuccess(String account) {
-        failures.remove(normalize(account));
+        String key = normalize(account);
+        if (shared != null) {
+            shared.clearFailure(key);
+            return;
+        }
+        failures.remove(key);
     }
 
     /** IP 是否允许登录（白名单没开就一律允许） */
@@ -175,6 +198,6 @@ public class LoginGuard {
     }
 
     private static String normalize(String account) {
-        return account == null ? "" : account.trim().toLowerCase();
+        return account == null ? "" : account.trim().toLowerCase(Locale.ROOT);
     }
 }

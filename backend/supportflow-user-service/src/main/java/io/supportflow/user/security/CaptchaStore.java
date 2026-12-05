@@ -1,18 +1,15 @@
 package io.supportflow.user.security;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.security.SecureRandom;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * 图形验证码内存存储（单机演示用）。
- *
- * <p>生产建议替换为 Redis（key: captcha:{id}，TTL 5 分钟），
- * 本类已按同样的“一次有效、过期作废”语义实现。
- */
+/** 图形验证码签发与一次性消费。生产可使用 PostgreSQL 共享状态。 */
 @Component
 public class CaptchaStore {
 
@@ -26,6 +23,16 @@ public class CaptchaStore {
 
     private final SecureRandom random = new SecureRandom();
     private final Map<String, Entry> store = new ConcurrentHashMap<>();
+    private final PostgresLoginState shared;
+
+    @Autowired
+    public CaptchaStore(Optional<PostgresLoginState> shared) {
+        this.shared = shared.orElse(null);
+    }
+
+    public CaptchaStore() {
+        this(Optional.empty());
+    }
 
     /**
      * 生成验证码并保存。
@@ -33,8 +40,12 @@ public class CaptchaStore {
      * @return 验证码 ID
      */
     public String create(String code) {
-        evictExpired();
         String id = UUID.randomUUID().toString().replace("-", "");
+        if (shared != null) {
+            shared.saveCaptcha(id, code, MAX_SIZE, (int) (EXPIRE_MILLIS / 1000));
+            return id;
+        }
+        evictExpired();
         if (store.size() >= MAX_SIZE) {
             // 超限时先清掉最早的一条，避免被刷爆内存
             String oldest = store.entrySet().iterator().next().getKey();
@@ -50,6 +61,9 @@ public class CaptchaStore {
     public boolean verify(String id, String code) {
         if (id == null || code == null) {
             return false;
+        }
+        if (shared != null) {
+            return shared.verifyCaptcha(id, code);
         }
         Entry entry = store.remove(id);
         if (entry == null || entry.expireAt() < System.currentTimeMillis()) {

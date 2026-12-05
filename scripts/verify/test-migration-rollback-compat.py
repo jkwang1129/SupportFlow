@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def main() -> int:
     plans = load_plan()
-    upgrading = {"customer_db", "ai_db", "ops_db"}
+    upgrading = {"customer_db", "ai_db", "ops_db", "user_db"}
     verified_upgrades = []
     with disposable_postgres() as (connect, environment):
         # 1. Apply the predecessor for each database changed by this release.

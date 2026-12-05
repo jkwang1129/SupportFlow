@@ -14434,6 +14434,104 @@
       "format": 1,
       "functions": {},
       "tables": {
+        "auth_captcha_challenge": {
+          "columns": {
+            "captcha_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(32)"
+            },
+            "code_mac": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bytea"
+            },
+            "expires_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            }
+          },
+          "constraints": {
+            "auth_captcha_challenge_captcha_id_check": "CHECK (((captcha_id)::text ~ '^[0-9a-f]{32}$'::text))",
+            "auth_captcha_challenge_code_mac_check": "CHECK ((octet_length(code_mac) = 32))",
+            "auth_captcha_challenge_pkey": "PRIMARY KEY (captcha_id)"
+          },
+          "indexes": {
+            "auth_captcha_challenge_expiry_idx": {
+              "definition": "CREATE INDEX auth_captcha_challenge_expiry_idx ON public.auth_captcha_challenge USING btree (expires_at)",
+              "valid": true
+            },
+            "auth_captcha_challenge_pkey": {
+              "definition": "CREATE UNIQUE INDEX auth_captcha_challenge_pkey ON public.auth_captcha_challenge USING btree (captcha_id)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": false,
+            "forced": false,
+            "policies": {}
+          }
+        },
+        "auth_login_failure": {
+          "columns": {
+            "account_mac": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bytea"
+            },
+            "expires_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "failed_count": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "integer"
+            },
+            "locked_until": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "timestamp with time zone"
+            }
+          },
+          "constraints": {
+            "auth_login_failure_account_mac_check": "CHECK ((octet_length(account_mac) = 32))",
+            "auth_login_failure_check": "CHECK (((locked_until IS NULL) OR (locked_until <= expires_at)))",
+            "auth_login_failure_failed_count_check": "CHECK ((failed_count >= 0))",
+            "auth_login_failure_pkey": "PRIMARY KEY (account_mac)"
+          },
+          "indexes": {
+            "auth_login_failure_expiry_idx": {
+              "definition": "CREATE INDEX auth_login_failure_expiry_idx ON public.auth_login_failure USING btree (expires_at)",
+              "valid": true
+            },
+            "auth_login_failure_pkey": {
+              "definition": "CREATE UNIQUE INDEX auth_login_failure_pkey ON public.auth_login_failure USING btree (account_mac)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": false,
+            "forced": false,
+            "policies": {}
+          }
+        },
         "login_log": {
           "columns": {
             "browser": {
@@ -15453,6 +15551,10 @@
       {
         "checksum": "64f0735fc5a3ebae3d44337131b79c9ed7b228c92b42de57028a4f5c5d2b949e",
         "version": "001"
+      },
+      {
+        "checksum": "35471b6591d063603460bb90791927852e160171e0d651d3462c50769cc510fe",
+        "version": "002"
       }
     ]
   }

@@ -89,7 +89,7 @@ def test_environment() -> dict[str, str]:
     return environment
 
 
-def write_override(path: Path, project: str, image_project: str | None, monitoring: bool) -> None:
+def write_override(path: Path, project: str, image_project: str | None, monitoring: bool, coordination: bool) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -114,18 +114,22 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
         services['prometheus'] = {'ports': ['127.0.0.1::9090'], 'networks': ['supportflow-internal', 'smoke-edge']}
         services['synthetic-model']['ports'] = ['127.0.0.1::9088']
         services['synthetic-model']['networks'].append('smoke-edge')
+    if coordination:
+        services['user-service']['ports'] = ['127.0.0.1::9091']
+        services['user-service']['networks'] = ['supportflow-internal', 'smoke-edge']
     path.write_text(json.dumps({
         'services': services,
         'networks': {'supportflow-internal': {'internal': True}, 'smoke-edge': {}},
     }), encoding='utf-8')
 
 
-def run(project: str, directory: Path, image_project: str | None, monitoring: bool) -> dict:
+def run(project: str, directory: Path, image_project: str | None,
+        monitoring: bool, rotation: bool, coordination: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
-    write_override(override, project, image_project, monitoring)
+    write_override(override, project, image_project, monitoring, coordination)
     environment = test_environment()
     compose = ['docker', 'compose', '--project-name', project, '--env-file', str(env_file),
                '-f', str(ROOT / 'compose.production.yaml')]
@@ -148,8 +152,8 @@ def run(project: str, directory: Path, image_project: str | None, monitoring: bo
         return subprocess.run([*compose, *selected, *args], cwd=ROOT, env=environment,
                               check=True, text=True, encoding='utf-8', **kwargs)
 
-    def port(service, container_port):
-        address = docker('port', service, str(container_port), capture_output=True).stdout.strip()
+    def port(service, container_port, index=1):
+        address = docker('port', '--index', str(index), service, str(container_port), capture_output=True).stdout.strip()
         return int(address.rsplit(':', 1)[1])
 
     # Reuse the browser-facing login, enrollment and WebSocket fixture.
@@ -282,6 +286,17 @@ def run(project: str, directory: Path, image_project: str | None, monitoring: bo
                     'SELECT run_id,trace_id,traceparent FROM agent_run WHERE tenant_code=%s AND run_id=ANY(%s) ORDER BY run_id',
                     (tenant_code, runtime_run_ids),
                 ).fetchall() == traces
+            if rotation:
+                from fixtures.compose_rotation_fixture import rotate_jwt, rotate_runtime_signing
+                previous_runtime_key = rotate_runtime_signing(docker, environment)
+                rotated_reply = ask(tenant_channel, "你好")
+                with psycopg.connect(dbname='customer_db', **dsn) as customer:
+                    assert customer.execute(
+                        """SELECT count(*) FROM agent_event_outbox e JOIN agent_result_receipt r
+                           ON r.tenant_code=e.tenant_code AND r.run_id=e.run_id
+                           WHERE e.tenant_code=%s AND e.session_no=%s AND r.operation='session.reply'""",
+                        (tenant_code, rotated_reply),
+                    ).fetchone()[0] == 1
             docker('stop', 'ai-worker', profile='runtime')
             environment.update(
                 SUPPORTFLOW_AI_RUNTIME_API_ENABLED='false',
@@ -302,6 +317,20 @@ def run(project: str, directory: Path, image_project: str | None, monitoring: bo
                     'SELECT count(*) FROM agent_result_receipt WHERE tenant_code=%s AND run_id=ANY(%s)',
                     (tenant_code, runtime_run_ids),
                 ).fetchone()[0] == 2
+            rotation_evidence = {}
+            if rotation:
+                rotation_evidence = rotate_jwt(
+                    docker, environment, [s for s in SERVICES if s not in ('ai-service', 'frontend')],
+                    client, ADMIN_EMAIL, admin_password, admin, previous_runtime_key,
+                )
+            coordination_evidence = {}
+            if coordination:
+                from fixtures.compose_login_coordination_fixture import verify_shared_login
+                with psycopg.connect(dbname='ops_db', **dsn) as ops:
+                    threshold = ops.execute(
+                        'SELECT coalesce((SELECT login_fail_threshold FROM security_policy WHERE NOT is_deleted LIMIT 1), 5)'
+                    ).fetchone()[0]
+                coordination_evidence = verify_shared_login(docker, port, ADMIN_EMAIL, admin_password, threshold)
             frontend_logs = docker('logs', '--no-color', 'frontend', capture_output=True).stdout
             assert all(token not in frontend_logs for token in visitor_tokens)
         result = {'stack': 'production_compose', 'provider': 'local_synthetic',
@@ -309,6 +338,10 @@ def run(project: str, directory: Path, image_project: str | None, monitoring: bo
                   'runtime_terminal_state': 'SUCCEEDED', 'excluded_tenant_remained_on_legacy': True,
                   'websocket_tokens_absent_from_frontend_access_logs': True, 'matching_runtime_trace_receipts': 2,
                   'flag_rollback_legacy_reply_with_durable_receipts_preserved': True}
+        if rotation:
+            result['rotation'] = rotation_evidence
+        if coordination:
+            result['java_login_coordination'] = coordination_evidence
         if monitoring:
             from fixtures.compose_monitoring_fixture import verify_notifications
             result['monitoring'] = verify_notifications(docker, port('prometheus', 9090), port('synthetic-model', 9088))
@@ -330,11 +363,14 @@ def main():
     parser.add_argument('--output', type=Path)
     parser.add_argument('--image-project', help='Use images built locally by this Compose project')
     parser.add_argument('--monitoring', action='store_true', help='Exercise Prometheus and a local Alertmanager webhook')
+    parser.add_argument('--rotation', action='store_true', help='Exercise mixed signing keys on the disposable stack')
+    parser.add_argument('--coordination', action='store_true', help='Exercise login state shared by two Java user-service replicas')
     options = parser.parse_args()
     if options.image_project and not re.fullmatch(r'[a-z0-9][a-z0-9_-]+', options.image_project):
         parser.error('Invalid image project name')
     with TemporaryDirectory(prefix='supportflow-compose-smoke-') as directory:
-        result = run('supportflow-smoke-' + secrets.token_hex(5), Path(directory), options.image_project, options.monitoring)
+        result = run('supportflow-smoke-' + secrets.token_hex(5), Path(directory), options.image_project,
+                     options.monitoring, options.rotation, options.coordination)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
