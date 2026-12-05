@@ -110,6 +110,23 @@
 
 **退出条件**是原清单的六项安全验收、多实例认证、ID 分配和任务协调都有实测证据，并覆盖数据库切换和节点重启。
 
+| 调度入口 | 并发与重复执行门禁 |
+| --- | --- |
+| `BillingStatementScheduler.generateLastMonthStatements` | 在计费库按任务互斥。以租户和账期唯一账单为已完成标记，接管时只补缺失项。 |
+| `BillingUsageReporter.flush` | 保留实例本地待上报用量与持久批次。事件封口用数据库锁，接收按租户和批次 ID 幂等。继续验证两个实例并发传输、重试状态与席位和存储快照。 |
+| `ObservabilityEvaluator.evaluate` | 启用实际调度。自动和人工入口协调同一评估，按告警事件 ID 验证通知的提交、回执丢失及重试。 |
+| `RealtimeWebSocketHandler.closeOfflineSessions` | 关闭会话前检查全节点 Presence，业务写入侧按同一会话键复核。 |
+| `IdleConnectionMonitor.sweep` | 只关闭本机连接，由每个实时副本运行。 |
+| `TenantUsageReporter.flush` | 每个 Gateway 副本处理自己的本地计数，持久化上报总量与重复请求验证覆盖双副本。 |
+| 客服 SLA 扫描 | 按任务互斥，验证重复周期、单节点退出及同一工单状态的通知幂等。 |
+| 客服排队分配 | 按任务互斥及业务状态条件校验，验证重复领取与坐席容量。 |
+| 客服质检超时 | 按任务互斥，验证相同会话的告警事件与通知去重。 |
+| 客服规则标签扫描 | 按任务互斥，以客户和标签关系核对重复扫描的结果。 |
+| 客服绩效聚合 | 按任务互斥，以租户、坐席和日期核对重算幂等。 |
+| 客服 IMAP 轮询 | 按任务互斥，使用租户、渠道和邮件 Message-ID 验证重复收信、建单与接管。 |
+
+`AgentDispatchSchedule` 使用专用线程；Outbox 领取按 PostgreSQL 行锁与 Fence 验证并行分发和接管。
+
 ### 阶段三　完成新版 Agent 业务闭环
 
 - 按租户启用可靠入队，访客消息与 Agent Outbox 同事务写入。入队时固定执行版本和回复归属。用真实入口接通 `IntentRouter`，分别验证问答、多工具任务和转人工。
