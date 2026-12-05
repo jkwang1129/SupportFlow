@@ -22,7 +22,6 @@ import org.eclipse.angus.mail.imap.IMAPStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDate;
@@ -105,7 +104,6 @@ public class MailInboundPoller {
         this.tenantListClient = tenantListClient;
     }
 
-    @Scheduled(fixedDelayString = "${supportflow.mail.inbound.interval-ms:60000}", initialDelayString = "20000")
     public void poll() {
         for (String tenant : tenantListClient.allTenantCodes()) {
             try {

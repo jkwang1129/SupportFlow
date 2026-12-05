@@ -45,7 +45,6 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -1030,7 +1029,6 @@ public class TicketService {
      * <p>为什么用轮询而不是"到期那一刻定时"：工单的截止时间是建单时算好的，
      * 期间可能改优先级、可能重开——扫当前状态永远比维护一堆定时任务简单可靠。</p>
      */
-    @Scheduled(fixedDelay = 30_000L, initialDelay = 20_000L)
     public void scheduledSlaScan() {
         for (String tenant : tenantListClient.allTenantCodes()) {
             try {

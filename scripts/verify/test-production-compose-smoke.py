@@ -138,7 +138,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
 
 def run(project: str, directory: Path, image_project: str | None,
         monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool,
-        rollback_project: str | None) -> dict:
+        rollback_project: str | None, customer_schedule: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
@@ -377,6 +377,9 @@ def run(project: str, directory: Path, image_project: str | None,
         if billing_schedule:
             from fixtures.compose_billing_schedule_fixture import verify_statement_takeover
             result['billing_schedule'] = verify_statement_takeover(docker, environment, dsn, tenant_code, control_code)
+        if customer_schedule:
+            from fixtures.compose_customer_schedule_fixture import verify_sla_takeover
+            result['customer_schedule'] = verify_sla_takeover(docker, dsn, tenant_code)
         return result
     except Exception:
         logs = docker('logs', '--no-color', '--tail', '28', capture_output=True, profile='runtime').stdout
@@ -398,6 +401,7 @@ def main():
     parser.add_argument('--rotation', action='store_true', help='Exercise mixed signing keys on the disposable stack')
     parser.add_argument('--coordination', action='store_true', help='Exercise login state shared by two Java user-service replicas')
     parser.add_argument('--billing-schedule', action='store_true', help='Exercise statement scheduling and takeover with two replicas')
+    parser.add_argument('--customer-schedule', action='store_true', help='Exercise customer SLA scheduling with two replicas')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -408,7 +412,7 @@ def main():
     with TemporaryDirectory(prefix='supportflow-compose-smoke-') as directory:
         result = run('supportflow-smoke-' + secrets.token_hex(5), Path(directory), options.image_project,
                      options.monitoring, options.rotation, options.coordination, options.billing_schedule,
-                     options.rollback_image_project)
+                     options.rollback_image_project, options.customer_schedule)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)

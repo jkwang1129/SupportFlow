@@ -16,7 +16,6 @@ import io.supportflow.customer.entity.SkillGroupMember;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
@@ -87,7 +86,6 @@ public class RoutingService {
      * <p>坐席上线、状态切回在线、有人结束会话都会立刻触发一次调度，这里只是兜底，
      * 保证"有人能接但没触发调度"的情况也能被捞起来。</p>
      */
-    @Scheduled(fixedDelay = 10_000L, initialDelay = 10_000L)
     public void dispatchQueue() {
         for (String tenant : tenantListClient.allTenantCodes()) {
             try {

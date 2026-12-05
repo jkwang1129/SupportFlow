@@ -24,7 +24,6 @@ import io.supportflow.customer.mapper.SessionMessageMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -468,7 +467,6 @@ public class RealtimeQaService {
      * 且已经超过该租户配置的响应超时秒数"。同一条客户消息只提醒一次
      * （靠 (消息, 规则) 唯一索引兜底），坐席回了就自动不再提醒。</p>
      */
-    @Scheduled(fixedDelay = 25_000L, initialDelay = 30_000L)
     public void scheduledTimeoutScan() {
         scanUnansweredSessions();
     }

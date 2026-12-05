@@ -29,7 +29,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -411,7 +410,6 @@ public class MetricsService {
      * <p>今天要算是因为白天的数字一直在变；昨天要算是因为跨零点之后，
      * 昨晚未结束的会话变成了已结束，会话时长要补上。</p>
      */
-    @Scheduled(initialDelay = 60_000, fixedDelay = 300_000)
     public void scheduledRebuild() {
         for (String tenant : tenantListClient.allTenantCodes()) {
             for (LocalDate date : List.of(LocalDate.now(), LocalDate.now().minusDays(1))) {

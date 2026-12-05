@@ -18,7 +18,6 @@ import io.supportflow.customer.mapper.SessionMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -168,7 +167,6 @@ public class CustomerTagRuleService {
      * <p>为什么扫"最近活跃"而不是全量：规则标签几乎全是近期行为，
      * 三个月没来过的客户不会因为今天的对话改变标签；全量扫反而把库压住。</p>
      */
-    @Scheduled(initialDelay = 120_000, fixedDelay = 600_000)
     public void scheduledScan() {
         for (String tenant : tenantListClient.allTenantCodes()) {
             try {

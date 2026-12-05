@@ -133,8 +133,11 @@ jobs:
           python-version: '3.12'
       - name: Install Compose acceptance client dependencies
         run: python -m pip install -r scripts/security/requirements.txt
-      - name: Build images and verify visitor replies, handoff, login coordination and monitoring
-        run: python scripts/verify/test-production-compose-smoke.py --monitoring --coordination --output .local/verification/production-compose-smoke.json
+      - name: Build images and verify visitor replies, handoff, coordination and monitoring
+        run: >-
+          python scripts/verify/test-production-compose-smoke.py
+          --monitoring --coordination --billing-schedule --customer-schedule
+          --output .local/verification/production-compose-smoke.json
       - name: Verify PostgreSQL failover and acknowledged writes
         run: python scripts/verify/test-postgres-ha-failover.py --output .local/verification/production-compose-postgres-ha.json
       - name: Verify PostgreSQL WAL recovery with a paired RustFS snapshot
