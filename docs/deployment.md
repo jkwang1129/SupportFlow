@@ -34,6 +34,8 @@
 
 发号服务使用 `ops_db_003` 分配 Worker ID。上线前配置独立的 `SUPPORTFLOW_ID_LEASE_DB_PASSWORD`，向现有库重新执行运行角色授权，并确认滚动发布期间的旧镜像静态 Worker ID 位于 0–63。PostgreSQL 保留 64–1023 给租约，并记录每个编号已分配的时间上界。应用失租后会拒绝生成 ID，就绪检查也会失败。回滚到静态编号的旧镜像时，为每个仍在运行的旧副本分配唯一的 0–63 编号。
 
+实时服务升级前执行 `customer_db_019`，配置独立的 `SUPPORTFLOW_REALTIME_FEED_DB_PASSWORD`，并向现有客服库重新执行运行角色授权。就绪探针确认实时节点可以读取会话消息序号。PostgreSQL 在消息事务提交后唤醒节点，通知不含正文或身份信息。监听中断期间，节点会按持久化序号补齐消息，正文经客服服务的签名接口按会话权限读取。所有实时副本完成升级后，运行 `test-production-compose-smoke.py --realtime-feed` 验证跨节点普通消息、内部备注和断线补拉。
+
 ## 3. Feature Flag 渐进放量建议
 
 1. 初始阶段保持所有 `SUPPORTFLOW_BOT_RUNTIME_*` 与 `SUPPORTFLOW_AI_*_ENABLED` 为默认 `false`，验证基础多租户认证、WebSocket、RAG 与计费通路。
