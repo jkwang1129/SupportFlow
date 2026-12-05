@@ -28,13 +28,47 @@
    - `docker compose -f compose.production.yaml ps` 确认全部核心容器 `healthy`，`db-migrate` 为 `Exited (0)`。
    - 确认 `/actuator/health/readiness`、`http://127.0.0.1:8080/healthz` 均返回 `200`。
 
+生产 Compose 通过 `.env.example` 中列出的目标服务和调用方专用变量配对内部凭据。升级现有部署时，为 `SUPPORTFLOW_INTERNAL_REPLAY_DB_PASSWORD` 创建独立凭据，并在迁移后向已有数据库应用受限角色配置。运行服务只用各自的登录角色。数据库初始化脚本在新卷上执行角色初始化。
+
+生产 Compose 默认启用 PostgreSQL 登录状态。所有 `user-service` 副本使用同一份 `SUPPORTFLOW_AUTH_LOGIN_STATE_SECRET`。图形验证码、注册、密码重置和二次登录验证码以及账号索引以带密钥的摘要保存。升级前执行 `user_db_003`，完成全副本更新后验证跨节点签发和消费。更换此独立密钥会影响当前验证码和锁定记录的匹配，应按登录状态的最长窗口安排切换。
+
+发号服务使用 `ops_db_003` 分配 Worker ID。上线前配置独立的 `SUPPORTFLOW_ID_LEASE_DB_PASSWORD`，向现有库重新执行运行角色授权，并确认滚动发布期间的旧镜像静态 Worker ID 位于 0–63。PostgreSQL 保留 64–1023 给租约，并记录每个编号已分配的时间上界。应用失租后会拒绝生成 ID，就绪检查也会失败。回滚到静态编号的旧镜像时，为每个仍在运行的旧副本分配唯一的 0–63 编号。
+
 ## 3. Feature Flag 渐进放量建议
 
 1. 初始阶段保持所有 `SUPPORTFLOW_BOT_RUNTIME_*` 与 `SUPPORTFLOW_AI_*_ENABLED` 为默认 `false`，验证基础多租户认证、WebSocket、RAG 与计费通路。
-2. 选择试点租户配置 `SUPPORTFLOW_BOT_RUNTIME_SHADOW_ADMISSION_ENABLED=true` 或租户白名单 `SUPPORTFLOW_BOT_RUNTIME_DISPATCH_TENANT` 与 `SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_TENANTS`。
+2. 用 `runtime` Profile 启动指定租户的 Worker。为同一试点租户填写 `SUPPORTFLOW_RUNTIME_WORKER_TENANT`、`SUPPORTFLOW_BOT_DURABLE_REPLY_TENANTS`、`SUPPORTFLOW_BOT_RUNTIME_DISPATCH_TENANT` 与 `SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_TENANTS`。开启 AI Runtime API 和统一 Host，以及客服侧 Durable Reply、Source、Result 和 Dispatch。
 3. 观察 `agent_event_outbox` `HELD` 积压及 `/api/internal/metrics/prometheus` 指标稳定后再扩大租户范围。
+4. 在启用工单审批的租户上同时运行 `approval` Profile。Worker 探针检查最近一次轮询心跳。业务验收另查已提交结果回执和 Run 终态。
 
 ## 4. 安全回滚规程
 
 - **应用版本回滚**：直接回退 Java / AI 服务镜像版本重拉容器；数据库结构严格遵循 Expand-and-Contract（只增可空列与受控扩展），历史版本应用可直接兼容最新 Schema（见 `scripts/verify/test-migration-rollback-compat.py` 演练验证）。
-- **数据库恢复**：禁止手工修改已执行迁移脚本；需要时间点恢复时，按 `docs/runbook.md` 使用 `pg_dump`/`pg_restore` 在隔离目标库恢复并执行 `python scripts/db-migrate.py verify`。
+- **回滚验收**：先暂停新版入队，等待在途 Run 和 Outbox 终结或登记接管，然后按上一版发布清单的镜像摘要替换服务。在已升级的库上验证登录、访客读写、旧回执和迁移历史。可用 `test-production-compose-smoke.py --image-project <候选项目> --rollback-image-project <上一版项目>` 在隔离环境演练。
+- **数据库恢复**：在隔离目标库恢复停写快照并执行 `python scripts/db-migrate.py verify`。任意时间点恢复需要已验证的基础备份和 WAL 归档策略。
+
+## 5. 密钥轮换
+
+1. 为签发方生成新的密钥。先以对应的 `*_SECONDARY_SECRET` 部署到该密钥所有已支持双验签的验证方，并确认新旧签名均能通过。每个调用方继续使用独立密钥。
+2. 切换签发方主密钥，把旧主密钥放入对应验证方的备用槽。逐项检查健康、登录、访客 WebSocket 与相关服务间调用。
+3. 等待旧 JWT 的最大有效期或签名请求窗口结束。确认旧签名已退出流量后移除备用密钥，再检查新请求成功和旧签名被拒绝。发生异常时保留旧密钥的接收窗口，回退签发方到旧密钥。
+
+双验签覆盖 Java JWT、通用 Java 服务拦截器、客服内部协议、计费批次、Python AI 入口以及 Runtime Source 和 Action Permit。生产轮换记录应包含签发方、验证方、密钥托管位置和执行时间。
+
+## 6. PostgreSQL 主从切换
+
+应用写入连接接受 `SUPPORTFLOW_PG_WRITE_HOSTS` 中逗号分隔的候选 `host:port`。JDBC 使用 `targetServerType=primary`，psycopg 使用 `target_session_attrs=read-write`。迁移连接由 `SUPPORTFLOW_MIGRATION_DB_HOST` 和 `SUPPORTFLOW_MIGRATION_DB_PORT` 指向当前批准的写节点。生产部署为两个 PostgreSQL 节点分别安排故障域和独立卷。
+
+提升备用节点前，先隔离旧主库的写路径，确认旧主无法接收写入。记录最近确认的业务事务和复制位置。提升后重新检查 Java 和 Python 的读写、队列与计费状态。重建旧节点为备用库并验证新时间线的复制；若要在无同步备库时恢复写入，先确认当时采用的可用性和数据恢复目标。[PostgreSQL 17 流复制](https://www.postgresql.org/docs/17/warm-standby.html) · [pgJDBC 多主机连接](https://jdbc.postgresql.org/documentation/use/)
+
+## 7. 本地验证入口
+
+```powershell
+python scripts/verify/test-production-compose-smoke.py --monitoring --coordination --output .local/verification/production-compose-smoke.json
+python scripts/verify/test-production-compose-smoke.py --rotation --output .local/verification/secret-rotation.json
+python scripts/verify/test-postgres-ha-failover.py --output .local/verification/postgres-ha.json
+python scripts/verify/test-postgres-pitr.py --scale 1 --output .local/verification/synthetic-pitr.json
+python scripts/verify/test-database-restore.py --with-attachments --with-services --scale 1 --output .local/verification/synthetic-scale-restore.json
+```
+
+这些入口创建独立的临时容器或数据库。监控验证用独立 Webhook 接收器记录一次告警触发和恢复。

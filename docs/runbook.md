@@ -33,7 +33,13 @@
 | 5. Python AI 结构就绪 | `http://127.0.0.1:9100/api/ai/health/ready` | `200` | `ai_db` 或 `customer_db` 知识表结构缺失、或 `supportflow_ai`/`supportflow_kb` 权限异常 |
 | 6. Prometheus 监控采集 | Java `/actuator/prometheus`（仅内部网）<br>AI `/api/internal/metrics/prometheus`（`ops` HMAC 签名） | `200` | 观测指标/熔断状态/队列耗时异常；外部网关严禁透传 `/actuator/**` |
 
-> **多实例扩展与安全回滚 SOP**：`ai-worker` 与 Java 业务节点均通过 PostgreSQL 租约与 `fence` 协调无共享状态，可按租户积压（`alert-due-count`）水平扩容多实例（见 `scripts/verify/test-sre-multi-instance-drill.py`）。迁移严格遵循 Expand-and-Contract，`N-1` 应用回滚无需降级数据库结构（见 `scripts/verify/test-migration-rollback-compat.py`）。
+> **多实例扩展与回滚**：AI Worker 依靠 PostgreSQL 租约与 `fence` 协调。通用 Java 服务的防重放、用户服务的图形验证码和账号失败锁定使用 PostgreSQL。邮箱验证码、WebSocket 推送和部分定时任务仍包含进程内状态。扩容 Java 前逐项验证这些功能的共享状态、互斥与故障恢复。`test-migration-rollback-compat.py` 验证旧版 SQL 在当前 Schema 下可读写。
+
+## 2.1 监控与告警投递
+
+在生产 Compose 叠加 `compose.monitoring.yaml` 后启用 `monitoring` Profile。Prometheus 在内部网络采集 Java 的 Actuator 和经签名代理转发的 AI 指标。默认 Alertmanager 配置供内部查看。部署时由运维通过 `SUPPORTFLOW_ALERTMANAGER_CONFIG` 挂载含实际接收器的配置。
+
+切换接收器后，在隔离环境观察 `SupportFlowTargetDown` 进入 firing，复核接收方收到通知，再恢复服务并复核 resolved。观察窗口、探测起止时间、实际接收渠道和确认人随发布记录保留。
 
 ---
 
@@ -85,3 +91,4 @@
   1. 停止应用写入流量，使用管理员账号对六个数据库分别执行 `pg_dump -Fc`，并归档 RustFS 对象桶及 SHA-256 清单；
   2. 在隔离目标集群初始化六库与角色权限，按序恢复数据库与对象存储，运行 `python scripts/db-migrate.py verify`；
   3. 启动客服与 AI 服务，确认 `/actuator/health/readiness`、`/actuator/attachmentreadiness` 与 `/api/ai/health/ready` 全部返回 `200` 后再切换网关流量（本地演练脚本：`python scripts/verify/test-database-restore.py --with-attachments --with-services`）。
+- **时间点恢复**：在隔离恢复目标验证基础备份和 WAL 连续性。选择含 PostgreSQL 时间线、LSN、时间、对象键或版本以及 SHA-256 的共同恢复点。禁用目标上的应用副作用，按指定时间线和恢复点恢复，验证数据库中全部活跃对象引用及字节校验值，再运行核心业务探针。记录从故障到探针通过的时间，并用故障时最后确认的写入对照恢复水位。可用 `python scripts/verify/test-postgres-pitr.py --scale 1` 复跑合成数据的存储层演练。[PostgreSQL 17 时间点恢复](https://www.postgresql.org/docs/17/continuous-archiving.html)
