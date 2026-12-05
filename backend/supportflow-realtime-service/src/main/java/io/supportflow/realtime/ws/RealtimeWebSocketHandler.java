@@ -26,6 +26,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.HashSet;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -71,6 +72,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
     private final ConnectionRegistry registry;
     private final SessionApiClient sessionApi;
     private final RealtimeProperties properties;
+    private final PostgresMessageFeed messageFeed;
 
     /** 访客离线超过多少分钟自动结束会话（0 表示不自动结束） */
     private final long visitorOfflineCloseMinutes;
@@ -82,11 +84,13 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             ConnectionRegistry registry,
             SessionApiClient sessionApi,
             RealtimeProperties properties,
+            PostgresMessageFeed messageFeed,
             @Value("${supportflow.realtime.visitor-offline-close-minutes:10}") long visitorOfflineCloseMinutes
     ) {
         this.registry = registry;
         this.sessionApi = sessionApi;
         this.properties = properties;
+        this.messageFeed = messageFeed;
         this.visitorOfflineCloseMinutes = visitorOfflineCloseMinutes;
     }
 
@@ -473,7 +477,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             return 0;
         }
         boolean agentOnly = isAgentOnly(message.get("visibleTo"));
-        int delivered = broadcast(tenantCode, sessionNo,
+        int delivered = messageFeed.enabled() ? 0 : broadcast(tenantCode, sessionNo,
                 RealtimeMessage.withData("MESSAGE", sessionNo, message), null, agentOnly);
         if (refreshAgents && !agentOnly) {
             notifySessionChanged(tenantCode, sessionNo, "BOT_MESSAGE", null);
@@ -484,6 +488,9 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
     }
 
     public void notifyTicketNotice(String tenantCode, String sessionNo, MessageView message) {
+        if (messageFeed.enabled()) {
+            return;
+        }
         if (tenantCode == null || tenantCode.isBlank() || sessionNo == null || sessionNo.isBlank() || message == null) {
             return;
         }
@@ -613,7 +620,15 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         payload.put("hasMore", messages.size() >= JOIN_HISTORY_LIMIT);
         // 会话当前最大序号：客户端拿本地最大序号一比，就知道断线期间有没有漏消息
         payload.put("lastSeq", session.lastSeq() == null ? 0L : session.lastSeq());
-        send(socket, RealtimeMessage.withData("JOINED", sessionNo, payload));
+        if (send(socket, RealtimeMessage.withData("JOINED", sessionNo, payload)) && messageFeed.enabled()
+                && session.sessionId() != null) {
+            var client = registry.get(socket.getId());
+            if (client != null) {
+                long visibleSequence = messages.stream().map(MessageView::seq).filter(Objects::nonNull)
+                        .mapToLong(Long::longValue).max().orElse(0);
+                client.watchLiveMessages(key, session.sessionId(), Math.max(lastSequence(session), visibleSequence));
+            }
+        }
     }
 
     /**
@@ -645,31 +660,33 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         }
 
         int senderType = principal.isVisitor() ? 1 : 2;
-        MessageView saved = sessionApi.appendMessage(
-                principal.tenantCode(),
-                sessionNo,
-                senderType,
-                principal.id(),
-                inbound.msgType() == null ? 1 : inbound.msgType(),
-                content,
-                visibleTo,
-                inbound.clientMsgNo()
-        );
-        boolean persistedAgentOnly = Integer.valueOf(VISIBLE_AGENT_ONLY).equals(saved.visibleTo());
-        if (principal.isVisitor() && persistedAgentOnly) {
-            throw new BizException(40301, "无权访问内部备注");
+        var cursor = client.liveMessages(new SessionKey(principal.tenantCode(), sessionNo));
+        if (cursor != null) {
+            cursor.startSend(inbound.clientMsgNo());
         }
-
-        send(client.socket(), new RealtimeMessage("ACK", sessionNo, inbound.clientMsgNo(), null, null, null,
-                null, null, saved, System.currentTimeMillis(), null, null));
-        int delivered = broadcast(principal.tenantCode(), sessionNo,
-                new RealtimeMessage("MESSAGE", sessionNo, null, null, null, null, null, null,
-                        saved, System.currentTimeMillis(), null, null),
-                client.socket().getId(),
-                persistedAgentOnly);
-        log.info("消息已落库并广播 tenant={} session={} msgNo={} seq={} senderType={} 内部备注={} 送达连接数={} clientMsgNo={}",
-                principal.tenantCode(), sessionNo, saved.msgNo(), saved.seq(), senderType,
-                persistedAgentOnly, delivered, saved.clientMsgNo());
+        Long ackSequence = null;
+        try {
+            MessageView saved = sessionApi.appendMessage(
+                    principal.tenantCode(), sessionNo, senderType, principal.id(),
+                    inbound.msgType() == null ? 1 : inbound.msgType(), content, visibleTo, inbound.clientMsgNo());
+            boolean persistedAgentOnly = Integer.valueOf(VISIBLE_AGENT_ONLY).equals(saved.visibleTo());
+            if (principal.isVisitor() && persistedAgentOnly) {
+                throw new BizException(40301, "无权访问内部备注");
+            }
+            boolean acknowledged = send(client.socket(), new RealtimeMessage("ACK", sessionNo, inbound.clientMsgNo(),
+                    null, null, null, null, null, saved, System.currentTimeMillis(), null, null));
+            ackSequence = acknowledged ? saved.seq() : null;
+            if (!messageFeed.enabled()) {
+                broadcast(principal.tenantCode(), sessionNo, RealtimeMessage.withData("MESSAGE", sessionNo, saved),
+                        client.socket().getId(), persistedAgentOnly);
+            }
+            log.info("消息已落库 tenant={} session={} msgNo={} seq={} senderType={}",
+                    principal.tenantCode(), sessionNo, saved.msgNo(), saved.seq(), senderType);
+        } finally {
+            if (cursor != null) {
+                cursor.finishSend(ackSequence);
+            }
+        }
 
         // 访客说话：提醒租户内所有坐席刷新列表（最后一条消息、排队会话都会变）
         if (principal.isVisitor()) {
@@ -714,7 +731,11 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         RealtimePrincipal principal = requireAgent(client);
         String sessionNo = resolveSessionNo(principal, inbound.sessionNo());
         SessionInfo session = sessionApi.claim(principal.tenantCode(), sessionNo, principal.id());
-        registry.subscribe(client.socket().getId(), new SessionKey(principal.tenantCode(), sessionNo));
+        var key = new SessionKey(principal.tenantCode(), sessionNo);
+        registry.subscribe(client.socket().getId(), key);
+        if (messageFeed.enabled() && client.liveMessages(key) == null && session.sessionId() != null) {
+            client.watchLiveMessages(key, session.sessionId(), Math.max(0, lastSequence(session) - 1));
+        }
         broadcastSession(principal.tenantCode(), sessionNo, session);
         // "人工客服已接入"这类系统提示要立刻出现在双方的对话窗口里，不能等刷新
         broadcastLatestMessage(principal.tenantCode(), sessionNo);
@@ -774,6 +795,9 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
      * <p>只取客户可见的消息（agentView=false），避免把坐席内部备注推到访客侧。</p>
      */
     private void broadcastLatestMessage(String tenantCode, String sessionNo) {
+        if (messageFeed.enabled()) {
+            return;
+        }
         try {
             List<MessageView> latest =
                     sessionApi.history(tenantCode, sessionNo, null, 1, false);
@@ -929,14 +953,27 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         return delivered;
     }
 
-    private void send(WebSocketSession socket, RealtimeMessage message) {
+    boolean sendCommittedMessage(SessionKey key, ConnectionRegistry.Client client, MessageView message) {
+        RealtimePrincipal principal = client.principal();
+        return key.tenantCode().equals(principal.tenantCode())
+                && (!principal.isVisitor() || key.sessionNo().equals(principal.sessionNo()))
+                && send(client.socket(), RealtimeMessage.withData("MESSAGE", key.sessionNo(), message));
+    }
+
+    private static long lastSequence(SessionInfo session) {
+        return session.lastSeq() == null ? 0L : session.lastSeq();
+    }
+
+    private boolean send(WebSocketSession socket, RealtimeMessage message) {
         if (socket == null || !socket.isOpen()) {
-            return;
+            return false;
         }
         try {
             socket.sendMessage(new TextMessage(objectMapper.writeValueAsString(message)));
+            return true;
         } catch (Exception e) {
-            log.warn("下行消息发送失败 socketId={} error={}", socket.getId(), e.getMessage());
+            log.warn("下行消息发送失败 socketId={} errorType={}", socket.getId(), e.getClass().getSimpleName());
+            return false;
         }
     }
 

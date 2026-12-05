@@ -90,7 +90,7 @@ def test_environment() -> dict[str, str]:
 
 
 def write_override(path: Path, project: str, image_project: str | None, monitoring: bool, coordination: bool,
-                   billing_schedule: bool, rollback_project: str | None) -> None:
+                   billing_schedule: bool, rollback_project: str | None, realtime_feed: bool) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -130,6 +130,10 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
         for service in ROLLBACK_APPS:
             variable = image_variable(service)
             services[service]['image'] = '${' + variable + ':-' + services[service]['image'] + '}'
+    if realtime_feed:
+        services.setdefault('realtime-service', {}).update({
+            'ports': ['127.0.0.1::9096'], 'networks': ['supportflow-internal', 'smoke-edge'],
+        })
     path.write_text(json.dumps({
         'services': services,
         'networks': {'supportflow-internal': {'internal': True}, 'smoke-edge': {}},
@@ -138,12 +142,13 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
 
 def run(project: str, directory: Path, image_project: str | None,
         monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool,
-        rollback_project: str | None, customer_schedule: bool) -> dict:
+        rollback_project: str | None, customer_schedule: bool, realtime_feed: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
-    write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project)
+    write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
+                   realtime_feed)
     environment = test_environment()
     compose = ['docker', 'compose', '--project-name', project, '--env-file', str(env_file),
                '-f', str(ROOT / 'compose.production.yaml')]
@@ -341,6 +346,11 @@ def run(project: str, directory: Path, image_project: str | None,
                     docker, environment, rollback_project, dsn, tenant_code, runtime_run_ids,
                     ask, tenant_channel, client.login, ADMIN_EMAIL, admin_password,
                 )
+            if realtime_feed:
+                from fixtures.compose_realtime_feed_fixture import verify_realtime_feed
+                realtime_evidence = verify_realtime_feed(docker, port, client, environment, dsn, tenant_code,
+                                                        control_code, tenant_channel, control_channel, tenant,
+                                                        visitor_tokens)
             rotation_evidence = {}
             if rotation:
                 rotation_evidence = rotate_jwt(
@@ -369,6 +379,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['rotation'] = rotation_evidence
         if rollback_project:
             result['previous_release_rollback'] = rollback_evidence
+        if realtime_feed:
+            result['realtime_message_feed'] = realtime_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -402,6 +414,7 @@ def main():
     parser.add_argument('--coordination', action='store_true', help='Exercise login state shared by two Java user-service replicas')
     parser.add_argument('--billing-schedule', action='store_true', help='Exercise statement scheduling and takeover with two replicas')
     parser.add_argument('--customer-schedule', action='store_true', help='Exercise customer SLA scheduling with two replicas')
+    parser.add_argument('--realtime-feed', action='store_true', help='Exercise chat sessions across two realtime nodes')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -412,7 +425,7 @@ def main():
     with TemporaryDirectory(prefix='supportflow-compose-smoke-') as directory:
         result = run('supportflow-smoke-' + secrets.token_hex(5), Path(directory), options.image_project,
                      options.monitoring, options.rotation, options.coordination, options.billing_schedule,
-                     options.rollback_image_project, options.customer_schedule)
+                     options.rollback_image_project, options.customer_schedule, options.realtime_feed)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)

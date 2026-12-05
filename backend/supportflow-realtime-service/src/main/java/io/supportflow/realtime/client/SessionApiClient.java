@@ -65,6 +65,11 @@ public class SessionApiClient {
         return messages(restClient, tenantCode, sessionNo, null, afterSeq, limit, false);
     }
 
+    public List<MessageView> liveMessagesAfter(String tenantCode, String sessionNo, long afterSeq, int limit,
+                                               boolean agentView) {
+        return messages(ticketNoticeReads, tenantCode, sessionNo, null, afterSeq, limit, agentView);
+    }
+
     public List<MessageView> visitorTicketNotice(String tenantCode, String sessionNo, long sequence) {
         return messages(ticketNoticeReads, tenantCode, sessionNo, null, sequence - 1, 1, false);
     }

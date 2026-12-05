@@ -1,0 +1,189 @@
+package io.supportflow.realtime.ws;
+
+import io.supportflow.realtime.client.SessionApiClient;
+import io.supportflow.realtime.dto.MessageView;
+import jakarta.annotation.PreDestroy;
+import org.postgresql.PGConnection;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.HealthIndicator;
+import org.springframework.context.event.EventListener;
+import org.springframework.stereotype.Component;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+/** Uses a database notification to wake the node, and committed session sequences to recover missed wake-ups. */
+@Component("messageFeedHealthIndicator")
+public final class PostgresMessageFeed implements HealthIndicator {
+
+    private static final Logger log = LoggerFactory.getLogger(PostgresMessageFeed.class);
+    private static final int KEY_BATCH = 128;
+    private static final int MESSAGE_PAGE = 100;
+    private static final String HEADS = """
+            SELECT requested.ordinality, head.latest_seq
+            FROM unnest(?::text[], ?::bigint[]) WITH ORDINALITY AS requested(tenant_code, session_id, ordinality)
+            JOIN public.realtime_message_head head USING (tenant_code, session_id)
+            """;
+
+    private final String jdbcUrl;
+    private final String password;
+    private final ConnectionRegistry registry;
+    private final SessionApiClient sessionApi;
+    private final ObjectProvider<RealtimeWebSocketHandler> handler;
+    private final CountDownLatch stopping = new CountDownLatch(1);
+    private volatile boolean listening;
+
+    public PostgresMessageFeed(
+            @Value("${SUPPORTFLOW_REALTIME_FEED_JDBC_URL:}") String jdbcUrl,
+            @Value("${SUPPORTFLOW_REALTIME_FEED_DB_PASSWORD:}") String password,
+            ConnectionRegistry registry, SessionApiClient sessionApi,
+            ObjectProvider<RealtimeWebSocketHandler> handler) {
+        this.jdbcUrl = jdbcUrl;
+        this.password = password;
+        this.registry = registry;
+        this.sessionApi = sessionApi;
+        this.handler = handler;
+        if (enabled() && password.length() < 24) {
+            throw new IllegalArgumentException("Realtime feed requires a dedicated PostgreSQL credential");
+        }
+    }
+
+    public boolean enabled() {
+        return !jdbcUrl.isBlank();
+    }
+
+    @Override
+    public Health health() {
+        return !enabled() || listening ? Health.up().build() : Health.down().build();
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void start() {
+        if (enabled()) {
+            Thread.ofVirtual().name("realtime-message-feed").start(this::listen);
+        }
+    }
+
+    @PreDestroy
+    public void stop() {
+        stopping.countDown();
+    }
+
+    private void listen() {
+        try {
+            while (stopping.getCount() != 0) {
+                try (Connection connection = DriverManager.getConnection(jdbcUrl, "supportflow_realtime_feed", password)) {
+                    try (var statement = connection.createStatement()) {
+                        statement.execute("LISTEN supportflow_message_committed");
+                        statement.executeQuery("SELECT latest_seq FROM public.realtime_message_head LIMIT 0").close();
+                    }
+                    listening = true;
+                    var postgres = connection.unwrap(PGConnection.class);
+                    while (stopping.getCount() != 0) {
+                        drain(connection);
+                        if (postgres.getNotifications(750) != null && stopping.await(25, TimeUnit.MILLISECONDS)) {
+                            return;
+                        }
+                    }
+                } catch (SQLException failure) {
+                    listening = false;
+                    log.warn("Realtime feed connection interrupted state={}", failure.getSQLState());
+                    stopping.await(1, TimeUnit.SECONDS);
+                }
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } finally {
+            listening = false;
+        }
+    }
+
+    private void drain(Connection connection) throws SQLException {
+        List<WatchedSession> watched = new ArrayList<>();
+        for (SessionKey key : registry.subscribedSessions()) {
+            List<Watcher> watchers = new ArrayList<>();
+            for (String socketId : registry.subscribersOf(key)) {
+                var client = registry.get(socketId);
+                var cursor = client == null ? null : client.liveMessages(key);
+                if (cursor != null && client.socket().isOpen()) {
+                    watchers.add(new Watcher(client, cursor));
+                }
+            }
+            if (!watchers.isEmpty()) {
+                watched.add(new WatchedSession(key, watchers.getFirst().cursor().sessionId(), watchers));
+            }
+        }
+        for (int start = 0; start < watched.size(); start += KEY_BATCH) {
+            drainBatch(connection, watched.subList(start, Math.min(start + KEY_BATCH, watched.size())));
+        }
+    }
+
+    private void drainBatch(Connection connection, List<WatchedSession> batch) throws SQLException {
+        long[] heads = new long[batch.size()];
+        var tenants = connection.createArrayOf("text", batch.stream().map(value -> value.key().tenantCode()).toArray());
+        try {
+            var ids = connection.createArrayOf("int8", batch.stream().map(WatchedSession::sessionId).toArray());
+            try (var statement = connection.prepareStatement(HEADS)) {
+                statement.setArray(1, tenants);
+                statement.setArray(2, ids);
+                try (var rows = statement.executeQuery()) {
+                    while (rows.next()) {
+                        heads[rows.getInt(1) - 1] = rows.getLong(2);
+                    }
+                }
+            } finally {
+                ids.free();
+            }
+        } finally {
+            tenants.free();
+        }
+        for (int index = 0; index < heads.length; index++) {
+            deliver(batch.get(index), heads[index]);
+        }
+    }
+
+    private void deliver(WatchedSession session, long head) {
+        List<Watcher> pending = new ArrayList<>(session.watchers().stream()
+                .filter(watcher -> watcher.cursor().sessionId() == session.sessionId() && watcher.cursor().sequence() < head)
+                .toList());
+        if (pending.isEmpty()) {
+            return;
+        }
+        long after = pending.stream().mapToLong(watcher -> watcher.cursor().sequence()).min().orElseThrow();
+        boolean agentView = pending.stream().anyMatch(watcher -> !watcher.client().principal().isVisitor());
+        SessionKey key = session.key();
+        try {
+            List<MessageView> messages = sessionApi.liveMessagesAfter(key.tenantCode(), key.sessionNo(), after,
+                                                                     MESSAGE_PAGE, agentView);
+            long previous = after;
+            for (MessageView message : messages) {
+                if (message.seq() == null || message.seq() <= previous || !Long.valueOf(session.sessionId()).equals(message.sessionId())) {
+                    throw new IllegalStateException("Customer history did not match the committed message feed");
+                }
+                previous = message.seq();
+                pending.removeIf(watcher -> watcher.client().liveMessages(key) != watcher.cursor()
+                        || !watcher.cursor().accept(message, watcher.client().principal(),
+                        () -> handler.getObject().sendCommittedMessage(key, watcher.client(), message)));
+            }
+            if (messages.size() < MESSAGE_PAGE) {
+                pending.forEach(watcher -> watcher.cursor().completeThrough(head));
+            }
+        } catch (RuntimeException failure) {
+            log.warn("Realtime feed history unavailable tenant={} errorType={}", key.tenantCode(),
+                    failure.getClass().getSimpleName());
+        }
+    }
+
+    private record Watcher(ConnectionRegistry.Client client, LiveMessageCursor cursor) {}
+    private record WatchedSession(SessionKey key, long sessionId, List<Watcher> watchers) {}
+}

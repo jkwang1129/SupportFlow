@@ -23,6 +23,7 @@ public class ConnectionRegistry {
     public static final class Client {
         private final WebSocketSession socket;
         private final RealtimePrincipal principal;
+        private final Map<SessionKey, LiveMessageCursor> liveMessages = new ConcurrentHashMap<>();
         private volatile long lastActiveAt = System.currentTimeMillis();
         private long windowStart = System.currentTimeMillis();
         private int windowCount = 0;
@@ -42,6 +43,14 @@ public class ConnectionRegistry {
 
         public long lastActiveAt() {
             return lastActiveAt;
+        }
+
+        public LiveMessageCursor liveMessages(SessionKey key) {
+            return liveMessages.get(key);
+        }
+
+        public void watchLiveMessages(SessionKey key, long sessionId, long sequence) {
+            liveMessages.put(key, new LiveMessageCursor(sessionId, sequence));
         }
 
         public void touch() {
@@ -97,7 +106,13 @@ public class ConnectionRegistry {
         if (principal.isVisitor() && !key.sessionNo().equals(principal.sessionNo())) {
             throw new BizException(40301, "无权订阅该会话");
         }
-        sessionSubscribers.computeIfAbsent(key, ignored -> ConcurrentHashMap.newKeySet()).add(socketId);
+        sessionSubscribers.compute(key, (ignored, subscribers) -> {
+            Set<String> active = subscribers == null ? ConcurrentHashMap.newKeySet() : subscribers;
+            if (clients.get(socketId) == client) {
+                active.add(socketId);
+            }
+            return active.isEmpty() ? null : active;
+        });
     }
 
     public Set<String> subscribersOf(SessionKey key) {
@@ -105,6 +120,10 @@ public class ConnectionRegistry {
             return Set.of();
         }
         return sessionSubscribers.getOrDefault(key, Set.of());
+    }
+
+    public Set<SessionKey> subscribedSessions() {
+        return Set.copyOf(sessionSubscribers.keySet());
     }
 
     /** 该租户会话当前在线的连接数（含访客与坐席）。 */

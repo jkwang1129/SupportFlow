@@ -48,6 +48,21 @@ DO $$ BEGIN
 END $$;
 SELECT format('ALTER ROLE supportflow_id_lease LOGIN PASSWORD %L', :'id_lease_pw') \gexec
 \endif
+\getenv realtime_feed_pw SUPPORTFLOW_REALTIME_FEED_DB_PASSWORD
+\if :{?realtime_feed_pw}
+SELECT 1/(CASE WHEN length(:'realtime_feed_pw') >= 24 THEN 1 ELSE 0 END);
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='supportflow_realtime_feed') THEN
+        CREATE ROLE supportflow_realtime_feed NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+    END IF;
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname='supportflow_realtime_feed'
+        AND (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication
+             OR EXISTS (SELECT FROM pg_auth_members WHERE member=pg_roles.oid))) THEN
+        RAISE EXCEPTION 'Realtime feed must use a restricted database identity';
+    END IF;
+END $$;
+SELECT format('ALTER ROLE supportflow_realtime_feed LOGIN PASSWORD %L', :'realtime_feed_pw') \gexec
+\endif
 \getenv user_pw SUPPORTFLOW_USER_DB_PASSWORD
 \getenv tenant_pw SUPPORTFLOW_TENANT_DB_PASSWORD
 \getenv customer_pw SUPPORTFLOW_CUSTOMER_DB_PASSWORD
