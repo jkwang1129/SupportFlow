@@ -14,6 +14,11 @@
 | 月度出账多节点调度 | `python scripts/verify/test-production-compose-smoke.py --billing-schedule` | 两个计费副本争用同一数据库锁。停止首个出账副本后，另一副本补齐遗漏租户。重复触发保留既有账单，计费 Maven 模块通过。见 `acceptance-billing-schedule.json`。 |
 | 上一版镜像回滚 | `python scripts/verify/test-production-compose-smoke.py --image-project <候选项目> --rollback-image-project <上一版项目>` | 从 `964dc15` 构建本地上一版镜像。按三个不同的镜像 ID 替换用户、客服、AI 后，22.75 秒内完成登录与访客回复。六库迁移历史、两个 Runtime 回执在往返切换后保持一致。见 `acceptance-previous-image-rollback.json`。 |
 | 客服调度与 SLA 接管 | `python scripts/verify/test-production-compose-smoke.py --customer-schedule` | 两个客服副本在共享锁持有时均无 SLA 写入。停掉先处理的副本后，另一副本处理新工单。两张工单各有一条事件和通知。当前 Java 真库 191 项和 Python 真库 37 项通过。见 `acceptance-customer-schedule.json`、`acceptance-customer-schedule-rls.log`。 |
+| 当前确定性业务契约和 Golden | `python scripts/verify/test-acceptance-scenarios.py`、`python scripts/benchmarks/golden_eval_runner.py` | `5cb2ac9` 的确定性契约 10/10、其中 5 条双模式。Golden 冻结集 189/200，工具替身执行 45 次成功。见 `acceptance-current-deterministic-scenarios.json`、`acceptance-current-golden-offline.json`。 |
+| 认证日志脱敏 | `mvn -B -f backend/pom.xml -pl supportflow-user-service,supportflow-customer-service -am test` | 未知账号走真实重置服务方法，捕获的应用日志中没有原始账号。Java 回归、隐私专项及安全卫生检查通过。 |
+| 本地组合门禁 | `python scripts/verify/test-production-compose-smoke.py --monitoring --coordination --billing-schedule --customer-schedule` | 一次隔离 Compose 运行全部通过。涵盖新旧回复、转人工、两租户开关、跨副本登录、出账和 SLA 接管，以及 Alertmanager 本地触发和恢复。见 `acceptance-local-ci-compose.json`。 |
+| 最新本地回归 | Maven Reactor、Python `tests/unit`、前端 `test:browser` | Java 九个模块构建通过。Python 1,357 项通过、6 项跳过。浏览器 26 项通过。 |
+| 最新合成容量 PITR 复验 | `python scripts/verify/test-postgres-pitr.py --scale 1` | 六库升级后的共同恢复点验证通过，存储层 19.562 秒，恢复点前两条确认记录均保留。见 `acceptance-current-pitr-scale.json`。 |
 
 > **基线 Commit**: `353b09190da3f217cb764997e969602917cfb588`
 > **验证分层口径**：严格区分以下五个验证层级，禁止将模拟测试或离线确定性替身报告为真实模型/真实服务/生产 SLA 验证。
