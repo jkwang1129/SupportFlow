@@ -28,7 +28,9 @@ printf '%s:*:*:supportflow_replication:%s\\n' "$PRIMARY_HOST" "$REPLICATION_PASS
 chown postgres:postgres /tmp/replication.pgpass "$PGDATA"
 chmod 0700 "$PGDATA"
 gosu postgres pg_basebackup -D "$PGDATA" -R -X stream --checkpoint=fast -d "host=$PRIMARY_HOST user=supportflow_replication passfile=/tmp/replication.pgpass application_name=supportflow_standby"
-exec docker-entrypoint.sh postgres -c hot_standby=on -c synchronous_standby_names=
+# Keep the base backup's primary_conninfo but remove the source's own sync target.
+gosu postgres sed -i -E '/^[[:space:]]*synchronous_standby_names[[:space:]]*=/d' "$PGDATA/postgresql.auto.conf"
+exec docker-entrypoint.sh postgres -c hot_standby=on
 """
 JDBC_PROBE = """
 import java.sql.DriverManager;
@@ -81,13 +83,13 @@ def assert_jdbc(jar, ports, password, count):
 
 def drill(rows, jdbc_jar):
     prefix = 'supportflow-ha-' + secrets.token_hex(5)
-    primary, standby = prefix + '-primary', prefix + '-standby'
+    primary, standby, retired = prefix + '-primary', prefix + '-standby', prefix + '-fenced'
     password, replication_password = secrets.token_hex(24), secrets.token_hex(24)
     # Do not accept container names, existing volumes or a configurable network from the caller.
     with ExitStack() as stack:
         docker('network', 'create', prefix)
         stack.callback(docker, 'network', 'rm', prefix, check=False)
-        for name in (primary, standby):
+        for name in (retired, primary, standby):
             stack.callback(docker, 'rm', '--force', '--volumes', name, check=False)
         common = ('--network', prefix, '--publish', '127.0.0.1::5432')
         docker('run', '-d', '--name', primary, *common, '-e', 'POSTGRES_USER=supportflow',
@@ -176,6 +178,13 @@ def drill(rows, jdbc_jar):
             else:
                 raise AssertionError('Existing primary connection survived fencing')
 
+        try:
+            query(connect, 'SELECT 1')
+        except psycopg.OperationalError:
+            pass
+        else:
+            raise AssertionError('A new connection reached the fenced primary')
+
         assert query(standby_connection, 'SELECT pg_promote(wait_seconds => 30)') == [(True,)]
         until(lambda: query(application_connection, 'SELECT pg_is_in_recovery()') == [(False,)],
               'Client could not connect to the promoted primary')
@@ -188,6 +197,48 @@ def drill(rows, jdbc_jar):
         assert time.time() < expiry and not consume_nonce(expiry)
         if jdbc_jar is not None:
             assert_jdbc(jdbc_jar, ports, password, rows + 1)
+
+        # The former data volume stays fenced. Rebuild its service identity on a new volume.
+        rejoin_started = time.monotonic()
+        docker('rename', primary, retired)
+        promoted_address = docker('inspect', '-f', '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}',
+                                  standby).stdout.strip()
+        docker('run', '-d', '--name', primary, *common, '--entrypoint', '/bin/sh',
+               '-e', 'PRIMARY_HOST=' + promoted_address, '-e', 'REPLICATION_PASSWORD', IMAGE, '-c', BOOTSTRAP_STANDBY,
+               extra_env={'REPLICATION_PASSWORD': replication_password})
+        rejoined_port = port(primary)
+
+        def rejoined_connection():
+            return connect('customer_db', ports=(rejoined_port,))
+
+        until(lambda: query(rejoined_connection, 'SELECT pg_is_in_recovery()') == [(True,)],
+              'Former primary did not rejoin as standby')
+        with rejoined_connection() as conn:
+            try:
+                conn.execute('INSERT INTO ha_drill_receipts(id) VALUES (%s)', (rows + 2,))
+            except psycopg.errors.ReadOnlySqlTransaction:
+                pass
+            else:
+                raise AssertionError('Rebuilt standby accepted a direct write')
+
+        with standby_connection() as conn:
+            conn.execute("ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (supportflow_standby)'")
+            conn.execute("ALTER SYSTEM SET synchronous_commit = 'remote_apply'")
+            conn.execute('SELECT pg_reload_conf()')
+        until(lambda: query(standby_connection, 'SELECT state, sync_state FROM pg_stat_replication')
+              == [('streaming', 'sync')], 'Rebuilt standby did not return to synchronous streaming')
+        rejoined_ports = (rejoined_port, standby_port)
+        with connect('customer_db', ports=rejoined_ports, read_write=True) as writer:
+            assert writer.info.port == int(standby_port)
+            writer.execute('INSERT INTO ha_drill_receipts(id) VALUES (%s)', (rows + 2,))
+        assert query(rejoined_connection, 'SELECT count(*) FROM ha_drill_receipts') == [(rows + 2,)]
+        active_timeline, = query(standby_connection, 'SELECT timeline_id FROM pg_control_checkpoint()')[0]
+        assert active_timeline > 1
+        assert query(rejoined_connection, 'SELECT received_tli FROM pg_stat_wal_receiver') == [(active_timeline,)]
+        assert docker('inspect', '-f', '{{.State.Running}}', retired).stdout.strip() == 'false'
+        if jdbc_jar is not None:
+            assert_jdbc(jdbc_jar, rejoined_ports, password, rows + 2)
+
         return {
             'environment': 'DISPOSABLE_SYNCHRONOUS_PG17_SAME_HOST', 'fenced_primary': True,
             'replication': 'remote_apply', 'application_reconnected': True,
@@ -195,6 +246,8 @@ def drill(rows, jdbc_jar):
             'acknowledged_writes': rows, 'acknowledged_writes_lost': rows - len(found),
             'failover_rto_seconds': round(restored - before, 3),
             'post_promotion_write': True, 'shared_nonce_receipt_survived_failover': True,
+            'old_primary_rebuilt_as_read_only_standby': True, 'old_volume_remained_fenced': True,
+            'rebuilt_standby_timeline': active_timeline, 'replication_rejoin_seconds': round(time.monotonic() - rejoin_started, 3),
         }
 
 
