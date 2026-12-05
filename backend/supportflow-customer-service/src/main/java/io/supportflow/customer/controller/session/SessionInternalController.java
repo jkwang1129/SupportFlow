@@ -14,6 +14,7 @@ import io.supportflow.customer.security.CustomerInternalCall;
 import io.supportflow.customer.security.InternalCustomerEndpoint;
 import io.supportflow.customer.service.session.SessionService;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -37,6 +38,10 @@ import java.util.List;
 public class SessionInternalController {
 
     private final SessionService sessionService;
+    @Value("${SUPPORTFLOW_WS_CLUSTER_PRESENCE:false}")
+    private boolean clusteredPresence;
+    @Value("${SUPPORTFLOW_WS_VISITOR_OFFLINE_CLOSE_MINUTES:10}")
+    private int visitorOfflineCloseMinutes;
 
     public SessionInternalController(SessionService sessionService) {
         this.sessionService = sessionService;
@@ -141,8 +146,27 @@ public class SessionInternalController {
             @PathVariable String sessionNo,
             @Valid @RequestBody CloseBody body
     ) {
-        return call.inTenant(body.tenantCode(), () -> ApiResponse.ok(toInfo(sessionService.closeSession(
-                body.tenantCode(), sessionNo, body.operatorId(), body.remark()))));
+        return call.inTenant(body.tenantCode(), () -> {
+            if (clusteredPresence && Long.valueOf(0).equals(body.operatorId())) {
+                return offlineClose(body.tenantCode(), sessionNo);
+            }
+            return ApiResponse.ok(toInfo(sessionService.closeSession(
+                    body.tenantCode(), sessionNo, body.operatorId(), body.remark())));
+        });
+    }
+
+    @PostMapping("/{sessionNo}/close-if-visitor-offline")
+    public ApiResponse<SessionInfo> closeIfVisitorOffline(
+            @RequestAttribute(CustomerInternalCall.ATTRIBUTE) CustomerInternalCall call,
+            @PathVariable String sessionNo,
+            @RequestParam String tenantCode
+    ) {
+        return call.inTenant(tenantCode, () -> offlineClose(tenantCode, sessionNo));
+    }
+
+    private ApiResponse<SessionInfo> offlineClose(String tenantCode, String sessionNo) {
+        Session closed = sessionService.closeSessionIfVisitorOffline(tenantCode, sessionNo, visitorOfflineCloseMinutes);
+        return ApiResponse.ok(closed == null ? null : toInfo(closed));
     }
 
     /**

@@ -216,6 +216,16 @@ public class SessionApiClient {
         return unwrap(response);
     }
 
+    public SessionInfo closeIfVisitorOffline(String tenantCode, String sessionNo) {
+        ApiResponse<SessionInfo> response = ticketNoticeReads.post()
+                .uri(uriBuilder -> uriBuilder.path("/api/customer/internal/sessions/{sessionNo}/close-if-visitor-offline")
+                        .queryParam("tenantCode", tenantCode).build(sessionNo))
+                .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
+                .retrieve()
+                .body(new ParameterizedTypeReference<ApiResponse<SessionInfo>>() {});
+        return unwrap(response);
+    }
+
     public SessionInfo close(String tenantCode, String sessionNo, Long operatorId, String remark) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("tenantCode", tenantCode);

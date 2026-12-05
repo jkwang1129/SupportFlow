@@ -1325,6 +1325,25 @@ public class SessionService {
     @Transactional
     public Session closeSession(String tenantCode, String sessionNo, Long operatorId, String remark) {
         Session session = requireSession(tenantCode, sessionNo);
+        return closeSession(tenantCode, session, operatorId, remark);
+    }
+
+    @Transactional
+    public Session closeSessionIfVisitorOffline(String tenantCode, String sessionNo, int minutes) {
+        if (minutes <= 0) {
+            return null;
+        }
+        Session session = requireSession(tenantCode, sessionNo);
+        Session locked = sessionMapper.lockForMessage(tenantCode, session.getId());
+        if (locked == null || Integer.valueOf(STATUS_CLOSED).equals(locked.getStatus())
+                || !sessionMapper.visitorOffline(tenantCode, locked.getId(), minutes)) {
+            return null;
+        }
+        return closeSession(tenantCode, locked, 0L, "客户已离线超过 " + minutes + " 分钟，系统自动结束会话");
+    }
+
+    private Session closeSession(String tenantCode, Session session, Long operatorId, String remark) {
+        String sessionNo = session.getSessionNo();
         LocalDateTime now = LocalDateTime.now();
         Session update = new Session();
         update.setId(session.getId());

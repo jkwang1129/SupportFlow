@@ -4,6 +4,7 @@ import io.supportflow.customer.entity.Session;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Select;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -17,6 +18,10 @@ public interface SessionMapper extends BaseMapper<Session> {
 
     /** Serialize message allocation with session state changes, within the caller's transaction. */
     Session lockForMessage(@Param("tenantCode") String tenantCode, @Param("sessionId") Long sessionId);
+
+    @Select("SELECT coalesce(public.supportflow_realtime_visitor_offline(#{tenantCode}, #{sessionId}, #{minutes}), false)")
+    boolean visitorOffline(@Param("tenantCode") String tenantCode, @Param("sessionId") long sessionId,
+                           @Param("minutes") int minutes);
 
     /** Only the transaction which changes one still-unassigned live session owns the claim. */
     int claimUnassigned(@Param("tenantCode") String tenantCode, @Param("sessionId") Long sessionId,

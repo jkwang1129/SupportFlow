@@ -150,6 +150,8 @@ def run(project: str, directory: Path, image_project: str | None,
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
                    realtime_feed)
     environment = test_environment()
+    if realtime_feed:
+        environment['SUPPORTFLOW_WS_VISITOR_OFFLINE_CLOSE_MINUTES'] = '1'
     compose = ['docker', 'compose', '--project-name', project, '--env-file', str(env_file),
                '-f', str(ROOT / 'compose.production.yaml')]
     if monitoring:
@@ -349,7 +351,7 @@ def run(project: str, directory: Path, image_project: str | None,
             if realtime_feed:
                 from fixtures.compose_realtime_feed_fixture import verify_realtime_feed
                 realtime_evidence = verify_realtime_feed(docker, port, client, environment, dsn, tenant_code,
-                                                        control_code, tenant_channel, control_channel, tenant,
+                                                        control_code, tenant_channel, control_channel, tenant, control,
                                                         visitor_tokens)
             rotation_evidence = {}
             if rotation:

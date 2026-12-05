@@ -4030,7 +4030,10 @@
         "supportflow_expired_kb_stage_batch(p_tenant text, p_limit integer, p_apply boolean)": "CREATE OR REPLACE FUNCTION public.supportflow_expired_kb_stage_batch(p_tenant text, p_limit integer, p_apply boolean)\n RETURNS bigint\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog', 'pg_temp'\n SET row_security TO 'off'\nAS $function$\nDECLARE\n affected bigint;\n cutoff timestamptz := statement_timestamp() - interval '24 hours';\nBEGIN\n IF p_tenant IS NULL OR p_tenant !~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$' OR upper(p_tenant)='PLATFORM'\n    OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 500 OR p_apply IS NULL THEN\n   RAISE EXCEPTION 'Invalid KB stage maintenance scope' USING ERRCODE='22023';\n END IF;\n\n IF NOT p_apply THEN\n   SELECT count(*) INTO affected FROM (\n     SELECT 1 FROM public.kb_chunk_stage s\n      WHERE s.tenant_code=p_tenant AND s.create_time<cutoff\n      ORDER BY s.create_time,s.doc_id,s.attempt_id,s.chunk_no LIMIT p_limit\n   ) AS preview;\n   RETURN affected;\n END IF;\n\n WITH eligible AS MATERIALIZED (\n   SELECT s.doc_id,s.attempt_id,s.chunk_no FROM public.kb_chunk_stage s\n    WHERE s.tenant_code=p_tenant AND s.create_time<cutoff\n    ORDER BY s.create_time,s.doc_id,s.attempt_id,s.chunk_no LIMIT p_limit FOR UPDATE OF s SKIP LOCKED\n )\n DELETE FROM public.kb_chunk_stage s USING eligible e\n  WHERE s.tenant_code=p_tenant AND (s.doc_id,s.attempt_id,s.chunk_no)=(e.doc_id,e.attempt_id,e.chunk_no);\n GET DIAGNOSTICS affected = ROW_COUNT;\n RETURN affected;\nEND $function$\n",
         "supportflow_license_scope(actor bigint)": "CREATE OR REPLACE FUNCTION public.supportflow_license_scope(actor bigint)\n RETURNS text\n LANGUAGE plpgsql\n IMMUTABLE STRICT\n SET search_path TO 'pg_catalog'\nAS $function$\nDECLARE n bigint := actor; result text := ''; digits constant text := '0123456789abcdefghijklmnopqrstuvwxyz';\nBEGIN\n    IF n<=0 THEN RAISE EXCEPTION 'Positive applicant ID required'; END IF;\n    WHILE n>0 LOOP result := substr(digits,(n%36)::int+1,1)||result; n:=n/36; END LOOP;\n    RETURN 'L'||result;\nEND $function$\n",
         "supportflow_public_bot_avatar(p_id bigint)": "CREATE OR REPLACE FUNCTION public.supportflow_public_bot_avatar(p_id bigint)\n RETURNS TABLE(file_name character varying, mime_type character varying, object_key character varying)\n LANGUAGE sql\n STABLE SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\n    SELECT f.file_name, f.mime_type, f.object_key\n    FROM public.file_meta f\n    WHERE f.id = p_id AND f.biz_type = 1 AND NOT f.is_deleted\n      AND starts_with(f.object_key, 'bot/avatar/' || f.tenant_code || '/')\n$function$\n",
+        "supportflow_realtime_clear_visitor_leases()": "CREATE OR REPLACE FUNCTION public.supportflow_realtime_clear_visitor_leases()\n RETURNS trigger\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\nBEGIN\n    DELETE FROM public.realtime_visitor_lease WHERE tenant_code = NEW.tenant_code AND session_id = NEW.id;\n    RETURN NEW;\nEND $function$\n",
         "supportflow_realtime_message_committed()": "CREATE OR REPLACE FUNCTION public.supportflow_realtime_message_committed()\n RETURNS trigger\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\nBEGIN\n    IF NOT EXISTS (SELECT FROM public.session WHERE id = NEW.session_id AND tenant_code = NEW.tenant_code) THEN\n        RAISE foreign_key_violation USING MESSAGE = 'Realtime message must belong to its tenant session';\n    END IF;\n    INSERT INTO public.realtime_message_head (tenant_code, session_id, latest_seq)\n    VALUES (NEW.tenant_code, NEW.session_id, NEW.seq)\n    ON CONFLICT (tenant_code, session_id) DO UPDATE\n       SET latest_seq = greatest(public.realtime_message_head.latest_seq, EXCLUDED.latest_seq);\n    PERFORM pg_notify('supportflow_message_committed', '');\n    RETURN NEW;\nEND $function$\n",
+        "supportflow_realtime_visitor_lease(p_tenant character varying, p_session bigint, p_customer bigint, p_connection uuid, p_action text)": "CREATE OR REPLACE FUNCTION public.supportflow_realtime_visitor_lease(p_tenant character varying, p_session bigint, p_customer bigint, p_connection uuid, p_action text)\n RETURNS boolean\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\nDECLARE\n    v_session_no varchar;\n    v_now timestamptz;\nBEGIN\n    -- Serialize connect, renew and disconnect with the business transaction that closes the session.\n    SELECT session_no INTO v_session_no FROM public.session\n    WHERE tenant_code = p_tenant AND id = p_session AND customer_id = p_customer AND status <> 4 AND NOT is_deleted\n    FOR UPDATE;\n    IF NOT FOUND THEN\n        RETURN false;\n    END IF;\n    v_now := clock_timestamp();\n    CASE p_action\n        WHEN 'open' THEN\n            INSERT INTO public.realtime_visitor_lease (tenant_code, session_id, session_no, connection_id, expires_at)\n            VALUES (p_tenant, p_session, v_session_no, p_connection, v_now + interval '45 seconds')\n            ON CONFLICT DO NOTHING;\n            IF NOT FOUND THEN\n                RETURN false;\n            END IF;\n            DELETE FROM public.realtime_visitor_lease\n            WHERE tenant_code = p_tenant AND session_id = p_session AND expires_at <= v_now;\n        WHEN 'renew' THEN\n            UPDATE public.realtime_visitor_lease SET expires_at = v_now + interval '45 seconds'\n            WHERE tenant_code = p_tenant AND session_id = p_session AND connection_id = p_connection\n              AND expires_at > v_now;\n            RETURN FOUND;\n        WHEN 'release' THEN\n            UPDATE public.realtime_visitor_lease SET expires_at = v_now\n            WHERE tenant_code = p_tenant AND session_id = p_session AND connection_id = p_connection\n              AND expires_at > v_now;\n            RETURN EXISTS (\n                SELECT FROM public.realtime_visitor_lease\n                WHERE tenant_code = p_tenant AND session_id = p_session AND expires_at > v_now\n            );\n        ELSE\n            RAISE invalid_parameter_value USING MESSAGE = 'Invalid visitor lease action';\n    END CASE;\n    RETURN true;\nEND $function$\n",
+        "supportflow_realtime_visitor_offline(p_tenant character varying, p_session bigint, p_minutes integer)": "CREATE OR REPLACE FUNCTION public.supportflow_realtime_visitor_offline(p_tenant character varying, p_session bigint, p_minutes integer)\n RETURNS boolean\n LANGUAGE sql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\n    SELECT p_minutes > 0 AND p_tenant = nullif(current_setting('app.tenant_code', true), '')\n        AND max(expires_at) <= clock_timestamp() - make_interval(mins => p_minutes)\n    FROM public.realtime_visitor_lease WHERE tenant_code = p_tenant AND session_id = p_session\n$function$\n",
         "supportflow_wechat_tenant(p_app_id text)": "CREATE OR REPLACE FUNCTION public.supportflow_wechat_tenant(p_app_id text)\n RETURNS text\n LANGUAGE sql\n STABLE SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\n    SELECT (SELECT min(w.tenant_code)::text\n    FROM public.channel_wechat_config AS w\n    JOIN public.channel AS c ON c.id = w.channel_id AND c.tenant_code = w.tenant_code\n    WHERE length(p_app_id) BETWEEN 1 AND 64 AND w.app_id = p_app_id\n      AND w.status = 1 AND NOT w.is_deleted AND c.status = 1 AND NOT c.is_deleted\n      AND c.channel_type IN (2, 3)\n      AND w.tenant_code ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'\n      AND upper(w.tenant_code) <> 'PLATFORM'\n    HAVING count(*) = 1)\n$function$\n"
       },
       "tables": {
@@ -9902,6 +9905,64 @@
             "policies": {}
           }
         },
+        "realtime_visitor_lease": {
+          "columns": {
+            "connection_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "uuid"
+            },
+            "expires_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "session_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
+            "session_no": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(64)"
+            },
+            "tenant_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            }
+          },
+          "constraints": {
+            "realtime_visitor_lease_pkey": "PRIMARY KEY (tenant_code, session_id, connection_id)",
+            "realtime_visitor_lease_session_id_fkey": "FOREIGN KEY (session_id) REFERENCES session(id) ON DELETE CASCADE"
+          },
+          "indexes": {
+            "idx_realtime_visitor_lease_expiry": {
+              "definition": "CREATE INDEX idx_realtime_visitor_lease_expiry ON public.realtime_visitor_lease USING btree (tenant_code, expires_at)",
+              "valid": true
+            },
+            "realtime_visitor_lease_pkey": {
+              "definition": "CREATE UNIQUE INDEX realtime_visitor_lease_pkey ON public.realtime_visitor_lease USING btree (tenant_code, session_id, connection_id)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": false,
+            "forced": false,
+            "policies": {}
+          }
+        },
         "schema_upgrade_log": {
           "columns": {
             "applied_at": {
@@ -15715,6 +15776,10 @@
       {
         "checksum": "a39b45968d6b7d2bf1566b9429b67286c275dedac676b16b644adcd6e0e9e3a7",
         "version": "019"
+      },
+      {
+        "checksum": "a788700fa24c9e2417fda0e3bc62bfedca29febbafc800de8ec5c47fb21f9bdc",
+        "version": "020"
       }
     ],
     "ops_db": [

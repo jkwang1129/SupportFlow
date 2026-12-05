@@ -83,6 +83,7 @@ public final class PostgresMessageFeed implements HealthIndicator {
         try {
             while (stopping.getCount() != 0) {
                 try (Connection connection = DriverManager.getConnection(jdbcUrl, "supportflow_realtime_feed", password)) {
+                    connection.setClientInfo("ApplicationName", "supportflow-realtime-message-feed");
                     try (var statement = connection.createStatement()) {
                         statement.execute("LISTEN supportflow_message_committed");
                         statement.executeQuery("SELECT latest_seq FROM public.realtime_message_head LIMIT 0").close();

@@ -66,7 +66,7 @@ public class PresenceController {
             throw new BizException(40301, "访客无权查看坐席在线状态");
         }
         return ApiResponse.ok(new PresenceView(
-                List.copyOf(registry.onlineVisitorSessions(principal.tenantCode()))));
+                List.copyOf(handler.onlineVisitorSessions(principal.tenantCode()))));
     }
 
     private String resolveBearer(String authorization) {

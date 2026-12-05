@@ -73,9 +73,10 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
     private final SessionApiClient sessionApi;
     private final RealtimeProperties properties;
     private final PostgresMessageFeed messageFeed;
+    private final PostgresVisitorPresence visitorPresence;
 
     /** 访客离线超过多少分钟自动结束会话（0 表示不自动结束） */
-    private final long visitorOfflineCloseMinutes;
+    private final int visitorOfflineCloseMinutes;
 
     /** (tenantCode, sessionNo) → 访客离线时间；访客重连就移除，扫描到超时再结束会话 */
     private final Map<SessionKey, Long> offlineVisitors = new ConcurrentHashMap<>();
@@ -85,12 +86,14 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             SessionApiClient sessionApi,
             RealtimeProperties properties,
             PostgresMessageFeed messageFeed,
-            @Value("${supportflow.realtime.visitor-offline-close-minutes:10}") long visitorOfflineCloseMinutes
+            PostgresVisitorPresence visitorPresence,
+            @Value("${supportflow.realtime.visitor-offline-close-minutes:10}") int visitorOfflineCloseMinutes
     ) {
         this.registry = registry;
         this.sessionApi = sessionApi;
         this.properties = properties;
         this.messageFeed = messageFeed;
+        this.visitorPresence = visitorPresence;
         this.visitorOfflineCloseMinutes = visitorOfflineCloseMinutes;
     }
 
@@ -118,7 +121,13 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         info.put("online", registry.tenantConnections(principal.tenantCode()));
         if (!principal.isVisitor()) {
             // 坐席刚上线/重连：先给一份"哪些会话的客户此刻在线"的快照，列表状态点就不会猜错
-            info.put("onlineSessions", registry.onlineVisitorSessions(principal.tenantCode()));
+            try {
+                info.put("onlineSessions", onlineVisitorSessions(principal.tenantCode()));
+            } catch (BizException unavailable) {
+                send(socket, RealtimeMessage.error(unavailable.getCode(), unavailable.getMessage()));
+                closeQuietly(socket, CloseStatus.SERVER_ERROR);
+                return;
+            }
             info.put("visitorOfflineCloseMinutes", visitorOfflineCloseMinutes);
         }
         send(socket, RealtimeMessage.withData("CONNECTED", principal.sessionNo(), info));
@@ -145,7 +154,9 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             }
             if (session != null) {
                 // 客户回来了：撤销离线标记，并让所有坐席把状态点切回"在线"
-                offlineVisitors.remove(new SessionKey(principal.tenantCode(), session.sessionNo()));
+                if (!visitorPresence.enabled()) {
+                    offlineVisitors.remove(new SessionKey(principal.tenantCode(), session.sessionNo()));
+                }
                 notifySessionChanged(principal.tenantCode(), session.sessionNo(), "VISITOR_ONLINE", true);
             }
         } else {
@@ -162,6 +173,10 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         if (client == null) {
             // 连接刚好被清理掉：属于正常竞态，不打扰日志
             log.debug("收到消息但连接已注销 socketId={}", rawSession.getId());
+            return;
+        }
+        if (client.principal().isVisitor() && visitorPresence.enabled() && !visitorPresence.isLive(rawSession.getId())) {
+            closeQuietly(client.socket(), CloseStatus.SESSION_NOT_RELIABLE);
             return;
         }
         client.touch();
@@ -251,8 +266,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         if (client.principal().isVisitor()) {
             String sessionNo = client.principal().sessionNo();
             String tenantCode = client.principal().tenantCode();
-            if (sessionNo != null && tenantCode != null) {
-                offlineVisitors.put(new SessionKey(tenantCode, sessionNo), System.currentTimeMillis());
+            if (sessionNo != null && tenantCode != null && visitorWentOffline(rawSession.getId(), tenantCode, sessionNo)) {
                 broadcastPresence(tenantCode, sessionNo);
                 // 客户走了：坐席端立刻标记离线，不用等刷新
                 notifySessionChanged(tenantCode, sessionNo, "VISITOR_OFFLINE", false);
@@ -273,6 +287,26 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
                 markAgentConnection(tenantCode, agentId, false);
             }
         }
+    }
+
+    public Set<String> onlineVisitorSessions(String tenantCode) {
+        return visitorPresence.enabled()
+                ? visitorPresence.onlineSessions(tenantCode) : registry.onlineVisitorSessions(tenantCode);
+    }
+
+    private boolean visitorWentOffline(String socketId, String tenantCode, String sessionNo) {
+        if (visitorPresence.enabled()) {
+            try {
+                return !visitorPresence.detach(socketId);
+            } catch (BizException unavailable) {
+                return false;
+            }
+        }
+        if (registry.onlineVisitorSessions(tenantCode).contains(sessionNo)) {
+            return false;
+        }
+        offlineVisitors.put(new SessionKey(tenantCode, sessionNo), System.currentTimeMillis());
+        return true;
     }
 
     /** 这个坐席在别的连接上还在线吗（刚断开的那个已经从注册表里摘掉了） */
@@ -526,6 +560,10 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
      */
     @Scheduled(fixedDelay = OFFLINE_SWEEP_MILLIS)
     public void closeOfflineSessions() {
+        if (visitorPresence.enabled()) {
+            closeClusterOfflineSessions();
+            return;
+        }
         if (visitorOfflineCloseMinutes <= 0 || offlineVisitors.isEmpty()) {
             return;
         }
@@ -553,16 +591,45 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
                 }
                 SessionInfo closed = sessionApi.close(tenantCode, sessionNo, SYSTEM_OPERATOR_ID,
                         "客户已离线超过 " + visitorOfflineCloseMinutes + " 分钟，系统自动结束会话");
-                broadcastSession(tenantCode, sessionNo, closed);
-                notifySessionChanged(tenantCode, sessionNo, "SESSION_CLOSED_BY_TIMEOUT", null);
-                broadcastAgents(tenantCode);
-                log.info("访客离线超时，会话已自动结束 tenant={} sessionNo={} 离线时长={} 分钟",
-                        tenantCode, sessionNo, visitorOfflineCloseMinutes);
+                broadcastOfflineClosure(key, closed);
             } catch (Exception e) {
                 log.warn("访客离线超时自动结束会话失败 tenant={} sessionNo={} error={}",
                         tenantCode, sessionNo, e.getMessage());
             }
         }
+    }
+
+    private void closeClusterOfflineSessions() {
+        if (visitorOfflineCloseMinutes <= 0) {
+            return;
+        }
+        List<SessionKey> candidates;
+        try {
+            candidates = visitorPresence.offlineCandidates(visitorOfflineCloseMinutes);
+        } catch (BizException unavailable) {
+            return;
+        }
+        for (SessionKey key : candidates) {
+            try {
+                SessionInfo closed = sessionApi.closeIfVisitorOffline(key.tenantCode(), key.sessionNo());
+                if (closed != null) {
+                    broadcastOfflineClosure(key, closed);
+                }
+            } catch (RuntimeException error) {
+                log.warn("Visitor offline close failed tenant={} type={}", key.tenantCode(), error.getClass().getSimpleName());
+            }
+        }
+    }
+
+    private void broadcastOfflineClosure(SessionKey key, SessionInfo closed) {
+        if (closed == null) {
+            return;
+        }
+        broadcastSession(key.tenantCode(), key.sessionNo(), closed);
+        notifySessionChanged(key.tenantCode(), key.sessionNo(), "SESSION_CLOSED_BY_TIMEOUT", null);
+        broadcastAgents(key.tenantCode());
+        log.info("访客离线超时，会话已自动结束 tenant={} sessionNo={} 离线时长={} 分钟",
+                key.tenantCode(), key.sessionNo(), visitorOfflineCloseMinutes);
     }
 
     @Override
@@ -596,6 +663,9 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             registry.subscribe(socket.getId(), key);
             sendJoined(socket, principal, session);
             return session;
+        }
+        if (principal.isVisitor() && visitorPresence.enabled()) {
+            visitorPresence.attach(client, session);
         }
         registry.subscribe(socket.getId(), key);
         sendJoined(socket, principal, session);
