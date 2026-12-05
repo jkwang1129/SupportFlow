@@ -325,6 +325,7 @@ def run(project: str, directory: Path, image_project: str | None,
                 rotation_evidence = rotate_jwt(
                     docker, environment, [s for s in SERVICES if s not in ('ai-service', 'frontend')],
                     client, ADMIN_EMAIL, admin_password, admin, previous_runtime_key,
+                    tenant, tenant_channel['appKey'], visitor_tokens,
                 )
             coordination_evidence = {}
             if coordination:
