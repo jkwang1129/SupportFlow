@@ -33,6 +33,21 @@ DO $$ BEGIN
 END $$;
 SELECT format('ALTER ROLE supportflow_nonce LOGIN PASSWORD %L', :'replay_pw') \gexec
 \endif
+\getenv id_lease_pw SUPPORTFLOW_ID_LEASE_DB_PASSWORD
+\if :{?id_lease_pw}
+SELECT 1/(CASE WHEN length(:'id_lease_pw') >= 24 THEN 1 ELSE 0 END);
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='supportflow_id_lease') THEN
+        CREATE ROLE supportflow_id_lease NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION;
+    END IF;
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname='supportflow_id_lease'
+        AND (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole OR rolreplication
+             OR EXISTS (SELECT FROM pg_auth_members WHERE member=pg_roles.oid))) THEN
+        RAISE EXCEPTION 'Snowflake worker lease must use a restricted database identity';
+    END IF;
+END $$;
+SELECT format('ALTER ROLE supportflow_id_lease LOGIN PASSWORD %L', :'id_lease_pw') \gexec
+\endif
 \getenv user_pw SUPPORTFLOW_USER_DB_PASSWORD
 \getenv tenant_pw SUPPORTFLOW_TENANT_DB_PASSWORD
 \getenv customer_pw SUPPORTFLOW_CUSTOMER_DB_PASSWORD
@@ -123,6 +138,11 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO supportflow_ops;
 GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO supportflow_ops;
 GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO supportflow_ops;
+DO $$ BEGIN
+ IF to_regclass('public.snowflake_worker_lease') IS NOT NULL THEN
+   REVOKE ALL ON public.snowflake_worker_lease FROM supportflow_ops;
+ END IF;
+END $$;
 \connect ai_db
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM supportflow_user,supportflow_tenant,supportflow_customer,supportflow_billing,supportflow_ops,supportflow_ai,supportflow_kb,supportflow_customer_platform;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM supportflow_user,supportflow_tenant,supportflow_customer,supportflow_billing,supportflow_ops,supportflow_ai,supportflow_kb,supportflow_customer_platform;

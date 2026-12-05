@@ -39,7 +39,7 @@ management:
       show-details: never
       group:
         readiness:
-          include: readinessState,schema
+          include: readinessState,schema,snowflakeIdGenerator
         liveness:
           include: livenessState
   endpoints:

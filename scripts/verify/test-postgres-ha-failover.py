@@ -12,6 +12,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+from uuid import uuid4
 
 import psycopg
 
@@ -158,6 +159,13 @@ def drill(rows, jdbc_jar):
         def application_connection():
             return connect('customer_db', ports=ports, read_write=True)
 
+        def ops_connection():
+            return connect('ops_db', ports=ports, read_write=True)
+
+        worker_owner = uuid4()
+        leased_worker, _, reserved_through = query(ops_connection,
+            'SELECT * FROM public.supportflow_snowflake_lease(%s, NULL::smallint)', (worker_owner,))[0]
+
         with application_connection() as writer:
             assert writer.info.port == int(primary_port)
             writer.execute('CREATE TABLE ha_drill_receipts(id bigint PRIMARY KEY, committed_at timestamptz DEFAULT clock_timestamp())')
@@ -195,6 +203,9 @@ def drill(rows, jdbc_jar):
             conn.execute('INSERT INTO ha_drill_receipts(id) VALUES (%s)', (rows + 1,))
         restored = time.monotonic()
         assert time.time() < expiry and not consume_nonce(expiry)
+        assert query(ops_connection, """
+            SELECT holder, reserved_through_ms FROM public.snowflake_worker_lease WHERE worker_id = %s
+            """, (leased_worker,)) == [(worker_owner, reserved_through)]
         if jdbc_jar is not None:
             assert_jdbc(jdbc_jar, ports, password, rows + 1)
 
@@ -246,6 +257,7 @@ def drill(rows, jdbc_jar):
             'acknowledged_writes': rows, 'acknowledged_writes_lost': rows - len(found),
             'failover_rto_seconds': round(restored - before, 3),
             'post_promotion_write': True, 'shared_nonce_receipt_survived_failover': True,
+            'snowflake_reserved_timestamp_survived_failover': True,
             'old_primary_rebuilt_as_read_only_standby': True, 'old_volume_remained_fenced': True,
             'rebuilt_standby_timeline': active_timeline, 'replication_rejoin_seconds': round(time.monotonic() - rejoin_started, 3),
         }

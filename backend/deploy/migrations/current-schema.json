@@ -11874,7 +11874,8 @@
       "database": "ops_db",
       "format": 1,
       "functions": {
-        "supportflow_consume_internal_nonce(digest text, expiry bigint)": "CREATE OR REPLACE FUNCTION public.supportflow_consume_internal_nonce(digest text, expiry bigint)\n RETURNS boolean\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\nDECLARE\n    current_time_utc timestamptz := clock_timestamp();\n    signed_expiry timestamptz;\n    accepted boolean;\nBEGIN\n    IF digest IS NULL OR digest !~ '^[a-f0-9]{64}$' OR expiry IS NULL THEN RETURN false; END IF;\n    signed_expiry := to_timestamp(expiry);\n    IF signed_expiry <= current_time_utc - interval '5 seconds'\n       OR signed_expiry > current_time_utc + interval '60 seconds' THEN RETURN false; END IF;\n\n    INSERT INTO public.internal_nonce_receipt(nonce_sha256, keep_until)\n        VALUES(digest, signed_expiry + interval '10 seconds')\n        ON CONFLICT(nonce_sha256) DO NOTHING;\n    accepted := FOUND;\n    DELETE FROM public.internal_nonce_receipt\n        WHERE nonce_sha256 IN (SELECT nonce_sha256 FROM public.internal_nonce_receipt\n            WHERE keep_until < current_time_utc ORDER BY keep_until LIMIT 128 FOR UPDATE SKIP LOCKED);\n    RETURN accepted;\nEND\n$function$\n"
+        "supportflow_consume_internal_nonce(digest text, expiry bigint)": "CREATE OR REPLACE FUNCTION public.supportflow_consume_internal_nonce(digest text, expiry bigint)\n RETURNS boolean\n LANGUAGE plpgsql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\nDECLARE\n    current_time_utc timestamptz := clock_timestamp();\n    signed_expiry timestamptz;\n    accepted boolean;\nBEGIN\n    IF digest IS NULL OR digest !~ '^[a-f0-9]{64}$' OR expiry IS NULL THEN RETURN false; END IF;\n    signed_expiry := to_timestamp(expiry);\n    IF signed_expiry <= current_time_utc - interval '5 seconds'\n       OR signed_expiry > current_time_utc + interval '60 seconds' THEN RETURN false; END IF;\n\n    INSERT INTO public.internal_nonce_receipt(nonce_sha256, keep_until)\n        VALUES(digest, signed_expiry + interval '10 seconds')\n        ON CONFLICT(nonce_sha256) DO NOTHING;\n    accepted := FOUND;\n    DELETE FROM public.internal_nonce_receipt\n        WHERE nonce_sha256 IN (SELECT nonce_sha256 FROM public.internal_nonce_receipt\n            WHERE keep_until < current_time_utc ORDER BY keep_until LIMIT 128 FOR UPDATE SKIP LOCKED);\n    RETURN accepted;\nEND\n$function$\n",
+        "supportflow_snowflake_lease(p_holder uuid, p_worker_id smallint)": "CREATE OR REPLACE FUNCTION public.supportflow_snowflake_lease(p_holder uuid, p_worker_id smallint)\n RETURNS TABLE(worker_id smallint, first_ms bigint, last_ms bigint)\n LANGUAGE sql\n SECURITY DEFINER\n SET search_path TO 'pg_catalog'\nAS $function$\n    WITH observed AS MATERIALIZED (\n        SELECT clock_timestamp() AS now\n    ), candidate AS MATERIALIZED (\n        SELECT lease.worker_id, observed.now, floor(extract(epoch FROM observed.now) * 1000)::bigint AS now_ms,\n               lease.reserved_through_ms\n          FROM public.snowflake_worker_lease lease CROSS JOIN observed\n         WHERE p_holder IS NOT NULL AND (\n                (p_worker_id IS NULL AND lease.lease_expires_at <= observed.now)\n             OR (lease.worker_id = p_worker_id AND lease.holder = p_holder AND lease.lease_expires_at > observed.now)\n         )\n         ORDER BY lease.lease_expires_at, lease.worker_id\n         LIMIT 1 FOR UPDATE OF lease SKIP LOCKED\n    ), bounds AS (\n        SELECT candidate.worker_id, candidate.now,\n               CASE WHEN p_worker_id IS NULL\n                    THEN greatest(candidate.now_ms, candidate.reserved_through_ms + 1)\n                    ELSE candidate.now_ms\n               END AS first_ms\n          FROM candidate\n    )\n    UPDATE public.snowflake_worker_lease lease\n       SET holder = p_holder, lease_expires_at = bounds.now + interval '45 seconds',\n           reserved_through_ms = greatest(lease.reserved_through_ms, bounds.first_ms + 45000)\n      FROM bounds WHERE lease.worker_id = bounds.worker_id\n    RETURNING lease.worker_id, bounds.first_ms, lease.reserved_through_ms;\n$function$\n"
       },
       "tables": {
         "announcement": {
@@ -13312,6 +13313,54 @@
             },
             "uk_section_version": {
               "definition": "CREATE UNIQUE INDEX uk_section_version ON public.site_config USING btree (section_key, version_no)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": false,
+            "forced": false,
+            "policies": {}
+          }
+        },
+        "snowflake_worker_lease": {
+          "columns": {
+            "holder": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "uuid"
+            },
+            "lease_expires_at": {
+              "default": "'-infinity'::timestamp with time zone",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "reserved_through_ms": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
+            "worker_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "smallint"
+            }
+          },
+          "constraints": {
+            "snowflake_worker_lease_pkey": "PRIMARY KEY (worker_id)",
+            "snowflake_worker_lease_reserved_through_ms_check": "CHECK ((reserved_through_ms >= 0))",
+            "snowflake_worker_lease_worker_id_check": "CHECK (((worker_id >= 64) AND (worker_id <= 1023)))"
+          },
+          "indexes": {
+            "snowflake_worker_lease_pkey": {
+              "definition": "CREATE UNIQUE INDEX snowflake_worker_lease_pkey ON public.snowflake_worker_lease USING btree (worker_id)",
               "valid": true
             }
           },
@@ -15630,6 +15679,10 @@
       {
         "checksum": "70811f68139bfa1ac425876a47d6d21e18c4ce98e74c33867b4b7cf5f7e2b8f1",
         "version": "002"
+      },
+      {
+        "checksum": "29924d626a3fbf813559961f62a6ac69b776c001b41e61dcf60ad8eb4ac668db",
+        "version": "003"
       }
     ],
     "tenant_db": [

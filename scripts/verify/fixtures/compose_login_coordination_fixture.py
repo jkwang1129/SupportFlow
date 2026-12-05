@@ -64,7 +64,19 @@ def verify_shared_login(docker, port, api, admin, email, password, threshold):
             'contactName': 'Fixture user', 'email': otp_email, 'password': otp_password,
             'phone': '137' + str(secrets.randbelow(100_000_000)).zfill(8), 'verifyCode': verify['data']['debugCode'],
         }
-        assert post(second, '/register', {**registration_request, **challenge(first)})['code'] == 0
+        registered = post(second, '/register', {**registration_request, **challenge(first)})
+        assert registered['code'] == 0
+        peer_email = f'coordination-peer-{secrets.token_hex(6)}@example.test'
+        peer_code = post(second, '/register/code', {'email': peer_email, **challenge(first)})
+        assert peer_code['code'] == 0
+        peer_request = {
+            **registration_request, 'email': peer_email, 'verifyCode': peer_code['data']['debugCode'],
+            'phone': '136' + str(secrets.randbelow(100_000_000)).zfill(8), **challenge(second),
+        }
+        peer = post(first, '/register', peer_request)
+        assert peer['code'] == 0
+        worker_ids = [(int(result['data']['userId']) >> 12) & 1023 for result in (peer, registered)]
+        assert len(set(worker_ids)) == 2 and min(worker_ids) >= 64, worker_ids
 
         reset_issue = post(first, '/password/reset-code', {'account': otp_email})
         assert reset_issue['code'] == 0, reset_issue['code']
@@ -111,6 +123,7 @@ def verify_shared_login(docker, port, api, admin, email, password, threshold):
     return {'user_replicas': 2, 'captcha_issued_and_consumed_on_different_replicas': True,
             'captcha_consumed_once_under_concurrency': True, 'account_locked_across_both_replicas': True,
             'registration_code_cross_replica_with_shared_cooldown': True,
+            'distinct_snowflake_workers_in_registered_user_ids': worker_ids,
             'password_reset_cross_replica_with_cooldown_and_single_use': True,
             'two_factor_cross_replica_with_cooldown_and_single_use_under_concurrency': True,
             'distributed_failures_to_lock': threshold}
