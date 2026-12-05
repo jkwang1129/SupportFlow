@@ -90,7 +90,7 @@ def test_environment() -> dict[str, str]:
 
 
 def write_override(path: Path, project: str, image_project: str | None, monitoring: bool, coordination: bool,
-                   billing_schedule: bool) -> None:
+                   billing_schedule: bool, rollback_project: str | None) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -125,6 +125,11 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
         services.setdefault('billing-service', {})['environment'] = {
             'SUPPORTFLOW_STATEMENT_CRON': '${SUPPORTFLOW_ACCEPTANCE_STATEMENT_CRON:--}',
         }
+    if rollback_project:
+        from fixtures.compose_release_rollback_fixture import ROLLBACK_APPS, image_variable
+        for service in ROLLBACK_APPS:
+            variable = image_variable(service)
+            services[service]['image'] = '${' + variable + ':-' + services[service]['image'] + '}'
     path.write_text(json.dumps({
         'services': services,
         'networks': {'supportflow-internal': {'internal': True}, 'smoke-edge': {}},
@@ -132,12 +137,13 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
 
 
 def run(project: str, directory: Path, image_project: str | None,
-        monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool) -> dict:
+        monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool,
+        rollback_project: str | None) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
-    write_override(override, project, image_project, monitoring, coordination, billing_schedule)
+    write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project)
     environment = test_environment()
     compose = ['docker', 'compose', '--project-name', project, '--env-file', str(env_file),
                '-f', str(ROOT / 'compose.production.yaml')]
@@ -305,6 +311,11 @@ def run(project: str, directory: Path, image_project: str | None,
                            WHERE e.tenant_code=%s AND e.session_no=%s AND r.operation='session.reply'""",
                         (tenant_code, rotated_reply),
                     ).fetchone()[0] == 1
+            if rollback_project:
+                from fixtures.compose_release_rollback_fixture import verify_previous_images, wait_for_drain
+                environment['SUPPORTFLOW_BOT_DURABLE_REPLY_ENABLED'] = 'false'
+                docker(*up, '--no-deps', 'customer-service')
+                wait_for_drain(dsn)
             docker('stop', 'ai-worker', profile='runtime')
             environment.update(
                 SUPPORTFLOW_AI_RUNTIME_API_ENABLED='false',
@@ -325,6 +336,11 @@ def run(project: str, directory: Path, image_project: str | None,
                     'SELECT count(*) FROM agent_result_receipt WHERE tenant_code=%s AND run_id=ANY(%s)',
                     (tenant_code, runtime_run_ids),
                 ).fetchone()[0] == 2
+            if rollback_project:
+                rollback_evidence = verify_previous_images(
+                    docker, environment, rollback_project, dsn, tenant_code, runtime_run_ids,
+                    ask, tenant_channel, client.login, ADMIN_EMAIL, admin_password,
+                )
             rotation_evidence = {}
             if rotation:
                 rotation_evidence = rotate_jwt(
@@ -351,6 +367,8 @@ def run(project: str, directory: Path, image_project: str | None,
                   'flag_rollback_legacy_reply_with_durable_receipts_preserved': True}
         if rotation:
             result['rotation'] = rotation_evidence
+        if rollback_project:
+            result['previous_release_rollback'] = rollback_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -380,12 +398,17 @@ def main():
     parser.add_argument('--rotation', action='store_true', help='Exercise mixed signing keys on the disposable stack')
     parser.add_argument('--coordination', action='store_true', help='Exercise login state shared by two Java user-service replicas')
     parser.add_argument('--billing-schedule', action='store_true', help='Exercise statement scheduling and takeover with two replicas')
+    parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
-    if options.image_project and not re.fullmatch(r'[a-z0-9][a-z0-9_-]+', options.image_project):
-        parser.error('Invalid image project name')
+    for project in (options.image_project, options.rollback_image_project):
+        if project and not re.fullmatch(r'[a-z0-9][a-z0-9_-]+', project):
+            parser.error('Invalid image project name')
+    if options.rollback_image_project and (not options.image_project or options.rollback_image_project == options.image_project):
+        parser.error('Image rollback requires distinct candidate and previous image projects')
     with TemporaryDirectory(prefix='supportflow-compose-smoke-') as directory:
         result = run('supportflow-smoke-' + secrets.token_hex(5), Path(directory), options.image_project,
-                     options.monitoring, options.rotation, options.coordination, options.billing_schedule)
+                     options.monitoring, options.rotation, options.coordination, options.billing_schedule,
+                     options.rollback_image_project)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
