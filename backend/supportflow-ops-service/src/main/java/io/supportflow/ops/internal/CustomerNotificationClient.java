@@ -1,5 +1,6 @@
 package io.supportflow.ops.internal;
 
+import io.supportflow.common.api.ResultCode;
 import io.supportflow.common.auth.CustomerInternalCredential;
 import io.supportflow.common.context.TenantContext;
 import org.slf4j.Logger;
@@ -40,10 +41,9 @@ public class CustomerNotificationClient {
      *
      * @return 实际推送到几个租户；失败返回 -1（调用方据此提示"公告已发布，但推送失败"）
      */
-    @SuppressWarnings("unchecked")
     public int broadcast(String title, String content, String linkView) {
         try {
-            Map<String, Object> body = restClient.post()
+            Map<?, ?> body = restClient.post()
                     .uri("/api/customer/internal/notifications/broadcast")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(Map.of("title", title,
@@ -51,13 +51,13 @@ public class CustomerNotificationClient {
                             "linkView", linkView == null ? "" : linkView))
                     .retrieve()
                     .body(Map.class);
-            Object data = body == null ? null : body.get("data");
+            Object data = successfulData(body);
             if (data instanceof Map<?, ?> map && map.get("delivered") instanceof Number number) {
                 return number.intValue();
             }
-            return 0;
+            return -1;
         } catch (Exception e) {
-            log.warn("公告广播失败 title={} error={}（公告本身已发布，可稍后重发）", title, e.getMessage());
+            log.warn("公告广播失败 errorType={}", e.getClass().getSimpleName());
             return -1;
         }
     }
@@ -67,10 +67,9 @@ public class CustomerNotificationClient {
 
      * @return 成功 true；失败 false（审批动作本身已经落库，通知失败只记日志）
      */
-    @SuppressWarnings("unchecked")
     public boolean publish(String tenantCode, int notifyType, String title, String content, String linkView) {
         try {
-            restClient.post()
+            Map<?, ?> response = restClient.post()
                     .uri("/api/customer/internal/notifications/publish")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(Map.of("tenantCode", tenantCode,
@@ -81,10 +80,16 @@ public class CustomerNotificationClient {
                     .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .retrieve()
                     .body(Map.class);
-            return true;
+            return successfulData(response) instanceof Map<?, ?> receipt
+                    && Boolean.TRUE.equals(receipt.get("delivered"));
         } catch (Exception e) {
-            log.warn("租户通知失败 tenant={} title={} error={}", tenantCode, title, e.getMessage());
+            log.warn("租户通知失败 tenant={} errorType={}", tenantCode, e.getClass().getSimpleName());
             return false;
         }
+    }
+
+    private static Object successfulData(Map<?, ?> response) {
+        return response != null && Integer.valueOf(ResultCode.SUCCESS.getCode()).equals(response.get("code"))
+                ? response.get("data") : null;
     }
 }

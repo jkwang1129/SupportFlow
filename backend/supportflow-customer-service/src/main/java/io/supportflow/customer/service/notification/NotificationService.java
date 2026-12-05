@@ -82,7 +82,11 @@ public class NotificationService {
      * 发一条给整个企业的消息（工单 SLA 预警、平台回复这类）。
      */
     public void publishToTenant(String tenantCode, int notifyType, String title, String content, String linkView) {
-        publish(tenantCode, notifyType, title, content, linkView, null);
+        publishTenantNotification(tenantCode, notifyType, title, content, linkView);
+    }
+
+    boolean publishTenantNotification(String tenantCode, int notifyType, String title, String content, String linkView) {
+        return publish(tenantCode, notifyType, title, content, linkView, null);
     }
 
     /**
@@ -95,14 +99,14 @@ public class NotificationService {
         publish(tenantCode, notifyType, title, content, linkView, userId);
     }
 
-    private void publish(String tenantCode, int notifyType, String title, String content, String linkView,
-                         Long userId) {
+    private boolean publish(String tenantCode, int notifyType, String title, String content, String linkView,
+                            Long userId) {
         if (tenantCode == null || tenantCode.isBlank()) {
-            return;
+            return false;
         }
         try {
             LocalDateTime now = LocalDateTime.now();
-            notificationMapper.insert(Notification.builder()
+            return notificationMapper.insert(Notification.builder()
                     .id(idGenerator.nextId())
                     .tenantCode(tenantCode)
                     .notifyType(notifyType)
@@ -113,11 +117,12 @@ public class NotificationService {
                     .targetId(userId)
                     .publishTime(now)
                     .createTime(now)
-                    .build());
+                    .build()) == 1;
         } catch (Exception e) {
             // 提醒写不进去不影响工单流转本身，但要留痕（否则"为什么没收到提醒"没法查）
-            log.warn("写消息中心失败 tenant={} type={} title={} error={}",
-                    tenantCode, notifyType, title, e.getMessage());
+            log.warn("写消息中心失败 tenant={} type={} errorType={}",
+                    tenantCode, notifyType, e.getClass().getSimpleName());
+            return false;
         }
     }
 

@@ -53,17 +53,16 @@ public class NotificationBroadcastService {
         int delivered = 0;
         for (String tenantCode : tenants) {
             try {
-                TenantContext.bind(tenantCode, () -> {
-                    notificationService.publishToTenant(tenantCode, NOTIFY_TYPE_ANNOUNCEMENT,
-                            body.title(), body.content(), body.linkView());
-                    return null;
-                });
-                delivered++;
+                boolean written = TenantContext.bind(tenantCode, () -> notificationService.publishTenantNotification(
+                        tenantCode, NOTIFY_TYPE_ANNOUNCEMENT, body.title(), body.content(), body.linkView()));
+                if (written) {
+                    delivered++;
+                }
             } catch (Exception e) {
-                log.warn("公告推送失败 tenant={} title={} error={}", tenantCode, body.title(), e.getMessage());
+                log.warn("公告推送失败 tenant={} errorType={}", tenantCode, e.getClass().getSimpleName());
             }
         }
-        log.info("平台公告已广播 title={} 目标租户={} 成功={}", body.title(), tenants.size(), delivered);
+        log.info("平台公告广播完成 目标租户={} 成功={}", tenants.size(), delivered);
         return new BroadcastResultVO(delivered, tenants.size(), null);
     }
 
@@ -79,9 +78,11 @@ public class NotificationBroadcastService {
             return new PublishResultVO(false, "租户或标题为空");
         }
         int notifyType = body.notifyType() == null ? DEFAULT_NOTIFY_TYPE : body.notifyType();
-        notificationService.publishToTenant(body.tenantCode(), notifyType,
+        boolean written = notificationService.publishTenantNotification(body.tenantCode(), notifyType,
                 body.title(), body.content(), body.linkView());
-        log.info("租户通知已写入 tenant={} type={} title={}", body.tenantCode(), notifyType, body.title());
-        return new PublishResultVO(true, null);
+        if (written) {
+            log.info("租户通知已写入 tenant={} type={}", body.tenantCode(), notifyType);
+        }
+        return new PublishResultVO(written, written ? null : "通知写入失败");
     }
 }
