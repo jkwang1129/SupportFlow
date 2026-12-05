@@ -13,6 +13,7 @@
 | Snowflake 多服务租约 | `python scripts/verify/test-snowflake-worker-lease.py`、`python scripts/verify/test-production-compose-smoke.py --coordination` | 真 PostgreSQL 验证 20,000 个并发 ID、失租拒绝和复用上界。两个用户服务副本实际写入的 ID 分别使用 Worker 69 与 70。同宿主机 HA 演练保留租约时间上界。见 `acceptance-snowflake-worker-lease.log`、`acceptance-snowflake-compose.json`、`acceptance-snowflake-ha.json`。 |
 | 月度出账多节点调度 | `python scripts/verify/test-production-compose-smoke.py --billing-schedule` | 两个计费副本争用同一数据库锁。停止首个出账副本后，另一副本补齐遗漏租户。重复触发保留既有账单，计费 Maven 模块通过。见 `acceptance-billing-schedule.json`。 |
 | 上一版镜像回滚 | `python scripts/verify/test-production-compose-smoke.py --image-project <候选项目> --rollback-image-project <上一版项目>` | 从 `964dc15` 构建本地上一版镜像。按三个不同的镜像 ID 替换用户、客服、AI 后，22.75 秒内完成登录与访客回复。六库迁移历史、两个 Runtime 回执在往返切换后保持一致。见 `acceptance-previous-image-rollback.json`。 |
+| 客服调度与 SLA 接管 | `python scripts/verify/test-production-compose-smoke.py --customer-schedule` | 两个客服副本在共享锁持有时均无 SLA 写入。停掉先处理的副本后，另一副本处理新工单。两张工单各有一条事件和通知。当前 Java 真库 191 项和 Python 真库 37 项通过。见 `acceptance-customer-schedule.json`、`acceptance-customer-schedule-rls.log`。 |
 
 > **基线 Commit**: `353b09190da3f217cb764997e969602917cfb588`
 > **验证分层口径**：严格区分以下五个验证层级，禁止将模拟测试或离线确定性替身报告为真实模型/真实服务/生产 SLA 验证。
