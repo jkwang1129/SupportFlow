@@ -240,7 +240,7 @@ public class AuthService {
         // 密码对了**也不算登录成功**——先发验证码，第二步校验通过才发 token。
         // 这里不写登录日志：登录日志记的是"最终结果"，成功与失败都在第二步记。
         if (needTwoFactor(user)) {
-            return issueTwoFactorChallenge(user, request.account(), ip, userAgent);
+            return issueTwoFactorChallenge(user, request.account());
         }
 
         loginGuard.recordSuccess(request.account());
@@ -347,7 +347,7 @@ public class AuthService {
         try {
             return memberMailService.sendRegisterCodeEmail(email, code);
         } catch (Exception e) {
-            log.warn("注册验证码发送失败 email={} error={}", Texts.maskEmail(email), e.getMessage());
+            log.warn("注册验证码发送失败 email={} errorType={}", Texts.maskEmail(email), e.getClass().getSimpleName());
             return false;
         }
     }
@@ -359,16 +359,15 @@ public class AuthService {
     }
 
     /** 开一个二次验证挑战并把验证码发到账号邮箱 */
-    private LoginResponse issueTwoFactorChallenge(SysUser user, String loginAccount,
-                                                  String ip, String userAgent) {
+    private LoginResponse issueTwoFactorChallenge(SysUser user, String loginAccount) {
         Challenge challenge = twoFactorStore.issue(
                 user.getId(), loginAccount, user.getTenantCode());
         boolean sent = sendLoginCode(user, challenge.code());
         if (!sent && !twoFactorCodeDebug) {
             throw new BizException(50002, SEND_FAIL_MESSAGE);
         }
-        log.info("登录需要二次验证 userId={} userNo={} email={} ip={} sent={}",
-                user.getId(), user.getUserNo(), Texts.maskEmail(user.getEmail()), ip, sent);
+        log.info("登录需要二次验证 userId={} userNo={} email={} sent={}",
+                user.getId(), user.getUserNo(), Texts.maskEmail(user.getEmail()), sent);
         // 不写登录日志：第一步还没出结果，日志里一行 = 一次登录的最终结果（第二步才写）
         return LoginResponse.challenge(user.getId(), user.getUserNo(), user.getName(),
                 user.getUserType(), user.getTenantCode(), challenge.challengeId(),
@@ -386,8 +385,8 @@ public class AuthService {
         try {
             return memberMailService.sendLoginCodeEmail(email, code);
         } catch (Exception e) {
-            log.warn("登录验证码发送失败 userId={} email={} error={}",
-                    user.getId(), Texts.maskEmail(email), e.getMessage());
+            log.warn("登录验证码发送失败 userId={} email={} errorType={}",
+                    user.getId(), Texts.maskEmail(email), e.getClass().getSimpleName());
             return false;
         }
     }

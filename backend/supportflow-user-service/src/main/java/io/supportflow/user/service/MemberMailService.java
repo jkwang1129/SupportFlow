@@ -206,7 +206,7 @@ public class MemberMailService {
             log.info("{}发送成功 to={}", label, Texts.maskEmail(to));
             return true;
         } catch (MessagingException | UnsupportedEncodingException e) {
-            log.error("{}发送失败 to={}", label, Texts.maskEmail(to), e);
+            log.error("{}发送失败 to={} errorType={}", label, Texts.maskEmail(to), e.getClass().getSimpleName());
             throw new BizException(50002, "验证码邮件发送失败，请稍后重试");
         }
     }

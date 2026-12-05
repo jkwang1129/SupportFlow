@@ -109,7 +109,7 @@ public class MailInboundPoller {
             try {
                 TenantContext.run(tenant, () -> pollTenant(tenant));
             } catch (RuntimeException e) {
-                log.warn("邮件入站扫描失败 tenant={}：{}", tenant, e.getMessage());
+                log.warn("邮件入站扫描失败 tenant={} errorType={}", tenant, e.getClass().getSimpleName());
             }
         }
     }
@@ -124,12 +124,12 @@ public class MailInboundPoller {
                 pollChannel(channel);
                 lastErrorByChannel.remove(channel.getId());
             } catch (Exception e) {
-                String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                String errorType = e.getClass().getSimpleName();
                 // 同一个渠道同样的错只报一次：配置错了要人看日志，不是被淹没
-                if (!message.equals(lastErrorByChannel.get(channel.getId()))) {
-                    lastErrorByChannel.put(channel.getId(), message);
-                    log.warn("邮件入站轮询失败 tenant={} channelId={} name={}：{}",
-                            channel.getTenantCode(), channel.getId(), channel.getName(), message);
+                if (!errorType.equals(lastErrorByChannel.get(channel.getId()))) {
+                    lastErrorByChannel.put(channel.getId(), errorType);
+                    log.warn("邮件入站轮询失败 tenant={} channelId={} errorType={}",
+                            channel.getTenantCode(), channel.getId(), errorType);
                 }
             }
         }
@@ -177,8 +177,8 @@ public class MailInboundPoller {
 
         Session session = Session.getInstance(props);
         Date since = parseSince(str(config.get("imapSince")));
-        log.info("[邮件进线] 开始轮询 tenant={} channelId={} host={} user={} folder={} 起点={}",
-                channel.getTenantCode(), channel.getId(), host, username, folderName,
+        log.info("[邮件进线] 开始轮询 tenant={} channelId={} 起点={}",
+                channel.getTenantCode(), channel.getId(),
                 since == null ? "不限" : since);
         int handled = 0;
         int duplicated = 0;
@@ -247,8 +247,7 @@ public class MailInboundPoller {
                                 result.ticketNo(), Texts.maskEmail(from));
                     } catch (Exception e) {
                         // 单封失败不能拖垮整轮：剩下的邮件还要处理
-                        log.warn("[邮件进线] ❌ 单封处理失败 errorType={} error={}",
-                                e.getClass().getSimpleName(), e.getMessage());
+                        log.warn("[邮件进线] ❌ 单封处理失败 errorType={}", e.getClass().getSimpleName());
                     }
                 }
             }
@@ -272,7 +271,7 @@ public class MailInboundPoller {
                     : LocalDateTime.parse(value, DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm"));
             return Date.from(dateTime.atZone(ZoneId.systemDefault()).toInstant());
         } catch (Exception e) {
-            log.warn("imapSince 格式不对（应为 yyyy-MM-dd 或 yyyy-MM-dd HH:mm），本次忽略：{}", text);
+            log.warn("imapSince 格式不对（应为 yyyy-MM-dd 或 yyyy-MM-dd HH:mm），本次忽略");
             return null;
         }
     }
@@ -290,7 +289,7 @@ public class MailInboundPoller {
                         "version", "1.0",
                         "vendor", "supportflow"));
             } catch (Exception e) {
-                log.debug("IMAP ID 命令发送失败（该邮箱可能不需要）：{}", e.getMessage());
+                log.debug("IMAP ID 命令发送失败 errorType={}", e.getClass().getSimpleName());
             }
         }
     }

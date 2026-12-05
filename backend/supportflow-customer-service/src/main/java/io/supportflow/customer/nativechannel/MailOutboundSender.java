@@ -116,7 +116,7 @@ public class MailOutboundSender {
             return true;
         } catch (Exception e) {
             // 发信失败不改业务状态：消息已经落库、坐席那边也看得到，运营可以手工补一封
-            log.warn("邮件发送失败 to={} sessionNo={} error={}", mask(to), sessionNo, e.getMessage());
+            log.warn("邮件发送失败 to={} sessionNo={} errorType={}", mask(to), sessionNo, e.getClass().getSimpleName());
             return false;
         }
     }

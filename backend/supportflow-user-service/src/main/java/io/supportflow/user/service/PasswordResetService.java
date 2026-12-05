@@ -53,7 +53,7 @@ public class PasswordResetService {
         }
         SysUser user = sysUserMapper.findByAccount(account.trim());
         if (user == null) {
-            log.info("忘记密码请求账号不存在 account={}", account);
+            log.info("忘记密码请求未找到账号");
             return new ResetCodeResult("", null, 10);
         }
         if (user.getStatus() != UserStatus.NORMAL.getCode()) {
