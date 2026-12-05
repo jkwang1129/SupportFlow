@@ -6,7 +6,7 @@ submits a signed visitor message and uses actual source enrollment and delivery.
 import sys as _sys
 from pathlib import Path as _Path
 _SCRIPTS_DIR = _Path(__file__).resolve().parents[2]  # SUPPORTFLOW_SCRIPT_PATHS
-for _sub in ("lib", "benchmarks", "verify/fixtures"):
+for _sub in ("lib", "benchmarks", "verify/fixtures", "security"):
     _p = str(_SCRIPTS_DIR / _sub)
     if _p not in _sys.path:
         _sys.path.insert(0, _p)
@@ -32,12 +32,61 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
 from local_env import runtime_environment
+from service_diagnostics import capture
 from ticket_approval_fixture import approval_role_server, verify_ticket_approval
 from ticket_notice_fixture import realtime_notice_service
 
 ROOT = Path(__file__).resolve().parents[3]
 SHADOW_TENANT = 'LP_J'
 REPLAY_CASES = {'normal', 'late_status', 'owner_revoked', 'phantom_reference'}
+
+
+@contextmanager
+def compatibility_ticket_service(java, jar, child, ai_base, logs):
+    """Serve the explicit v1 API compatibility cases on a separate disposable listener."""
+    with socket.socket() as reserved:
+        reserved.bind(('127.0.0.1', 0))
+        port = reserved.getsockname()[1]
+    logs.mkdir(parents=True, exist_ok=True)
+    base = f'http://127.0.0.1:{port}'
+    with (logs / 'customer-service.log').open('wb') as log:
+        process = subprocess.Popen([
+            str(java), '-Xms32m', '-Xmx384m', '-jar', str(jar),
+            '--server.address=127.0.0.1', f'--server.port={port}',
+            '--supportflow.bot.runtime-source-enabled=true',
+            '--supportflow.bot.runtime-read-tools-enabled=true',
+            '--supportflow.bot.runtime-ticket-create-enabled=true',
+            '--supportflow.bot.runtime-ticket-require-approval=false',
+            '--supportflow.bot.enabled=false',
+            f'--supportflow.ai.bot-base-url={ai_base}',
+        ], cwd=ROOT, env=child, stdout=log, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
+        try:
+            wait_for_ticket_service(process, base)
+            yield base
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+
+def wait_for_ticket_service(process, base):
+    deadline = time.monotonic() + 60
+    with httpx.Client(trust_env=False, timeout=1) as http:
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                raise RuntimeError('Disposable ticket customer service exited')
+            try:
+                if http.get(base + '/actuator/health/readiness').status_code == 200:
+                    return
+            except httpx.TransportError:
+                pass
+            time.sleep(.25)
+    raise RuntimeError('Disposable ticket customer service did not become ready')
 
 
 @contextmanager
@@ -263,7 +312,8 @@ def verify_ticket_loop(connect, environment, passwords, secret, ai_base, runtime
     with (approval_role_server(SHADOW_TENANT) as role_base, (logs / 'customer-service.log').open('wb') as log,
           realtime_notice_service(java, port, child, connect, logs, 'a') as live_notices,
           realtime_notice_service(java, port, child, connect, logs, 'b') as peer_notices):
-        process = subprocess.Popen([str(java), '-Xms32m', '-Xmx384m', '-jar', str(jar), f'--server.port={port}',
+        process = subprocess.Popen([str(java), '-Xms32m', '-Xmx384m', '-jar', str(jar),
+                                   '--server.address=127.0.0.1', f'--server.port={port}',
                                    '--supportflow.bot.runtime-source-enabled=true', '--supportflow.bot.runtime-read-tools-enabled=true',
                                     '--supportflow.bot.runtime-ticket-create-enabled=true',
                                     f'--supportflow.bot.runtime-ticket-notice-tenant={SHADOW_TENANT}',
@@ -276,19 +326,7 @@ def verify_ticket_loop(connect, environment, passwords, secret, ai_base, runtime
                                    cwd=ROOT, env=child, stdout=log, stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         try:
             base = f'http://127.0.0.1:{port}'
-            with httpx.Client(trust_env=False, timeout=1) as http:
-                deadline = time.monotonic() + 60
-                while time.monotonic() < deadline:
-                    if process.poll() is not None:
-                        raise RuntimeError('Disposable Loop customer service exited')
-                    try:
-                        if http.get(base + '/actuator/health/readiness').status_code == 200:
-                            break
-                    except httpx.HTTPError:
-                        pass
-                    time.sleep(.25)
-                else:
-                    raise RuntimeError('Disposable Loop customer service not ready')
+            wait_for_ticket_service(process, base)
             observations = []
             scenarios = {}
             replay_cases = {}
@@ -550,9 +588,10 @@ def verify_ticket_loop(connect, environment, passwords, secret, ai_base, runtime
             from knowledge_tool_fixture import verify_knowledge_tools
             verify_knowledge_tools(connect, base, secret, store)
             from ticket_creation_api_fixture import verify_ticket_creation_api
-            verify_ticket_creation_api(connect, base, secret, store)
             from ticket_write_tool_fixture import verify_ticket_write_tool
-            verify_ticket_write_tool(connect, base, secret, store)
+            with compatibility_ticket_service(java, jar, child, ai_base, logs / 'compatibility') as legacy_base:
+                verify_ticket_creation_api(connect, legacy_base, secret, store)
+                verify_ticket_write_tool(connect, legacy_base, secret, store)
         except BaseException:
             failed = True
             raise
@@ -564,5 +603,8 @@ def verify_ticket_loop(connect, environment, passwords, secret, ai_base, runtime
                 process.kill()
                 process.wait(timeout=5)
             if failed:
-                from security.service_diagnostics import capture
                 capture(logs, ROOT / '.local/verification/loop-service-errors.json', 'runtime-ticket-loop')
+                compatibility_logs = logs / 'compatibility'
+                if (compatibility_logs / 'customer-service.log').is_file():
+                    capture(compatibility_logs, ROOT / '.local/verification/ticket-compatibility-errors.json',
+                            'runtime-ticket-compatibility')
