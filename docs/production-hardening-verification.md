@@ -18,6 +18,7 @@
 | 客服调度与 SLA 接管 | `python scripts/verify/test-production-compose-smoke.py --customer-schedule` | 两个客服副本在共享锁持有时均无 SLA 写入。停掉先处理的副本后，另一副本处理新工单。两张工单各有一条事件和通知。当前 Java 真库 191 项和 Python 真库 37 项通过。见 `acceptance-customer-schedule.json`、`acceptance-customer-schedule-rls.log`。 |
 | 当前确定性业务契约和 Golden | `python scripts/verify/test-acceptance-scenarios.py`、`python scripts/benchmarks/golden_eval_runner.py` | `5cb2ac9` 的确定性契约 10/10、其中 5 条双模式。Golden 冻结集 189/200，工具替身执行 45 次成功。见 `acceptance-current-deterministic-scenarios.json`、`acceptance-current-golden-offline.json`。 |
 | 认证日志脱敏 | `mvn -B -f backend/pom.xml -pl supportflow-user-service,supportflow-customer-service -am test` | 未知账号走真实重置服务方法，捕获的应用日志中没有原始账号。Java 回归、隐私专项及安全卫生检查通过。 |
+| 内部租户通知回执 | `mvn -B -f backend/pom.xml -pl supportflow-customer-service,supportflow-ops-service -am test` | 两模块通过。新增 4 项覆盖客服拒绝写入、广播计数、Ops 收到应用错误或无回执时保留失败状态，以及正常回执。见 `acceptance-notification-receipts-maven.log`。 |
 | 本地组合门禁 | `python scripts/verify/test-production-compose-smoke.py --monitoring --coordination --billing-schedule --customer-schedule` | 一次隔离 Compose 运行全部通过。涵盖新旧回复、转人工、两租户开关、跨副本登录、出账和 SLA 接管，以及 Alertmanager 本地触发和恢复。见 `acceptance-local-ci-compose.json`。 |
 | 最新本地回归 | Maven Reactor、Python `tests/unit`、前端 `test:browser` | Java 九个模块构建通过。Python 1,357 项通过、6 项跳过。浏览器 26 项通过。 |
 | 最新合成容量 PITR 复验 | `python scripts/verify/test-postgres-pitr.py --scale 1` | 六库升级后的共同恢复点验证通过，存储层 19.562 秒，恢复点前两条确认记录均保留。见 `acceptance-current-pitr-scale.json`。 |
