@@ -1,10 +1,13 @@
 package io.supportflow.user.security;
 
 import io.supportflow.common.exception.BizException;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.security.SecureRandom;
 import java.util.Map;
+import java.util.Locale;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -28,14 +31,25 @@ public class RegisterCodeStore {
 
     private final SecureRandom random = new SecureRandom();
     private final Map<String, Entry> store = new ConcurrentHashMap<>();
+    private final PostgresLoginState shared;
+
+    @Autowired
+    public RegisterCodeStore(Optional<PostgresLoginState> shared) { this.shared = shared.orElse(null); }
+
+    public RegisterCodeStore() { this(Optional.empty()); }
 
     /** 生成验证码；60 秒内重复请求会被拒。 */
     public String issue(String email) {
-        evictExpired();
         String key = normalize(email);
         if (key.isEmpty()) {
             throw new BizException(40001, "邮箱不能为空");
         }
+        if (shared != null) {
+            String code = String.format(Locale.ROOT, "%06d", random.nextInt(1_000_000));
+            shared.issueCode(PostgresLoginState.Purpose.REGISTRATION, key, code, EXPIRE_SECONDS, null);
+            return code;
+        }
+        evictExpired();
         long now = System.currentTimeMillis();
         Entry existing = store.get(key);
         if (existing != null && now - existing.sentAt() < RESEND_INTERVAL_MILLIS) {
@@ -52,6 +66,13 @@ public class RegisterCodeStore {
      */
     public boolean verify(String email, String code) {
         String key = normalize(email);
+        if (shared != null) {
+            var outcome = shared.verifyCode(PostgresLoginState.Purpose.REGISTRATION, key, code);
+            if (outcome == PostgresLoginState.CodeCheck.EXHAUSTED) {
+                throw new BizException(40002, "验证码尝试次数过多，请重新获取");
+            }
+            return outcome == PostgresLoginState.CodeCheck.ACCEPTED;
+        }
         Entry entry = store.get(key);
         if (entry == null || entry.expireAt() < System.currentTimeMillis()) {
             store.remove(key);
@@ -76,7 +97,7 @@ public class RegisterCodeStore {
     }
 
     private static String normalize(String email) {
-        return email == null ? "" : email.trim().toLowerCase();
+        return email == null ? "" : email.trim().toLowerCase(Locale.ROOT);
     }
 
     private record Entry(String code, long sentAt, long expireAt, int attempts) {

@@ -1,14 +1,17 @@
 package io.supportflow.user.security;
 
 import io.supportflow.common.exception.BizException;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.security.SecureRandom;
 import java.util.Map;
+import java.util.Locale;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 忘记密码验证码存储（单机演示用，生产建议替换 Redis + TTL + 限流）。
+ * 忘记密码验证码存储，支持 PostgreSQL 共享状态。
  *
  * <p>安全策略：6 位数字、10 分钟有效、60 秒内不可重复发送、最多尝试 5 次、验证成功即失效。</p>
  */
@@ -21,11 +24,23 @@ public class PasswordResetStore {
 
     private final SecureRandom random = new SecureRandom();
     private final Map<Long, Entry> store = new ConcurrentHashMap<>();
+    private final PostgresLoginState shared;
+
+    @Autowired
+    public PasswordResetStore(Optional<PostgresLoginState> shared) { this.shared = shared.orElse(null); }
+
+    public PasswordResetStore() { this(Optional.empty()); }
 
     /**
      * 生成并保存验证码；60 秒内重复请求会被拒绝。
      */
     public String issue(long userId) {
+        if (shared != null) {
+            String code = String.format(Locale.ROOT, "%06d", random.nextInt(1_000_000));
+            shared.issueCode(PostgresLoginState.Purpose.PASSWORD_RESET, Long.toString(userId), code,
+                    (int) (EXPIRE_MILLIS / 1000), null);
+            return code;
+        }
         long now = System.currentTimeMillis();
         Entry existing = store.get(userId);
         if (existing != null && now - existing.sentAt() < RESEND_INTERVAL_MILLIS) {
@@ -43,6 +58,13 @@ public class PasswordResetStore {
     public boolean verify(long userId, String code) {
         if (code == null || code.isBlank()) {
             return false;
+        }
+        if (shared != null) {
+            var outcome = shared.verifyCode(PostgresLoginState.Purpose.PASSWORD_RESET, Long.toString(userId), code);
+            if (outcome == PostgresLoginState.CodeCheck.EXHAUSTED) {
+                throw new BizException(40002, "验证码尝试次数过多，请重新获取");
+            }
+            return outcome == PostgresLoginState.CodeCheck.ACCEPTED;
         }
         Entry entry = store.get(userId);
         if (entry == null || entry.expireAt() < System.currentTimeMillis()) {

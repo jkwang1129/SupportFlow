@@ -117,6 +117,9 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
     if coordination:
         services['user-service']['ports'] = ['127.0.0.1::9091']
         services['user-service']['networks'] = ['supportflow-internal', 'smoke-edge']
+        services['user-service']['environment'].update(
+            SUPPORTFLOW_RESET_CODE_DEBUG='true', SUPPORTFLOW_TWO_FACTOR_CODE_DEBUG='true',
+        )
     path.write_text(json.dumps({
         'services': services,
         'networks': {'supportflow-internal': {'internal': True}, 'smoke-edge': {}},
@@ -330,7 +333,9 @@ def run(project: str, directory: Path, image_project: str | None,
                     threshold = ops.execute(
                         'SELECT coalesce((SELECT login_fail_threshold FROM security_policy WHERE NOT is_deleted LIMIT 1), 5)'
                     ).fetchone()[0]
-                coordination_evidence = verify_shared_login(docker, port, ADMIN_EMAIL, admin_password, threshold)
+                coordination_evidence = verify_shared_login(
+                    docker, port, client.api, admin, ADMIN_EMAIL, admin_password, threshold,
+                )
             frontend_logs = docker('logs', '--no-color', 'frontend', capture_output=True).stdout
             assert all(token not in frontend_logs for token in visitor_tokens)
         result = {'stack': 'production_compose', 'provider': 'local_synthetic',

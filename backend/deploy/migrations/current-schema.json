@@ -14479,6 +14479,97 @@
             "policies": {}
           }
         },
+        "auth_code_challenge": {
+          "columns": {
+            "account": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(254)"
+            },
+            "attempts": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "integer"
+            },
+            "challenge_mac": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bytea"
+            },
+            "code_mac": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "bytea"
+            },
+            "expires_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "purpose": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(24)"
+            },
+            "sent_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "tenant_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(32)"
+            },
+            "user_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "bigint"
+            }
+          },
+          "constraints": {
+            "auth_code_challenge_attempts_check": "CHECK ((attempts >= 0))",
+            "auth_code_challenge_challenge_mac_check": "CHECK ((octet_length(challenge_mac) = 32))",
+            "auth_code_challenge_check": "CHECK ((expires_at > sent_at))",
+            "auth_code_challenge_check1": "CHECK (((((purpose)::text = 'TWO_FACTOR'::text) AND (user_id IS NOT NULL) AND (user_id > 0) AND (account IS NOT NULL) AND (tenant_code IS NOT NULL)) OR (((purpose)::text <> 'TWO_FACTOR'::text) AND (user_id IS NULL) AND (account IS NULL) AND (tenant_code IS NULL))))",
+            "auth_code_challenge_code_mac_check": "CHECK ((octet_length(code_mac) = 32))",
+            "auth_code_challenge_pkey": "PRIMARY KEY (purpose, challenge_mac)",
+            "auth_code_challenge_purpose_check": "CHECK (((purpose)::text = ANY ((ARRAY['REGISTRATION'::character varying, 'PASSWORD_RESET'::character varying, 'TWO_FACTOR'::character varying])::text[])))"
+          },
+          "indexes": {
+            "auth_code_challenge_expiry_idx": {
+              "definition": "CREATE INDEX auth_code_challenge_expiry_idx ON public.auth_code_challenge USING btree (expires_at)",
+              "valid": true
+            },
+            "auth_code_challenge_pkey": {
+              "definition": "CREATE UNIQUE INDEX auth_code_challenge_pkey ON public.auth_code_challenge USING btree (purpose, challenge_mac)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": false,
+            "forced": false,
+            "policies": {}
+          }
+        },
         "auth_login_failure": {
           "columns": {
             "account_mac": {
@@ -15555,6 +15646,10 @@
       {
         "checksum": "35471b6591d063603460bb90791927852e160171e0d651d3462c50769cc510fe",
         "version": "002"
+      },
+      {
+        "checksum": "66ef6ac447a2b7c36286f5ea7e9f4b34e3aadfdf926d288f02d7c1ad9c1cbec1",
+        "version": "003"
       }
     ]
   }

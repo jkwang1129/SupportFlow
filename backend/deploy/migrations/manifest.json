@@ -43,6 +43,7 @@
     {"database":"ai_db","version":"020","name":"restore column-scoped approval decisions","source":"backend/deploy/migrations/sql/ai_db_020_approval_decision_grants.sql"},
     {"database":"user_db","version":"001","name":"adopt canonical user baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/user_db.json"},
     {"database":"user_db","version":"002","name":"shared login challenge and lockout","source":"backend/deploy/migrations/sql/user_db_002_shared_login_state.sql"},
+    {"database":"user_db","version":"003","name":"shared verification codes","source":"backend/deploy/migrations/sql/user_db_003_shared_verification_codes.sql"},
     {"database":"tenant_db","version":"001","name":"adopt canonical tenant baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/tenant_db.json"},
     {"database":"ops_db","version":"001","name":"adopt canonical operations baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/ops_db.json"},
     {"database":"ops_db","version":"002","name":"logged internal nonce receipts","source":"backend/deploy/migrations/sql/ops_db_002_internal_nonce_receipts.sql"}
