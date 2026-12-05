@@ -353,7 +353,20 @@ public class BillingService {
     @Transactional
     public BillingStatement generateStatement(LoginUser operator, String tenantCode,
                                               String cycleKey, Long planId) {
+        return writeStatement(operator, tenantCode, cycleKey, planId, true);
+    }
+
+    @Transactional
+    public BillingStatement generateScheduledStatement(String tenantCode, String cycleKey) {
+        return writeStatement(null, tenantCode, cycleKey, null, false);
+    }
+
+    private BillingStatement writeStatement(LoginUser operator, String tenantCode,
+                                            String cycleKey, Long planId, boolean recalculate) {
         YearMonth cycle = parseCycle(cycleKey);
+        if (!recalculate && findStatement(tenantCode, cycle) != null) {
+            return null;
+        }
         // 不传 planId 时按租户**当前套餐**算钱（权威值在 tenant_db），
         // 否则平台页不填套餐就会生成一张 0 元账单
         PlanInfo planInfo = tenantPlanClient.planOf(tenantCode);
@@ -375,10 +388,7 @@ public class BillingService {
                 ? "套餐费已预付（有效期至 " + planInfo.expireTime().toLocalDate() + "），本期只结超量费"
                 : null;
 
-        BillingStatement existing = statementMapper.selectOne(Wrappers.<BillingStatement>lambdaQuery()
-                .eq(BillingStatement::getTenantCode, tenantCode)
-                .eq(BillingStatement::getCycleKey, cycle.toString())
-                .eq(BillingStatement::getDeleted, false));
+        BillingStatement existing = recalculate ? findStatement(tenantCode, cycle) : null;
         LocalDateTime now = LocalDateTime.now();
         if (existing == null) {
             BillingStatement statement = BillingStatement.builder()
@@ -425,6 +435,13 @@ public class BillingService {
         auditLogClient.record(operator, AUDIT_MODULE, "重算账单", "账单", existing.getStatementNo(), true,
                 "租户 " + tenantCode + " 账期 " + cycle + " 重算为 " + total);
         return existing;
+    }
+
+    private BillingStatement findStatement(String tenantCode, YearMonth cycle) {
+        return statementMapper.selectOne(Wrappers.<BillingStatement>lambdaQuery()
+                .eq(BillingStatement::getTenantCode, tenantCode)
+                .eq(BillingStatement::getCycleKey, cycle.toString())
+                .eq(BillingStatement::getDeleted, false));
     }
 
     /** 结算（收钱）/ 作废 */

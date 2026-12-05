@@ -48,14 +48,26 @@ public class BillingStatementBatchService {
      * @return 结果汇总：账期、租户总数、成功清单、跳过清单（含原因）
      */
     public BatchGenerateVO generateForActiveTenants(LoginUser operator, String cycleKey) {
+        return generateForActiveTenants(operator, cycleKey, false);
+    }
+
+    public BatchGenerateVO generateScheduledStatements(String cycleKey) {
+        return generateForActiveTenants(null, cycleKey, true);
+    }
+
+    private BatchGenerateVO generateForActiveTenants(LoginUser operator, String cycleKey, boolean scheduled) {
         ActiveTenants active = tenantPlanClient.activeTenants();
         List<String> tenants = active.codes();
         List<String> generated = new ArrayList<>();
         List<SkippedTenantVO> skipped = new ArrayList<>();
         for (String tenantCode : tenants) {
             try {
-                BillingStatement statement = billingService.generateStatement(operator, tenantCode, cycleKey, null);
-                generated.add(statement.getStatementNo());
+                BillingStatement statement = scheduled
+                        ? billingService.generateScheduledStatement(tenantCode, cycleKey)
+                        : billingService.generateStatement(operator, tenantCode, cycleKey, null);
+                if (statement != null) {
+                    generated.add(statement.getStatementNo());
+                }
             } catch (Exception e) {
                 // 已结算 / 没套餐 / 数据异常：记原因继续下一家
                 skipped.add(new SkippedTenantVO(tenantCode, String.valueOf(e.getMessage())));
@@ -64,11 +76,13 @@ public class BillingStatementBatchService {
         }
         log.info("批量出账完成 cycle={} 租户={} 成功={} 跳过={}",
                 cycleKey, tenants.size(), generated.size(), skipped.size());
-        auditLogClient.record(operator, "计费与账单", "批量出账", "账期", cycleKey,
-                active.error() == null, active.error() == null
-                        ? "账期 " + cycleKey + "：活跃租户 " + tenants.size()
-                                + " 个，生成账单 " + generated.size() + " 张，跳过 " + skipped.size() + " 个"
-                        : "账期 " + cycleKey + "：拿不到活跃租户清单 —— " + active.error());
+        if (!scheduled || !generated.isEmpty() || !skipped.isEmpty() || active.error() != null) {
+            auditLogClient.record(operator, "计费与账单", "批量出账", "账期", cycleKey,
+                    active.error() == null, active.error() == null
+                            ? "账期 " + cycleKey + "：活跃租户 " + tenants.size()
+                                    + " 个，生成账单 " + generated.size() + " 张，跳过 " + skipped.size() + " 个"
+                            : "账期 " + cycleKey + "：拿不到活跃租户清单 —— " + active.error());
+        }
         // 拿不到租户清单时把原因带出去：前端要能区分"调用失败"和"平台里真的没有租户"
         return new BatchGenerateVO(cycleKey, tenants.size(), generated.size(), generated,
                 skipped.size(), skipped, active.error());

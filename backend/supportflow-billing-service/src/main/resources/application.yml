@@ -29,7 +29,7 @@ supportflow:
     # 月度自动出账：每月 1 号 00:10 给所有活跃租户结上一个自然月的账
     #   秒 分 时 日 月 周：0 10 0 1 * ? = 每月 1 日 00:10
     #   想立刻验证可以把表达式改成 "0 */5 * * * ?"（每 5 分钟跑一次）
-    statement-cron: ${SUPPORTFLOW_STATEMENT_CRON:0 10 0 1 * ?}
+    statement-cron: ${SUPPORTFLOW_STATEMENT_CRON:0 10,25,40,55 0 1 * ?}
 
 management:
   endpoint:
