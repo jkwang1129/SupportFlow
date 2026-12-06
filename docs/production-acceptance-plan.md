@@ -117,7 +117,8 @@
 | `BillingUsageReporter.flush` | 保留实例本地待上报用量与持久批次。事件封口用数据库锁，接收按租户和批次 ID 幂等。继续验证两个实例并发传输、重试状态与席位和存储快照。 |
 | `ObservabilityEvaluator.evaluate` | 启用实际调度。自动和人工入口协调同一评估，按告警事件 ID 验证通知的提交、回执丢失及重试。 |
 | `RealtimeWebSocketHandler.closeOfflineSessions` | 关闭会话前检查全节点 Presence，业务写入侧按同一会话键复核。 |
-| `PostgresVisitorPresence.heartbeat` | 各实时副本仅续约自己的访客连接。验证断开不影响同一会话的其它连接，副本退出后租约自动到期。 |
+| `PostgresSocketPresence.heartbeat` | 各实时副本仅续约本机访客和坐席连接。验证断开不影响其它连接，副本退出后过期租约由存活节点清理。 |
+| `RealtimeWebSocketHandler.refreshAgentPresence` | 各实时副本刷新本机坐席的租户在线列表。路由和状态查询以 PostgreSQL 有效租约为准。 |
 | `IdleConnectionMonitor.sweep` | 只关闭本机连接，由每个实时副本运行。 |
 | `TenantUsageReporter.flush` | 每个 Gateway 副本处理自己的本地计数，持久化上报总量与重复请求验证覆盖双副本。 |
 | 客服 SLA 扫描 | 按任务互斥，验证重复周期、单节点退出及同一工单状态的通知幂等。 |
