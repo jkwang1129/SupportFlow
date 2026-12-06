@@ -201,7 +201,8 @@ def test_environment() -> dict[str, str]:
 
 def write_override(path: Path, project: str, image_project: str | None, monitoring: bool, coordination: bool,
                    billing_schedule: bool, rollback_project: str | None, realtime_feed: bool,
-                   ops_schedule: bool, agent_routing: bool, session_state: bool, worker_recovery: bool) -> None:
+                   ops_schedule: bool, agent_routing: bool, session_state: bool, worker_recovery: bool,
+                   side_effect_recovery: bool) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -263,6 +264,23 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
             'environment': {'SUPPORTFLOW_CUSTOMER_INTERNAL_URL':
                             '${SUPPORTFLOW_ACCEPTANCE_OPS_CUSTOMER_URL:-http://customer-service:9093}'},
         })
+    if side_effect_recovery:
+        proxy_script = '/app/scripts/verify/runtime-fault-proxy.py'
+        services['runtime-fault-proxy'] = {
+            'image': f'{image_project or project}-ai-service',
+            'healthcheck': {'disable': True},
+            'ports': ['127.0.0.1::9097'],
+            'command': ['python', proxy_script],
+            'volumes': [{'type': 'bind',
+                         'source': str(Path(__file__).resolve().parent / 'fixtures' / 'compose_side_effect_fixture.py'),
+                         'target': proxy_script, 'read_only': True}],
+            'networks': ['supportflow-internal', 'smoke-edge'],
+        }
+        for service in ('ai-worker', 'ai-approval-worker'):
+            services.setdefault(service, {})['environment'] = {
+                'SUPPORTFLOW_AI_CUSTOMER_RUNTIME_URL':
+                    '${SUPPORTFLOW_ACCEPTANCE_WORKER_CUSTOMER_URL:-http://customer-service:9093}',
+            }
     path.write_text(json.dumps({
         'services': services,
         'networks': {'supportflow-internal': {'internal': True}, 'smoke-edge': {}},
@@ -273,13 +291,13 @@ def run(project: str, directory: Path, image_project: str | None,
         monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool,
         rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool,
         agent_routing: bool, session_state: bool, knowledge_release: bool, agent_loop: bool,
-        hitl: bool, worker_recovery: bool) -> dict:
+        hitl: bool, worker_recovery: bool, side_effect_recovery: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
-                   realtime_feed, ops_schedule, agent_routing, session_state, worker_recovery)
+                   realtime_feed, ops_schedule, agent_routing, session_state, worker_recovery, side_effect_recovery)
     environment = test_environment()
     if realtime_feed:
         environment['SUPPORTFLOW_WS_VISITOR_OFFLINE_CLOSE_MINUTES'] = '1'
@@ -302,13 +320,13 @@ def run(project: str, directory: Path, image_project: str | None,
         compose.extend(['-f', str(ROOT / 'compose.monitoring.yaml')])
     compose.extend(['-f', str(override)])
 
-    def docker(*args, profile=None, **kwargs):
+    def docker(*args, profile=None, check=True, **kwargs):
         profiles = (profile,) if isinstance(profile, str) else (profile or ())
         selected = [argument for name in profiles for argument in ('--profile', name)]
         if monitoring:
             selected.extend(['--profile', 'monitoring'])
         return subprocess.run([*compose, *selected, *args], cwd=ROOT, env=environment,
-                              check=True, text=True, encoding='utf-8', **kwargs)
+                              check=check, text=True, encoding='utf-8', **kwargs)
 
     def port(service, container_port, index=1):
         address = docker('port', '--index', str(index), service, str(container_port), capture_output=True).stdout.strip()
@@ -322,7 +340,7 @@ def run(project: str, directory: Path, image_project: str | None,
 
     admin_password = secrets.token_urlsafe(28) + 'A9'
     up = ('up', '-d', '--wait', '--wait-timeout', '200', '--no-build')
-    diagnostic_profiles = ('runtime', 'approval') if hitl else ('runtime',)
+    diagnostic_profiles = ('runtime', 'approval') if hitl or side_effect_recovery else ('runtime',)
     try:
         if not image_project:
             docker('build')
@@ -386,7 +404,7 @@ def run(project: str, directory: Path, image_project: str | None,
                 environment['SUPPORTFLOW_AI_CONTEXT_ENGINE_ENABLED'] = 'true'
             if agent_loop or hitl or worker_recovery:
                 environment['SUPPORTFLOW_BOT_RUNTIME_READ_TOOLS_ENABLED'] = 'true'
-            if hitl:
+            if hitl or side_effect_recovery:
                 environment.update(
                     SUPPORTFLOW_AI_RUNTIME_TICKET_ACTIONS_ENABLED='true',
                     SUPPORTFLOW_AI_RUNTIME_TICKET_PROPOSAL_ENABLED='true',
@@ -474,6 +492,13 @@ def run(project: str, directory: Path, image_project: str | None,
                 from fixtures.compose_worker_recovery_fixture import verify_worker_recovery
                 recovery_evidence = verify_worker_recovery(docker, port('synthetic-model', 9088), client, dsn,
                                                            tenant, tenant_code, tenant_channel, visitor_tokens)
+            if side_effect_recovery:
+                from fixtures.compose_side_effect_fixture import verify_side_effect_recovery
+                if not hitl and not image_project:
+                    docker('build', 'ai-approval-worker', profile='approval')
+                side_effect_evidence = verify_side_effect_recovery(docker, port('runtime-fault-proxy', 9097),
+                                                                  environment, client, dsn, tenant, tenant_code,
+                                                                  tenant_channel, visitor_tokens)
             if rotation:
                 from fixtures.compose_rotation_fixture import rotate_jwt, rotate_runtime_signing
                 previous_runtime_key = rotate_runtime_signing(docker, environment)
@@ -500,7 +525,7 @@ def run(project: str, directory: Path, image_project: str | None,
                 SUPPORTFLOW_BOT_RUNTIME_RESULT_ENABLED='false',
                 SUPPORTFLOW_BOT_RUNTIME_DISPATCH_ENABLED='false',
             )
-            if hitl:
+            if hitl or side_effect_recovery:
                 for key in ('SUPPORTFLOW_AI_RUNTIME_TICKET_ACTIONS_ENABLED',
                             'SUPPORTFLOW_AI_RUNTIME_TICKET_PROPOSAL_ENABLED',
                             'SUPPORTFLOW_AI_RUNTIME_APPROVAL_REVIEW_ENABLED',
@@ -587,6 +612,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['hitl'] = hitl_evidence
         if worker_recovery:
             result['worker_recovery'] = recovery_evidence
+        if side_effect_recovery:
+            result['side_effect_recovery'] = side_effect_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -631,6 +658,7 @@ def main():
     parser.add_argument('--agent-loop', action='store_true', help='Exercise context-dependent tools through the visitor and durable worker')
     parser.add_argument('--hitl', action='store_true', help='Exercise staff approval and the separate ticket execution worker')
     parser.add_argument('--worker-recovery', action='store_true', help='Kill a Worker and verify fenced takeover and checkpoint reuse')
+    parser.add_argument('--side-effect-recovery', action='store_true', help='Lose write confirmations and reconcile actual receipts')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -643,7 +671,7 @@ def main():
                      options.monitoring, options.rotation, options.coordination, options.billing_schedule,
                      options.rollback_image_project, options.customer_schedule, options.realtime_feed,
                      options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release,
-                     options.agent_loop, options.hitl, options.worker_recovery)
+                     options.agent_loop, options.hitl, options.worker_recovery, options.side_effect_recovery)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
