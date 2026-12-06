@@ -76,9 +76,9 @@
 | E01 冻结 Golden Dataset | 200 条，每次运行记录数据集 SHA-256。 | 锁定最终签收版本和供应商版本。 |
 | E02 真实工具结果评测 | 真 PostgreSQL 有业务专项，Golden 记录工具替身实际执行。 | Golden 题目贯通真实业务处理器后重新评分。 |
 | E03 Judge 正负样本校准 | 离线规则 Judge 的 20 正、20 负样本通过。原 Golden 内的单类标注不能计算 Kappa。 | 用授权的真实 Judge 模型复测并审阅分歧。 |
-| E04 Java 到 Python Trace | 场景 09 和 10 均从 Java Outbox 关联 Python 入队、Worker 和运营时间线。Python API 与 Worker 已发出 OTLP protobuf，实际收到的标识与 Langfuse 观测吻合。 | 接通 Java Span 导出与正式 Collector，核对实际跨进程父节点。 |
-| E05 每个 Run 父子 Span | Golden 按场景验证 200 棵树。场景 10 的成功和拒绝 Run 分别收到 22 和 11 个 Python 节点，Worker 父链逐节点通过，OTLP 与 Langfuse 父节点相同。 | 对审批、接管和取消等路径实收验树，补齐 Java 跨进程父节点。 |
-| E06 异步导出影响 | 有界导出和脱敏测试已覆盖，Prometheus 有丢弃指标。 | 真实接收端不可用和压力下的业务延迟、丢弃和恢复。 |
+| E04 Java 到 Python Trace | 本地真实 Collector 收到客服 HTTP 入口、Java 入队 Client Span、Python 入队及 Worker 的观测，实际父节点逐条对应。场景 09 和 10 均能从 Java Outbox 关联 Python Run。 | 在同构预生产使用实际接收端复验各入口。 |
+| E05 每个 Run 父子 Span | Golden 按场景验证 200 棵树。场景 10 的成功、拒绝和 Collector 恢复后运行分别实收 22、11 和 22 个 Python 节点，对应 Java 父节点均实收并通过校验。 | 对审批、接管和取消等路径实收验树。 |
+| E06 异步导出影响 | Java 和 Python 使用有界批处理。两次本地停止真实 Collector 时，访客收到回复且 Run 成功，端到端分别用时 2.875 和 2.578 秒。重启后新 Run Trace 恢复送达。 | 在预生产按目标负载记录延迟分布、丢弃量和追踪恢复时间。 |
 | E07 故障回放与回归 | 真库核销、进程接管及 CI 的测试入口。 | 收集真实环境故障轨迹并转成可复跑验收。 |
 
 ### 生产运维
@@ -106,7 +106,7 @@
 | 07 副作用结果未知 | 本地生产 Compose 通过。工单和转人工提交后均模拟确认丢失。按原回执重复核销保留一份副作用。未发生写入且无回执时，同会话的后续任务保持阻塞。同构预生产待复验。 |
 | 08 供应商故障 | 本地生产 Compose 已通过 Worker 规划、公开知识问答和签名质检入口。覆盖超时、429、503、熔断、按租户与场景降级、主路回切及逐次用量。真实供应商与同构预生产待签收。 |
 | 09 多租户隔离 | 本地生产 Compose 通过。双租户同号会话、两实时节点和两独立 Worker 并发。两条消息、两份转人工回执及两棵各 8 个 Python 导出节点的追踪独立关联，应用历史、WebSocket、RLS 和合成数据脱敏通过。预生产同拓扑及正式接收端待复验。 |
-| 10 成本和 Trace | 本地生产 Compose 验证双 Worker 的成本预留和并发拒绝、模型协议请求至日账的金额对账、运营查询，以及 Python API 和 Worker 的双协议 Trace。Java Span、正式 Collector、真实供应商账单及同构预生产仍待签收。 |
+| 10 成本和 Trace | 本地生产 Compose 验证双 Worker 的成本预留和并发拒绝、协议请求至日账的金额对账、运营查询、真实 Collector 接收 Java 到 Python 父链，以及 Collector 停机时的业务完成和重启后的追踪恢复。供应商实际账单和同构预生产仍待签收。 |
 
 ## 预生产签收依赖
 
