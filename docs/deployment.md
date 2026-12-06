@@ -30,6 +30,8 @@
 
 生产 Compose 通过 `.env.example` 中列出的目标服务和调用方专用变量配对内部凭据。升级现有部署时，为 `SUPPORTFLOW_INTERNAL_REPLAY_DB_PASSWORD` 创建独立凭据，并在迁移后向已有数据库应用受限角色配置。运行服务只用各自的登录角色。数据库初始化脚本在新卷上执行角色初始化。
 
+AI API 和回复 Worker 共享 `SUPPORTFLOW_AI_EMBEDDING_BASE_URL` 与 `SUPPORTFLOW_AI_EMBEDDING_MODEL`。切换模型时使用可区分的模型标识并更新两个服务。检索按向量模型标识匹配，仍可对旧索引执行关键词检索。回滚时先用文档的上一版索引恢复旧切片，再恢复旧模型配置，并通过公开检索和知识问答核对引用。
+
 生产 Compose 默认启用 PostgreSQL 登录状态。所有 `user-service` 副本使用同一份 `SUPPORTFLOW_AUTH_LOGIN_STATE_SECRET`。图形验证码、注册、密码重置和二次登录验证码以及账号索引以带密钥的摘要保存。升级前执行 `user_db_003`，完成全副本更新后验证跨节点签发和消费。更换此独立密钥会影响当前验证码和锁定记录的匹配，应按登录状态的最长窗口安排切换。
 
 发号服务使用 `ops_db_003` 分配 Worker ID。上线前配置独立的 `SUPPORTFLOW_ID_LEASE_DB_PASSWORD`，向现有库重新执行运行角色授权，并确认滚动发布期间的旧镜像静态 Worker ID 位于 0–63。PostgreSQL 保留 64–1023 给租约，并记录每个编号已分配的时间上界。应用失租后会拒绝生成 ID，就绪检查也会失败。回滚到静态编号的旧镜像时，为每个仍在运行的旧副本分配唯一的 0–63 编号。
@@ -77,6 +79,7 @@ Ops 告警通知使用 `customer_db_021` 和 `ops_db_004`。迁移后先部署�
 python scripts/verify/test-production-compose-smoke.py --monitoring --coordination --output .local/verification/production-compose-smoke.json
 python scripts/verify/test-production-compose-smoke.py --rotation --output .local/verification/secret-rotation.json
 python scripts/verify/test-production-compose-smoke.py --realtime-feed --agent-routing --session-state --output .local/verification/session-state.json
+python scripts/verify/test-production-compose-smoke.py --knowledge-release --output .local/verification/knowledge-release.json
 python scripts/verify/test-postgres-ha-failover.py --output .local/verification/postgres-ha.json
 python scripts/verify/test-postgres-pitr.py --scale 1 --output .local/verification/synthetic-pitr.json
 python scripts/verify/test-database-restore.py --with-attachments --with-services --scale 1 --output .local/verification/synthetic-scale-restore.json
