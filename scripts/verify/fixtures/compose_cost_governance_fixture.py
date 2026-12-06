@@ -2,6 +2,7 @@
 from hashlib import sha256
 import json
 import secrets
+from time import monotonic
 
 import httpx
 import psycopg
@@ -69,10 +70,10 @@ def assert_trace(model, run, steps, *, rejected=False):
     assert run_span['metadata']['agent.run_id'] == str(run['run_id'])
     assert run_span['parentObservationId'] == run['traceparent'].split('-')[2]
     assert run_span['metadata']['request_id'] == run['trace_id']
-    assert any(span['name'] == 'http.request'
+    admission, = [span for span in spans if span['name'] == 'http.request'
                and span['metadata'].get('http.route') == '/api/ai/v1/runtime/runs'
                and span['metadata'].get('http.status_code') == 202
-               and span['metadata'].get('request_id') == run['trace_id'] for span in spans)
+               and span['metadata'].get('request_id') == run['trace_id']]
     by_id = {span['id']: span for span in spans}
     assert len(by_id) == len(spans), 'Duplicate observation ID in the run trace'
     model_spans = [span for span in spans if span['name'] == 'model.invoke']
@@ -95,7 +96,8 @@ def assert_trace(model, run, steps, *, rejected=False):
         native = model.get('/test-otlp-traces').raise_for_status().json()
         w3c_trace = run['traceparent'].split('-')[1]
         match = {span['span_id']: span for span in native if span['trace_id'] == w3c_trace}
-        return match if by_id.keys() <= match.keys() else None
+        expected_ids = set(by_id) | {admission['parentObservationId'], run_span['parentObservationId']}
+        return match if expected_ids <= match.keys() else None
 
     native = await_value(matching_native_exports, 'Matching OTLP observation IDs in the deployed API and Worker',
                          seconds=16)
@@ -103,8 +105,12 @@ def assert_trace(model, run, steps, *, rejected=False):
         assert (native[span_id]['parent_id'], native[span_id]['name']) == (
             langfuse['parentObservationId'], langfuse['name'])
     assert native[run_span['id']]['service'] == 'supportflow-ai-worker'
-    assert any(span['name'] == 'http.request' and span['service'] != 'supportflow-ai-worker'
-               for span in native.values())
+    source = native[run_span['parentObservationId']]
+    enqueue = native[admission['parentObservationId']]
+    assert (source['service'], source['name']) == ('supportflow-customer-service', 'http.server')
+    assert (enqueue['service'], enqueue['name'], enqueue['parent_id']) == (
+        'supportflow-customer-service', 'agent.runtime.enqueue', source['span_id'])
+    assert native[admission['id']]['service'] == 'SupportFlow AI'
     return len(spans)
 
 
@@ -240,9 +246,36 @@ def exercise_cost_budget(docker, client, environment, dsn, owner, tenant, channe
     assert query['timeline']['binding_status'] == 'matched'
     assert query['timeline']['event_id'] == str(receipt['event_id'])
     assert query['timeline']['python_runtime']['run']['state'] == 'SUCCEEDED'
+
+    observations = {'budgeted': assert_trace(model, accepted, rows),
+                    'denied': assert_trace(model, denied, [], rejected=True)}
+
+    def business_run(visitor):
+        with client.socket(visitor['visitorToken']) as ws:
+            client.recv(ws, 'CONNECTED')
+            send(ws, visitor, 'warmup')
+            receive(ws)
+        return await_value(lambda: run_for(visitor, 'SUCCEEDED'), 'Run failed while exercising Collector availability',
+                           seconds=12)
+
+    outage_visitor = new_visitor()
+    docker('stop', '--timeout', '5', 'otel-collector')
+    try:
+        assert not docker('ps', '--status', 'running', '--quiet', 'otel-collector', capture_output=True).stdout.strip()
+        started = monotonic()
+        during_outage = business_run(outage_visitor)
+        outage_business_ms = round((monotonic() - started) * 1000)
+        assert not docker('ps', '--status', 'running', '--quiet', 'otel-collector', capture_output=True).stdout.strip()
+        assert during_outage['model_calls'] == 2
+    finally:
+        docker('up', '-d', '--no-deps', '--no-build', '--wait', '--wait-timeout', '30', 'otel-collector')
+    restored = business_run(new_visitor())
+    observations['after_collector_restart'] = assert_trace(model, restored, read_model_rows(db, tenant, restored))
+
     return {'held_cost_picos_before_provider_confirmed': HOLD, 'provider_dispatches_in_budgeted_run': len(observed),
             'concurrent_run_rejected_before_dispatch': True, 'cost_ledger_picos': observed_cost,
             'operator_usage_amount_usd': observed_amount, 'operator_timeline_matched': True,
             'native_otlp_and_langfuse_ids_matched': True,
-            'exported_observations': {'budgeted': assert_trace(model, accepted, rows),
-                                      'denied': assert_trace(model, denied, [], rejected=True)}}
+            'collector_received_java_admission_and_worker_parent_chain': True,
+            'completed_business_run_while_collector_stopped_ms': outage_business_ms,
+            'exported_observations': observations}

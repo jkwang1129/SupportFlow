@@ -1,6 +1,7 @@
 package io.supportflow.customer.service.bot;
 
 import io.micrometer.core.instrument.MeterRegistry;
+import io.supportflow.common.context.TraceSpans;
 import io.supportflow.customer.internal.TenantListClient;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -47,7 +48,7 @@ public final class AgentDispatchSchedule {
     public AgentDispatchSchedule(
             AgentEventOutbox outbox, PlatformTransactionManager manager,
             String tenant, boolean rlsEnabled, String aiBase, String secret, MeterRegistry meterRegistry) {
-        this(outbox, manager, tenant, "", null, null, rlsEnabled, aiBase, secret, meterRegistry);
+        this(outbox, manager, tenant, "", null, null, rlsEnabled, aiBase, secret, meterRegistry, TraceSpans.disabled());
     }
 
     @Autowired
@@ -60,7 +61,8 @@ public final class AgentDispatchSchedule {
             @Value("${supportflow.tenant.rls-enabled:false}") boolean rlsEnabled,
             @Value("${supportflow.ai.bot-base-url:http://127.0.0.1:9100}") String aiBase,
             @Value("${SUPPORTFLOW_AI_CUSTOMER_SECRET:}") String secret,
-            @Autowired(required = false) MeterRegistry meterRegistry) {
+            @Autowired(required = false) MeterRegistry meterRegistry,
+            TraceSpans spans) {
         if (!rlsEnabled) {
             throw new IllegalArgumentException("Runtime dispatch requires RLS");
         }
@@ -89,7 +91,7 @@ public final class AgentDispatchSchedule {
         this.tenantListProvider = tenantListProvider;
         this.durableRoutingProvider = durableRoutingProvider;
         URI endpoint = URI.create(aiBase.replaceAll("/+$", "") + "/api/ai/v1/runtime/runs");
-        client = new AgentRuntimeClient(endpoint, secret, Duration.ofSeconds(3));
+        client = new AgentRuntimeClient(endpoint, secret, Duration.ofSeconds(3), spans);
         dispatcher = new AgentEventDispatcher(outbox, manager, client, null, meterRegistry);
         scheduler = Executors.newSingleThreadScheduledExecutor(task -> new Thread(task, "agent-event-dispatch"));
     }

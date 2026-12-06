@@ -1,11 +1,14 @@
 package io.supportflow.common.web;
 
+import io.opentelemetry.api.trace.SpanKind;
 import io.supportflow.common.context.TraceContext;
+import io.supportflow.common.context.TraceSpans;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
@@ -32,6 +35,16 @@ import java.io.IOException;
 @Order(Ordered.HIGHEST_PRECEDENCE)
 @ConditionalOnWebApplication(type = ConditionalOnWebApplication.Type.SERVLET)
 public class TraceFilter extends OncePerRequestFilter {
+    private final TraceSpans spans;
+
+    public TraceFilter() {
+        this(TraceSpans.disabled());
+    }
+
+    @Autowired
+    public TraceFilter(TraceSpans spans) {
+        this.spans = spans;
+    }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
@@ -39,8 +52,17 @@ public class TraceFilter extends OncePerRequestFilter {
         String incoming = request.getHeader(TraceContext.HEADER_REQUEST_ID);
         String traceId = incoming == null || incoming.isBlank()
                 ? TraceContext.newTraceId() : incoming.trim();
-        String traceparent = TraceContext.parseOrCreateTraceParent(
-                request.getHeader(TraceContext.HEADER_TRACEPARENT));
+        String upstream = request.getHeader(TraceContext.HEADER_TRACEPARENT);
+        try (var span = spans.start("http.server", SpanKind.SERVER, upstream)) {
+            filterWithTrace(request, response, chain, traceId, upstream, span);
+        }
+    }
+
+    private void filterWithTrace(HttpServletRequest request, HttpServletResponse response, FilterChain chain,
+                                 String traceId, String upstream, TraceSpans.Operation span)
+            throws ServletException, IOException {
+        final String traceparent = span.traceparent() == null
+                ? TraceContext.parseOrCreateTraceParent(upstream) : span.traceparent();
         MDC.put(TraceContext.MDC_KEY, traceId);
         MDC.put(TraceContext.MDC_TRACEPARENT_KEY, traceparent);
         response.setHeader(TraceContext.HEADER_REQUEST_ID, traceId);
@@ -50,9 +72,12 @@ public class TraceFilter extends OncePerRequestFilter {
                 chain.doFilter(request, response);
                 return null;
             });
+            span.responseStatus(response.getStatus());
         } catch (IOException | ServletException | RuntimeException e) {
+            span.failure();
             throw e;
         } catch (Exception e) {
+            span.failure();
             throw new ServletException(e);
         } finally {
             // MDC 是日志框架的 ThreadLocal：线程复用，不清理会把上一个请求的号带下去

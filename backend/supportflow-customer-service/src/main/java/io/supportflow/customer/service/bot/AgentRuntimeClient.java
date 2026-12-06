@@ -4,7 +4,9 @@ import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.opentelemetry.api.trace.SpanKind;
 import io.supportflow.common.context.TraceContext;
+import io.supportflow.common.context.TraceSpans;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -54,6 +56,7 @@ public final class AgentRuntimeClient implements AutoCloseable {
     private final String secret;
     private final String secondary;
     private final Duration deadline;
+    private final TraceSpans spans;
 
     public AgentRuntimeClient(URI endpoint, String secret) { this(endpoint, secret, Duration.ofSeconds(10)); }
 
@@ -63,6 +66,14 @@ public final class AgentRuntimeClient implements AutoCloseable {
     }
 
     public AgentRuntimeClient(URI endpoint, String secret, String secondary, Duration deadline) {
+        this(endpoint, secret, secondary, deadline, TraceSpans.disabled());
+    }
+
+    AgentRuntimeClient(URI endpoint, String secret, Duration deadline, TraceSpans spans) {
+        this(endpoint, secret, "", deadline, spans);
+    }
+
+    private AgentRuntimeClient(URI endpoint, String secret, String secondary, Duration deadline, TraceSpans spans) {
         if (endpoint == null || endpoint.getRawPath() == null
                 || !endpoint.getRawPath().matches("(?:/[A-Za-z0-9_-]+)*/ai/v1/runtime/runs"))
             throw new IllegalArgumentException("Expected the runtime admission endpoint");
@@ -70,6 +81,7 @@ public final class AgentRuntimeClient implements AutoCloseable {
             throw new IllegalArgumentException("Invalid runtime delivery deadline");
         AgentRuntimeProtocol.request(endpoint, "POST", "CONFIG_CHECK", new byte[0], secret);
         this.endpoint = endpoint; this.secret = secret; this.secondary = secondary; this.deadline = deadline;
+        this.spans = spans;
         this.client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
                 .followRedirects(HttpClient.Redirect.NEVER).version(HttpClient.Version.HTTP_1_1).build();
     }
@@ -91,14 +103,30 @@ public final class AgentRuntimeClient implements AutoCloseable {
             }
             body = mapper.writeValueAsBytes(payload);
         } catch (Exception invalid) { throw new DeliveryFailure(false, "INVALID_SOURCE_REFERENCE"); }
-        var requestBuilder = HttpRequest.newBuilder(AgentRuntimeProtocol.request(endpoint, "POST", event.tenant(), body, secret),
-                        (name, value) -> true)
-                .header("X-Request-Id", event.traceId());
-        if (TraceContext.isValidTraceParent(event.traceparent())) {
-            requestBuilder.header(TraceContext.HEADER_TRACEPARENT, TraceContext.childTraceParent(event.traceparent()));
+        try (var span = spans.start("agent.runtime.enqueue", SpanKind.CLIENT, event.traceparent())) {
+            try {
+                var requestBuilder = HttpRequest.newBuilder(
+                                AgentRuntimeProtocol.request(endpoint, "POST", event.tenant(), body, secret),
+                                (name, value) -> true)
+                        .header(TraceContext.HEADER_REQUEST_ID, event.traceId());
+                String outgoing = span.traceparent();
+                if (outgoing == null && TraceContext.isValidTraceParent(event.traceparent())) {
+                    outgoing = TraceContext.childTraceParent(event.traceparent());
+                }
+                if (outgoing != null) {
+                    requestBuilder.header(TraceContext.HEADER_TRACEPARENT, outgoing);
+                }
+                var response = exchange(requestBuilder.build(), "DELIVERY");
+                span.responseStatus(response.statusCode());
+                return parseAdmissionReceipt(event, response);
+            } catch (RuntimeException failure) {
+                span.failure();
+                throw failure;
+            }
         }
-        var request = requestBuilder.build();
-        var response = exchange(request, "DELIVERY");
+    }
+
+    private Receipt parseAdmissionReceipt(AgentEventOutbox.Event event, HttpResponse<byte[]> response) {
         int code = response.statusCode();
         if (code != 202) {
             boolean retry = code == 408 || code == 425 || code == 429 || code >= 500;

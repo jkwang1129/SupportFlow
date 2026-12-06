@@ -1,0 +1,15 @@
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector:0.145.0@sha256:8cad95dd3fe0304fbc5652373cc392be4ac915c4c210d2c425d3f1a1f7c3c3ca
+    profiles: [telemetry]
+    command: [--config=/etc/otelcol/supportflow.yaml]
+    restart: unless-stopped
+    environment:
+      SUPPORTFLOW_OTEL_EXPORTER_TRACES_ENDPOINT: ${SUPPORTFLOW_OTEL_EXPORTER_TRACES_ENDPOINT:?Set the Collector OTLP HTTP destination}
+    volumes:
+      - ./deploy/monitoring/otel-collector.yaml:/etc/otelcol/supportflow.yaml:ro
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    networks: [supportflow-internal]

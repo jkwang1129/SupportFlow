@@ -456,7 +456,8 @@ def run(project: str, directory: Path, image_project: str | None,
         ingestion_credentials = (environment['LANGFUSE_PUBLIC_KEY'] + ':' + environment['LANGFUSE_SECRET_KEY']).encode()
         environment['SUPPORTFLOW_SMOKE_INGESTION_AUTH'] = 'Basic ' + b64encode(ingestion_credentials).decode('ascii')
     if cost_governance:
-        environment['SUPPORTFLOW_OTEL_TRACES_ENDPOINT'] = 'http://synthetic-model:9088/v1/traces'
+        environment['SUPPORTFLOW_OTEL_TRACES_ENDPOINT'] = 'http://otel-collector:4318/v1/traces'
+        environment['SUPPORTFLOW_OTEL_EXPORTER_TRACES_ENDPOINT'] = 'http://synthetic-model:9088/v1/traces'
     if model_failure or api_model_failure:
         environment.update(SUPPORTFLOW_AI_DEEPSEEK_API_KEY=secrets.token_hex(24),
                            SUPPORTFLOW_AI_DEEPSEEK_BASE_URL='http://synthetic-model:9088/fallback/v1')
@@ -481,6 +482,8 @@ def run(project: str, directory: Path, image_project: str | None,
         )
         environment['SUPPORTFLOW_ALERTMANAGER_CONFIG'] = config.as_posix()
         compose.extend(['-f', str(ROOT / 'compose.monitoring.yaml')])
+    if cost_governance:
+        compose.extend(['-f', str(ROOT / 'compose.telemetry.yaml')])
     compose.extend(['-f', str(override)])
 
     def docker(*args, profile=None, check=True, **kwargs):
@@ -488,6 +491,8 @@ def run(project: str, directory: Path, image_project: str | None,
         selected = [argument for name in profiles for argument in ('--profile', name)]
         if monitoring:
             selected.extend(['--profile', 'monitoring'])
+        if cost_governance:
+            selected.extend(['--profile', 'telemetry'])
         return subprocess.run([*compose, *selected, *args], cwd=ROOT, env=environment,
                               check=check, text=True, encoding='utf-8', **kwargs)
 

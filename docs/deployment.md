@@ -83,7 +83,7 @@ AI API 的文本备用路由按租户和业务场景配置。将 `SUPPORTFLOW_AI
 
 ## 7. 本地验证入口
 
-为 AI API、回复 Worker 和审批 Worker 导出 OpenTelemetry Trace 时，将 `SUPPORTFLOW_OTEL_TRACES_ENDPOINT` 设为采集端完整的 OTLP/HTTP 地址，例如同一私有网络中的 `http://otel-collector:4318/v1/traces`。变量缺省为空。Python 使用有界批处理队列，API、回复 Worker 和审批 Worker 使用各自的服务名。启用 Langfuse 时，同一 Span 在两条导出链路上使用相同的 W3C Trace ID、Span ID 与父节点 ID。
+客服服务、AI API、回复 Worker 和审批 Worker 使用 `SUPPORTFLOW_OTEL_TRACES_ENDPOINT` 指定完整的 OTLP/HTTP 接收地址。变量缺省为空。采用随仓库提供的 Collector 时，将该地址设为 `http://otel-collector:4318/v1/traces`，并为 Collector 配置 `SUPPORTFLOW_OTEL_EXPORTER_TRACES_ENDPOINT`，填写追踪后端的完整 OTLP/HTTP 地址。叠加 `compose.telemetry.yaml` 后启用 `telemetry` Profile。Collector 仅在 Compose 网络监听，Java 与 Python 服务分别使用有界批处理队列。启用 Langfuse 时，Python 同一 Span 在两条导出链路上使用相同的 W3C Trace ID、Span ID 与父节点 ID。
 
 ```powershell
 python scripts/verify/test-production-compose-smoke.py --monitoring --coordination --output .local/verification/production-compose-smoke.json
