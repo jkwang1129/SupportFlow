@@ -40,6 +40,8 @@
 
 跨副本坐席在线状态和自动分派使用 `customer_db_022` 与 `customer_db_023`。迁移后以 `SUPPORTFLOW_WS_CLUSTER_AGENT_ROUTING=false` 部署新版客服及实时服务，两个服务都升级后再统一启用，重连工作台登记坐席租约。坐席连接每十秒续约，租约 45 秒到期，路由与在线状态接口使用有效租约。自动分派随会话事务提交，实时服务按租户序号读取，监听恢复后补齐遗漏记录。分派通知保留七天。旧版应用回退时先关闭集群路由并缩至单个实时副本，工作台重连后恢复接单，数据库保留追加迁移。
 
+人工认领、退回、转接和关闭使用 `customer_db_024`。先升级用户服务，再以 `SUPPORTFLOW_WS_CLUSTER_SESSION_EVENTS=false` 部署新版客服和实时服务。启用时先更新所有客服副本，再更新实时副本，让通知写入先于实时节点切换。回退时先关闭实时侧读取并缩到单实时副本，再关闭客服侧写入。回退用户服务前先回退依赖成员校验接口的客服镜像。会话状态随业务事务提交，监听恢复时以当前会话状态为准。转接允许同租户的有效成员离线接单。发布后运行 `test-production-compose-smoke.py --session-state`。
+
 Ops 告警通知使用 `customer_db_021` 和 `ops_db_004`。迁移后先部署客服服务，再滚动更新 Ops。混合版本期间暂停从旧版 Ops 手动触发评估。定时评估默认启动后等待 60 秒，两轮间隔 5 分钟，手动评估与定时任务使用同一数据库锁。客服按租户和事件 ID 识别重复投递，Ops 将失败投递留到到期后的下一轮。升级时按当前规则的通知开关迁移旧版待确认事件和预算告警。历史通知没有事件 ID，切换前需要对曾发生回执丢失且仍未确认的事件人工核对。回滚时保留两库的追加式迁移和新通知的事件标识。
 
 ## 3. Feature Flag 渐进放量建议
@@ -74,6 +76,7 @@ Ops 告警通知使用 `customer_db_021` 和 `ops_db_004`。迁移后先部署�
 ```powershell
 python scripts/verify/test-production-compose-smoke.py --monitoring --coordination --output .local/verification/production-compose-smoke.json
 python scripts/verify/test-production-compose-smoke.py --rotation --output .local/verification/secret-rotation.json
+python scripts/verify/test-production-compose-smoke.py --realtime-feed --agent-routing --session-state --output .local/verification/session-state.json
 python scripts/verify/test-postgres-ha-failover.py --output .local/verification/postgres-ha.json
 python scripts/verify/test-postgres-pitr.py --scale 1 --output .local/verification/synthetic-pitr.json
 python scripts/verify/test-database-restore.py --with-attachments --with-services --scale 1 --output .local/verification/synthetic-scale-restore.json
