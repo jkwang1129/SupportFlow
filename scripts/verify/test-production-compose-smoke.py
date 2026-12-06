@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SERVICES = ('user-service', 'tenant-service', 'customer-service', 'billing-service',
             'ops-service', 'realtime-service', 'gateway', 'ai-service', 'frontend')
 ADMIN_EMAIL = 'compose-admin@example.test'
+EMBEDDING_MODELS = ('acceptance-embedding-v1', 'acceptance-embedding-v2')
 
 
 def synthetic_model() -> None:
@@ -56,11 +57,37 @@ def synthetic_model() -> None:
                     )
                 self.respond({})
             elif self.path == '/v1/chat/completions':
+                prompt = ' '.join(message['content'] for message in body.get('messages', [])
+                                  if isinstance(message.get('content'), str))
+                answer = 'Local acceptance reply'
+                if 'vaultinvalidcitationprobe' in prompt:
+                    answer = 'Synthetic knowledge answer [99]'
+                elif 'vaultsemanticprobe' in prompt or 'refundvaultanchor' in prompt:
+                    answer = 'Synthetic knowledge answer [1]'
                 self.respond({
-                    'choices': [{'message': {'role': 'assistant', 'content': 'Local acceptance reply'},
+                    'choices': [{'message': {'role': 'assistant', 'content': answer},
                                  'finish_reason': 'stop'}],
                     'usage': {'prompt_tokens': 12, 'completion_tokens': 6, 'total_tokens': 18},
                 })
+            elif self.path == '/v1/embeddings':
+                model = body.get('model')
+                items = body.get('input')
+                if (model not in EMBEDDING_MODELS or body.get('dimensions') != 1024
+                        or not isinstance(items, list) or not items or any(not isinstance(item, str) for item in items)):
+                    self.send_error(400)
+                    return
+                embeddings = []
+                for index, item in enumerate(items):
+                    vector = [0.0] * 1024
+                    # Both versions give the fixture topic a high cross-version cosine score.
+                    # A misplaced model filter would let the old chunk pass the vector probe.
+                    if re.search(r'refundvaultanchor|vaultsemanticprobe|vaultinvalidcitationprobe', item, re.I):
+                        vector[0:2] = [1.0, 0.0] if model == EMBEDDING_MODELS[0] else [0.8, 0.6]
+                    else:
+                        vector[2] = 1.0
+                    embeddings.append({'index': index, 'embedding': vector})
+                self.respond({'data': embeddings,
+                              'usage': {'prompt_tokens': 4 * len(items), 'total_tokens': 4 * len(items)}})
             else:
                 self.send_error(404)
 
@@ -161,7 +188,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
 def run(project: str, directory: Path, image_project: str | None,
         monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool,
         rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool,
-        agent_routing: bool, session_state: bool) -> dict:
+        agent_routing: bool, session_state: bool, knowledge_release: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
@@ -171,6 +198,11 @@ def run(project: str, directory: Path, image_project: str | None,
     environment = test_environment()
     if realtime_feed:
         environment['SUPPORTFLOW_WS_VISITOR_OFFLINE_CLOSE_MINUTES'] = '1'
+    if knowledge_release:
+        environment.update(SUPPORTFLOW_AI_EMBEDDING_PROVIDER='qwen',
+                           SUPPORTFLOW_AI_EMBEDDING_BASE_URL='http://synthetic-model:9088/v1',
+                           SUPPORTFLOW_AI_EMBEDDING_MODEL=EMBEDDING_MODELS[0],
+                           SUPPORTFLOW_AI_RAG_STRICT_CITATIONS='true')
     compose = ['docker', 'compose', '--project-name', project, '--env-file', str(env_file),
                '-f', str(ROOT / 'compose.production.yaml')]
     if monitoring:
@@ -233,6 +265,12 @@ def run(project: str, directory: Path, image_project: str | None,
             tenant_code = client.api('GET', '/user/auth/me', tenant)['tenantCode']
             control = client.enroll(admin, 'control')
             control_code = client.api('GET', '/user/auth/me', control)['tenantCode']
+            dsn = {'host': '127.0.0.1', 'port': database_port, 'user': 'supportflow',
+                   'password': environment['SUPPORTFLOW_DB_PASSWORD']}
+            if knowledge_release:
+                from fixtures.compose_knowledge_release_fixture import verify_knowledge_release
+                knowledge_evidence = verify_knowledge_release(docker, environment, client, dsn, tenant, control,
+                                                             tenant_code, EMBEDDING_MODELS)
 
             def channel_for(token):
                 channel = client.api('POST', '/customer/channels', token,
@@ -276,8 +314,6 @@ def run(project: str, directory: Path, image_project: str | None,
             durable = ask(tenant_channel, "你好")
             handoff = ask(tenant_channel, "请转人工客服")
             excluded = ask(control_channel, "你好")
-            dsn = {'host': '127.0.0.1', 'port': database_port, 'user': 'supportflow',
-                   'password': environment['SUPPORTFLOW_DB_PASSWORD']}
             with psycopg.connect(dbname='customer_db', **dsn) as customer:
                 rows = customer.execute(
                     'SELECT session_no, run_id FROM agent_event_outbox WHERE tenant_code=%s AND session_no IN (%s, %s)',
@@ -422,6 +458,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['agent_routing'] = routing_evidence
         if session_state:
             result['manual_session_state'] = session_state_evidence
+        if knowledge_release:
+            result['knowledge_release'] = knowledge_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -462,6 +500,7 @@ def main():
     parser.add_argument('--ops-schedule', action='store_true', help='Exercise Ops alert retries across two replicas')
     parser.add_argument('--agent-routing', action='store_true', help='Exercise realtime agent lease and assignment recovery')
     parser.add_argument('--session-state', action='store_true', help='Exercise committed manual session state on two realtime replicas')
+    parser.add_argument('--knowledge-release', action='store_true', help='Exercise knowledge file upload, model version change and rollback')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -473,7 +512,7 @@ def main():
         result = run('supportflow-smoke-' + secrets.token_hex(5), Path(directory), options.image_project,
                      options.monitoring, options.rotation, options.coordination, options.billing_schedule,
                      options.rollback_image_project, options.customer_schedule, options.realtime_feed,
-                     options.ops_schedule, options.agent_routing, options.session_state)
+                     options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
