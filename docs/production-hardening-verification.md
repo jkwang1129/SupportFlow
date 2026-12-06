@@ -1,6 +1,6 @@
 # SupportFlow 生产级改造验证台账（Verification Ledger）
 
-截至 2026 年 12 月 6 日，本地复验覆盖生产 Compose、真实 PostgreSQL、独立告警投递与离线评测。原始 JSON 与日志保存在 `.local/verification/`，项目级验收状态见 [生产验收记录](production-hardening-final-report.md)。
+截至 2026 年 12 月 7 日，本地复验覆盖生产 Compose、真实 PostgreSQL、独立告警投递与离线评测。原始 JSON 与日志保存在 `.local/verification/`，项目级验收状态见 [生产验收记录](production-hardening-final-report.md)。
 
 | 门禁 | 命令 | 实测与原始报告 |
 | --- | --- | --- |
@@ -22,6 +22,8 @@
 | 模型供应商故障场景 08 | `python scripts/verify/test-production-compose-smoke.py --agent-loop --model-failure` | 实际 Worker 和 PostgreSQL 配合两家本地模型协议替身，注入超时、429、503，打开熔断并确认主路网络请求停止。4 个降级 Run 产生 8 条备用用量回执，主路恢复后产生 2 条主供应商用量回执。401 未触发备用调用。同次复验场景 04 和关闭开关后的旧链路。真库模型和工单规划回归 50 项通过，覆盖备用结果复用与预算耗尽。见 `acceptance-model-governance-compose.json` 和 `acceptance-model-failure-postgres-final.log`。 |
 | Runtime 聊天和向量的共享配额 | `test-agent-runtime.py` 所含的 Runtime 聊天、向量真库测试，以及相关单测 | 35 项真库测试与 168 项单测通过。RPM 为 1 的租户先完成一次查询向量，聊天随后达限，主备供应商均未收到该聊天请求，备用未预留步骤。见 `acceptance-model-governance-postgres.log` 和 `acceptance-model-governance-unit.log`。 |
 | AI API 供应商故障场景 08 | `python scripts/verify/test-production-compose-smoke.py --agent-loop --api-model-failure` | 经真实 Gateway 和客服服务发起知识问答，经客户服务签名协议发起 AI 质检。6 次问答和 1 次质检走备用，主备共 14 次实际请求均按请求号在 `ai_usage_record` 找到对应记录。未授权租户在主路熔断时保留受控错误，调用方指定备用及供应商 401 不触发备用。主路冷却后回切成功。相关单测 233 项通过、2 项跳过。见 `acceptance-api-model-compose.json`、`acceptance-api-model-unit-final.log`。 |
+| 安全与多租户场景 09 | `python scripts/verify/test-production-compose-smoke.py --security-isolation` | 两实时节点、两 Worker、双租户同号会话及同客户端消息键并发通过。同一访客重试返回原消息，坐席尝试复用该消息键收到受控拒绝。两个租户各保留一条访客消息和一份转人工回执。WebSocket 推送、补拉和应用历史隔离，正式运行角色只读到所属租户的 Outbox、回执和 Run。Java Outbox 请求号与 W3C Trace ID 分别关联 Python 入队和 Worker，每条实收 8 个观测节点。日志和本地 Langfuse 协议收件端均未发现此次注入的合成敏感值。见 `acceptance-tenant-isolation-compose.json`。 |
+| 客服及知识库 RLS 专项 | `python scripts/verify/test-customer-rls.py --with-ai` | JDK 25 下 191 项 Java 测试及 37 项 Python 测试通过。见 `acceptance-tenant-isolation-rls-final.log`。 |
 | Snowflake 多服务租约 | `python scripts/verify/test-snowflake-worker-lease.py`、`python scripts/verify/test-production-compose-smoke.py --coordination` | 真 PostgreSQL 验证 20,000 个并发 ID、失租拒绝和复用上界。两个用户服务副本实际写入的 ID 分别使用 Worker 69 与 70。同宿主机 HA 演练保留租约时间上界。见 `acceptance-snowflake-worker-lease.log`、`acceptance-snowflake-compose.json`、`acceptance-snowflake-ha.json`。 |
 | 月度出账多节点调度 | `python scripts/verify/test-production-compose-smoke.py --billing-schedule` | 两个计费副本争用同一数据库锁。停止首个出账副本后，另一副本补齐遗漏租户。重复触发保留既有账单，计费 Maven 模块通过。见 `acceptance-billing-schedule.json`。 |
 | 上一版镜像回滚 | `python scripts/verify/test-production-compose-smoke.py --image-project <候选项目> --rollback-image-project <上一版项目>` | 从 `964dc15` 构建本地上一版镜像。按三个不同的镜像 ID 替换用户、客服、AI 后，22.75 秒内完成登录与访客回复。六库迁移历史、两个 Runtime 回执在往返切换后保持一致。见 `acceptance-previous-image-rollback.json`。 |
