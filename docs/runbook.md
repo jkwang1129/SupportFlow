@@ -60,7 +60,7 @@
   ```powershell
   Push-Location ai-service
   python -m ai.runtime.metrics --tenant <TENANT_CODE> --window-minutes 60 --alert-due-count 20 --alert-due-seconds 60
-  python -m ai.runtime.trace_timeline --tenant <TENANT_CODE> --request-id <REQUEST_ID>
+  python -m ai.runtime.trace_timeline --tenant <TENANT_CODE> --trace-id <TRACE_ID>
   Pop-Location
   ```
 - **处置分支**：
@@ -68,7 +68,11 @@
   - **`waiting_approval` 积压**：通知企业主管/管理员在工作台「工单审批」面板处理；超期未批任务将由 Worker 自动收敛为 `APPROVAL_EXPIRED`（零写入）。
   - **任务处于 `FAILED` 且错误码为 `SIDE_EFFECT_UNKNOWN`**：
     - **严禁**手工向业务库补插工单或删除阻塞状态强行重跑！
-    - 执行受控终态核销流程：通过只读回执接口核对 `customer_db` 中的 `agent_result_receipt` 或 `ticket_create_receipt`。若回执存在，登记不可变核销审计记录以解除同会话后续任务阻塞；若确认未落库，交由人工坐席在工作台核实后处理。
+    - 在已启用 Runtime 的部署中执行下列命令。将 `--kind` 设为 `session-result` 核对回复或转人工的 `agent_result_receipt`，或设为 `ticket` 核对工单的 `agent_ticket_receipt`。使用有权操作该部署的账号，`--operator` 填变更记录中的操作人编号。
+      ```text
+      docker compose -f compose.production.yaml exec -T ai-service python -m ai.runtime.reconcile --tenant <TENANT_CODE> --run <RUN_UUID> --kind ticket --operator <OPERATOR_ID>
+      ```
+    - 退出码 `0` 表示已核对原始回执且保存了核销审计。任务保留 `FAILED`，错误码更新为 `SIDE_EFFECT_CONFIRMED`，同会话后续任务可继续处理。退出码 `3` 表示未找到回执，保持阻塞并交给坐席核对业务系统。退出码 `1` 表示核销未完成，按原 Run 排查配置、权限或回执一致性。重复执行会读取同一审计记录。
 
 ### 3.3 知识库重索引异常、暂存清理与一键回滚
 - **重索引响应丢失**：系统已在 `kb_chunk_stage` 隔离暂存切片，未完成 Java 文档事务切换的切片不会污染线上检索，直接重新触发索引即可（自动分配新 `attempt_id`）。
