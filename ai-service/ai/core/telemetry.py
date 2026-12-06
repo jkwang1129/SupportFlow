@@ -272,10 +272,11 @@ class RecordedSpan:
     links: list[SpanLink] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
     request_id: str = ""
+    sampled: bool = True
 
     @property
     def traceparent(self) -> str:
-        return format_traceparent(self.trace_id, self.span_id, sampled=True)
+        return format_traceparent(self.trace_id, self.span_id, sampled=self.sampled)
 
     def set_attribute(self, key: str, value: Any) -> None:
         redacted = redact_attributes({key: value})
@@ -803,14 +804,16 @@ def start_span(
     if parsed_parent is not None:
         trace_id = parsed_parent.trace_id
         parent_span_id: str | None = parsed_parent.span_id
+        sampled = parsed_parent.sampled
     elif parent_span is not None:
         trace_id = parent_span.trace_id
         parent_span_id = parent_span.span_id
+        sampled = parent_span.sampled
     else:
         trace_id = generate_trace_id()
         parent_span_id = None
+        sampled = True
 
-    span_id = generate_span_id()
     normalized_links = _normalize_links(links)
     redacted_attrs = redact_attributes(attributes)
     req_id = get_trace_id()
@@ -819,18 +822,6 @@ def start_span(
 
     start_wall_ns = time.time_ns()
     start_mono_ns = time.perf_counter_ns()
-    recorded = RecordedSpan(
-        trace_id=trace_id,
-        span_id=span_id,
-        parent_span_id=parent_span_id,
-        name=str(name),
-        kind=normalized_kind,
-        start_ns=start_wall_ns,
-        attributes=redacted_attrs,
-        links=normalized_links,
-        request_id=req_id,
-    )
-
     tracer = otel_trace.get_tracer("supportflow.ai")
     otel_parent_ctx = None
     if parsed_parent is not None:
@@ -842,35 +833,60 @@ def start_span(
         )
         otel_parent_ctx = otel_trace.set_span_in_context(NonRecordingSpan(remote_ctx))
 
-    token = _current_span.set(recorded)
+    sdk_parent = otel_trace.get_current_span(otel_parent_ctx).get_span_context()
+    recorded = None
     target_recorder = recorder or _default_recorder
     try:
         with tracer.start_as_current_span(
-            recorded.name,
+            str(name),
             context=otel_parent_ctx,
             kind=_OTEL_KIND_MAP[normalized_kind],
             links=_build_otel_links(normalized_links),
+            start_time=start_wall_ns,
+            record_exception=False,
+            set_status_on_exception=False,
         ) as otel_span:
+            sdk_span = otel_span.get_span_context()
+            # A no-op tracer can simply return its parent without allocating a span.
+            if sdk_span.is_valid and not sdk_span.is_remote and sdk_span.span_id != sdk_parent.span_id:
+                trace_id = f"{sdk_span.trace_id:032x}"
+                span_id = f"{sdk_span.span_id:016x}"
+                parent_span_id = f"{sdk_parent.span_id:016x}" if sdk_parent.is_valid else None
+                sampled = bool(sdk_span.trace_flags & OTelTraceFlags.SAMPLED)
+            else:
+                span_id = generate_span_id()
+            recorded = RecordedSpan(
+                trace_id=trace_id,
+                span_id=span_id,
+                parent_span_id=parent_span_id,
+                name=str(name),
+                kind=normalized_kind,
+                start_ns=start_wall_ns,
+                attributes=redacted_attrs,
+                links=normalized_links,
+                request_id=req_id,
+                sampled=sampled,
+            )
+            token = _current_span.set(recorded)
             try:
                 yield recorded
             except BaseException as exc:
                 recorded.record_exception(exc)
-                if otel_span.is_recording():
-                    otel_span.set_status(OTelStatus(OTelStatusCode.ERROR, recorded.status_description or ""))
                 raise
             finally:
+                _current_span.reset(token)
                 if otel_span.is_recording():
                     for k, v in recorded.attributes.items():
                         if isinstance(v, (str, bool, int, float)):
                             otel_span.set_attribute(k, v)
-                    if recorded.status == "OK":
-                        otel_span.set_status(OTelStatus(OTelStatusCode.OK))
+                    status = OTelStatusCode.ERROR if recorded.status == "ERROR" else OTelStatusCode.OK
+                    otel_span.set_status(OTelStatus(status))
     finally:
-        _current_span.reset(token)
-        elapsed_ns = max(0, time.perf_counter_ns() - start_mono_ns)
-        recorded.end_ns = start_wall_ns + elapsed_ns
-        recorded.duration_ms = round(elapsed_ns / 1_000_000, 3)
-        target_recorder.record(recorded)
+        if recorded is not None:
+            elapsed_ns = max(0, time.perf_counter_ns() - start_mono_ns)
+            recorded.end_ns = start_wall_ns + elapsed_ns
+            recorded.duration_ms = round(elapsed_ns / 1_000_000, 3)
+            target_recorder.record(recorded)
 
 
 _SDK_LOCK = threading.Lock()

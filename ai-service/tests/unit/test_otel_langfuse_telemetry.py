@@ -24,6 +24,7 @@ from ai.core.telemetry import (
     start_span,
     verify_key_node_coverage,
 )
+from ai.core import telemetry
 from ai.core.trace import TRACE_ID_HEADER, TRACEPARENT_HEADER, bind_trace_id, get_trace_id
 from ai.main import _install_trace_middleware
 
@@ -54,6 +55,61 @@ def test_w3c_traceparent_parse_format_and_header_injection() -> None:
             assert extracted is not None
             assert extracted.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
             assert extracted.span_id == root.span_id
+
+
+@pytest.fixture
+def native_spans(monkeypatch):
+    sdk = pytest.importorskip("opentelemetry.sdk.trace")
+    exporting = pytest.importorskip("opentelemetry.sdk.trace.export")
+    memory = pytest.importorskip("opentelemetry.sdk.trace.export.in_memory_span_exporter")
+    provider = sdk.TracerProvider()
+    exporter = memory.InMemorySpanExporter()
+    provider.add_span_processor(exporting.SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(telemetry.otel_trace, "get_tracer", provider.get_tracer)
+    try:
+        yield exporter
+    finally:
+        provider.shutdown()
+
+
+def test_sdk_export_matches_propagated_and_recorded_identities(native_spans) -> None:
+    recorder = SpanRecorder()
+    incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    with bind_trace_id("req-java-sdk"):
+        with start_span("http.request", parent_traceparent=incoming, recorder=recorder) as server:
+            with start_span("agent.run", recorder=recorder) as worker:
+                propagated = extract_trace_context(inject_trace_headers())
+    assert propagated is not None
+    assert propagated.trace_id == worker.trace_id
+    observed = {span.name: span for span in native_spans.get_finished_spans()}
+    assert f"{observed['http.request'].context.trace_id:032x}" == server.trace_id
+    assert f"{observed['http.request'].parent.span_id:016x}" == server.parent_span_id
+    assert f"{observed['http.request'].context.span_id:016x}" == server.span_id
+    assert f"{observed['agent.run'].context.span_id:016x}" == propagated.span_id == worker.span_id
+    assert f"{observed['agent.run'].parent.span_id:016x}" == worker.parent_span_id == server.span_id
+
+
+def test_sdk_export_scrubs_failed_span_without_raw_exception_event(native_spans) -> None:
+    pii = "private-person@example.test"
+    with pytest.raises(ValueError):
+        with start_span("tool.execute", recorder=SpanRecorder()):
+            raise ValueError(f"synthetic failure for {pii}")
+    span, = native_spans.get_finished_spans()
+    assert pii not in span.to_json()
+    assert span.status.status_code is telemetry.OTelStatusCode.ERROR
+
+
+def test_sdk_preserves_unsampled_remote_trace_in_propagation(native_spans) -> None:
+    incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+    recorder = SpanRecorder()
+    with start_span("http.request", parent_traceparent=incoming, recorder=recorder) as server:
+        with start_span("agent.run", recorder=recorder) as worker:
+            propagated = extract_trace_context(inject_trace_headers())
+    assert propagated is not None and not propagated.sampled
+    assert propagated.trace_id == server.trace_id == worker.trace_id
+    assert server.span_id != worker.span_id
+    assert worker.parent_span_id == server.span_id
+    assert not native_spans.get_finished_spans()
 
 
 def test_pii_and_secret_redaction_preserves_numeric_token_counts() -> None:
