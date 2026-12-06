@@ -105,7 +105,7 @@ class TicketReadLoop:
             raise ValueError('Invalid planner history policy')
         if any((tool['name'], tool['version']) != TICKET_READ for tool in tools.registry.catalog()):
             raise ValueError('Ticket loop requires an explicit context projection for each business tool')
-        if model.profile.provider not in ticket_prompt(model.profile.prompt_version).providers:
+        if not model.providers <= ticket_prompt(model.profile.prompt_version).providers:
             raise ValueError('Ticket prompt is incompatible with the configured provider')
         self.source_access, self.tools, self.model, self.max_turns = source_access, tools, model, max_turns
         self.canonical_history = canonical_history
@@ -127,6 +127,8 @@ class TicketReadLoop:
         policy = prompt.render(catalog)
         terms = dict(loop=LOOP_VERSION, policy=policy, profile=model.profile.definition_hash(),
                      source_snapshot=source['snapshot_id'], source_hash=source['payload_hash'], max_turns=self.max_turns)
+        if model.fallback_profile is not None:
+            terms['fallback_profile'] = model.fallback_profile.definition_hash()
         if self.canonical_history:
             terms['history'] = 'canonical-tool-decisions-v1'
         if self.transport_hash is not None:
@@ -161,7 +163,7 @@ class TicketReadLoop:
             prompt = ticket_prompt(version)
         except ValueError:
             raise PermanentFailure('TICKET_PROMPT_BINDING_INVALID') from None
-        if self.model.profile.provider not in prompt.providers:
+        if not self.model.providers <= prompt.providers:
             raise PermanentFailure('TICKET_PROMPT_PROVIDER_UNSUPPORTED')
         return prompt, self.model.with_prompt_version(prompt.version)
 

@@ -418,7 +418,7 @@ class CustomerAgentLoop:
             raise ValueError('Invalid transport_hash')
         validate_agent_catalog(tools.registry.catalog())
         prompt = agent_prompt(model.profile.prompt_version)
-        if model.profile.provider not in prompt.providers:
+        if not model.providers <= prompt.providers:
             raise ValueError('Agent prompt is incompatible with the configured provider')
         self.source_access = source_access
         self.tools = tools
@@ -454,6 +454,8 @@ class CustomerAgentLoop:
             max_turns=self.max_turns,
             ticket_proposal_enabled=self.approvals is not None,
         )
+        if model.fallback_profile is not None:
+            terms['fallback_profile'] = model.fallback_profile.definition_hash()
         if self.canonical_history:
             terms['history'] = 'canonical-tool-decisions-v1'
         if self.transport_hash is not None:
@@ -503,7 +505,7 @@ class CustomerAgentLoop:
             prompt = agent_prompt(version)
         except ValueError:
             raise PermanentFailure('AGENT_PROMPT_BINDING_INVALID') from None
-        if self.model.profile.provider not in prompt.providers:
+        if not self.model.providers <= prompt.providers:
             raise PermanentFailure('AGENT_PROMPT_PROVIDER_UNSUPPORTED')
         return prompt, self.model.with_prompt_version(prompt.version)
 

@@ -13,7 +13,7 @@ from ..config import get_settings
 from ..core.context_engine import ContextEngine, TokenBudgetManager, ToolResultPruner
 from ..core.llm_chat import provider_conf
 from ..core.schema_guard import runtime_missing
-from .agent_loop import AGENT_PROMPTS, AGENT_STABLE_PROMPT, CustomerAgentLoop
+from .agent_loop import AGENT_PROMPTS, AGENT_STABLE_PROMPT, CustomerAgentLoop, agent_prompt
 from .approvals import TicketApprovals
 from .customer_tools import current_message_tool, ticket_status_tool
 from .embeddings import EmbeddingProfile, RuntimeEmbeddingClient
@@ -34,7 +34,7 @@ from .source import SourceClient
 from .store import RuntimeStore
 from .ticket_creation import TicketCreationClient
 from .ticket_loop import TicketReadLoop
-from .ticket_prompts import STABLE_PROMPT, TICKET_PROMPTS
+from .ticket_prompts import STABLE_PROMPT, TICKET_PROMPTS, ticket_prompt
 from .ticket_write_tool import ticket_create_tool
 from .tickets import TicketClient
 from .tools import ToolExecutor, ToolRegistry
@@ -74,6 +74,22 @@ def _embedding_client(settings, tenant):
     return RuntimeEmbeddingClient(profile)
 
 
+def _runtime_model(settings, tenant, provider, prompt, prefix, *, max_run_tokens=None):
+    if provider not in PROVIDERS:
+        raise ValueError('An explicit supported provider is required')
+    fallback = getattr(settings, 'runtime_fallback_provider', '')
+    if fallback and (fallback not in PROVIDERS or fallback == provider or fallback not in prompt.providers):
+        raise ValueError('An explicit distinct provider compatible with the prompt is required for fallback')
+
+    def profile(name):
+        config = provider_conf(name, getattr(settings, name + '_api_key'),
+                               getattr(settings, name + '_base_url'), getattr(settings, name + '_model'))
+        return ChatProfile(tenant=tenant, profile_ref=f'{prefix}-{name}-v1', prompt_version=prompt.version,
+                           max_run_tokens=max_run_tokens, **config)
+
+    return RuntimeChatClient(profile(provider), fallback_profile=profile(fallback) if fallback else None)
+
+
 def build_unified_worker(
     settings,
     tenant,
@@ -87,14 +103,9 @@ def build_unified_worker(
     tenant_code(tenant)
     if not settings.runtime_api_enabled:
         raise ValueError('Runtime receiver must be explicitly enabled')
-    if provider not in PROVIDERS:
-        raise ValueError('An explicit supported provider is required')
     resolved_prompt = AGENT_STABLE_PROMPT if prompt_version not in AGENT_PROMPTS else prompt_version
-    config = provider_conf(provider, getattr(settings, provider + '_api_key'),
-                           getattr(settings, provider + '_base_url'), getattr(settings, provider + '_model'))
-    profile = ChatProfile(tenant=tenant, profile_ref='unified-agent-' + provider + '-v1',
-                          prompt_version=resolved_prompt,
-                          max_run_tokens=(settings.runtime_max_run_tokens or None), **config)
+    model = _runtime_model(settings, tenant, provider, agent_prompt(resolved_prompt), 'unified-agent',
+                           max_run_tokens=settings.runtime_max_run_tokens or None)
     base = settings.customer_runtime_url
     secret = settings.customer_secret.get_secret_value()
     mcp = _mcp_client(settings, secret)
@@ -113,7 +124,6 @@ def build_unified_worker(
         if name != 'search_knowledge' or embedding_client is not None
     ]
     router = IntentRouter(available_tools=available_names)
-    model = RuntimeChatClient(profile)
     # Keep the tool catalog and several read results in the same planner turn.
     # Legacy single-answer flows keep their smaller context budgets.
     context_engine = ContextEngine(
@@ -175,12 +185,7 @@ def build_worker(
         )
     if not settings.runtime_api_enabled:
         raise ValueError('Runtime receiver must be explicitly enabled')
-    if provider not in PROVIDERS:
-        raise ValueError('An explicit supported provider is required')
-    config = provider_conf(provider, getattr(settings, provider + '_api_key'),
-                           getattr(settings, provider + '_base_url'), getattr(settings, provider + '_model'))
-    profile = ChatProfile(tenant=tenant, profile_ref='ticket-read-' + provider + '-v1',
-                          prompt_version=prompt_version, **config)
+    model = _runtime_model(settings, tenant, provider, ticket_prompt(prompt_version), 'ticket-read')
     base = settings.customer_runtime_url
     secret = settings.customer_secret.get_secret_value()
     mcp = _mcp_client(settings, secret)
@@ -189,7 +194,7 @@ def build_worker(
     tools = ToolExecutor(ToolRegistry([ticket_status_tool(TicketClient(
         base, secret), mcp_client=mcp)]), frozenset({'ticket:read'}))
     store = RuntimeStore()
-    loop = TicketReadLoop(access, tools, RuntimeChatClient(profile),
+    loop = TicketReadLoop(access, tools, model,
                           canonical_history=settings.runtime_canonical_planner_history,
                           transport_hash=mcp.definition_hash() if mcp is not None else None,
                           approvals=TicketApprovals(store) if settings.runtime_ticket_proposal_enabled else None)

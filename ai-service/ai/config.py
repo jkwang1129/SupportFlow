@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     runtime_unified_host_enabled: bool = False
     runtime_unified_host_tenants: str = ""
     runtime_max_run_tokens: int = Field(default=0, ge=0, le=500000)
+    runtime_fallback_provider: str = ""
     context_engine_enabled: bool = False
     runtime_ticket_mcp_url: str = ""
     runtime_ticket_mcp_secret: SecretStr = SecretStr("")

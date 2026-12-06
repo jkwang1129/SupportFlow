@@ -1,7 +1,7 @@
 """Explicit host model profile, one reserved MODEL per bounded HTTP attempt.
 
-No automatic provider selection, Workflow wrapper, retry or second usage ledger.
-Successful provider usage is part of the same atomic model-output checkpoint.
+An explicitly configured fallback reserves its own MODEL step under the same Run.
+Successful provider usage is part of the atomic model-output checkpoint.
 """
 import asyncio
 from dataclasses import dataclass, field, replace
@@ -13,6 +13,11 @@ from .model_usage import checkpoint_usage
 from .payloads import encode
 from .types import tenant_code, identifier, fingerprint
 from .worker import PermanentFailure, TransientFailure
+
+
+FALLBACK_FAILURES = frozenset({
+    'MODEL_RATE_LIMITED', 'MODEL_UNAVAILABLE', 'MODEL_TIMEOUT', 'MODEL_NETWORK_ERROR', 'MODEL_CIRCUIT_OPEN',
+})
 
 
 @dataclass(frozen=True)
@@ -68,15 +73,33 @@ class ChatResult:
 
 
 class RuntimeChatClient:
-    def __init__(self, profile: ChatProfile, *, transport=None):
+    def __init__(self, profile: ChatProfile, *, fallback_profile: ChatProfile | None = None, transport=None):
         if not isinstance(profile, ChatProfile):
             raise ValueError('Explicit host model profile required')
+        if fallback_profile is not None and (
+            not isinstance(fallback_profile, ChatProfile) or fallback_profile.tenant != profile.tenant
+            or fallback_profile.provider == profile.provider or fallback_profile.profile_ref == profile.profile_ref
+            or fallback_profile.prompt_version != profile.prompt_version
+            or fallback_profile.max_run_tokens != profile.max_run_tokens
+        ):
+            raise ValueError('Fallback requires a distinct provider authorized for the same Runtime profile')
+        self.fallback_profile = fallback_profile
         self.profile, self._transport = profile, transport
+
+    @property
+    def providers(self):
+        if self.fallback_profile is None:
+            return {self.profile.provider}
+        return {self.profile.provider, self.fallback_profile.provider}
 
     def with_prompt_version(self, version: str):
         if version == self.profile.prompt_version:
             return self
-        return RuntimeChatClient(replace(self.profile, prompt_version=version), transport=self._transport)
+        fallback = self.fallback_profile
+        if fallback is not None:
+            fallback = replace(fallback, prompt_version=version)
+        return RuntimeChatClient(replace(self.profile, prompt_version=version),
+                                 fallback_profile=fallback, transport=self._transport)
 
     @staticmethod
     def _messages(messages):
@@ -99,7 +122,8 @@ class RuntimeChatClient:
 
     def _content(self, value):
         if (type(value) is not str or not value.strip() or len(value.encode('utf-8')) > 8192
-                or '\0' in value or self.profile.api_key in value):
+                or '\0' in value or self.profile.api_key in value
+                or (self.fallback_profile is not None and self.fallback_profile.api_key in value)):
             raise ValueError()
         return value
 
@@ -116,17 +140,17 @@ class RuntimeChatClient:
             raise ValueError()
         return dict(available=True, input_tokens=values[0], output_tokens=values[1])
 
-    def _result(self, value, request_hash):
+    def _result(self, value, request_hash, profile):
         try:
             fields = {'schema_version', 'content', 'profile_ref',
                       'profile_hash', 'prompt_version', 'request_hash', 'usage'}
             if (type(value) is not dict or set(value) != fields or value['schema_version'] != 'chat-result-v1'
-                    or value['profile_ref'] != self.profile.profile_ref or value['profile_hash'] != self.profile.definition_hash()
-                    or value['prompt_version'] != self.profile.prompt_version or value['request_hash'] != request_hash):
+                    or value['profile_ref'] != profile.profile_ref or value['profile_hash'] != profile.definition_hash()
+                    or value['prompt_version'] != profile.prompt_version or value['request_hash'] != request_hash):
                 raise ValueError()
             content = self._content(value['content'])
             counts = checkpoint_usage(value['usage'], chat=True)
-            return ChatResult(content, self.profile.profile_ref, self.profile.prompt_version, request_hash, *counts)
+            return ChatResult(content, profile.profile_ref, profile.prompt_version, request_hash, *counts)
         except (ValueError, TypeError, KeyError, UnicodeError):
             raise PermanentFailure('MODEL_CHECKPOINT_INVALID') from None
 
@@ -134,20 +158,33 @@ class RuntimeChatClient:
         if (self.profile.tenant != context.lease.tenant or context.run['tenant_code'] != context.lease.tenant
                 or context.run['run_id'] != context.lease.run_id):
             raise PermanentFailure('MODEL_PROFILE_DENIED')
-        token_cap = getattr(context, 'max_run_tokens', None) or self.profile.max_run_tokens
+        messages = self._messages(messages)
+        fallback = self.fallback_profile
+        if fallback is None:
+            return self._complete(context, key, messages, self.profile)
+        fallback_key = 'model-fallback:' + fingerprint(identifier(key))[:40]
+        if not context.step_completed(fallback_key):
+            try:
+                return self._complete(context, key, messages, self.profile)
+            except TransientFailure as failure:
+                if failure.code not in FALLBACK_FAILURES:
+                    raise
+        return self._complete(context, fallback_key, messages, fallback)
+
+    def _complete(self, context, key, messages, profile):
+        token_cap = getattr(context, 'max_run_tokens', None) or profile.max_run_tokens
         consumed = getattr(context, 'consumed_tokens', 0)
         if token_cap is not None and consumed >= token_cap:
             raise PermanentFailure('RUN_TOKEN_BUDGET_EXCEEDED')
-        messages = self._messages(messages)
-        payload = dict(model=self.profile.model, messages=messages,
-                       max_tokens=self.profile.max_output_tokens, temperature=0, stream=False, n=1)
+        payload = dict(model=profile.model, messages=messages,
+                       max_tokens=profile.max_output_tokens, temperature=0, stream=False, n=1)
         digest = fingerprint(payload)
-        intent = dict(operation='model.chat', model=self.profile.profile_ref, version=self.profile.prompt_version,
-                      input_ref=self.profile.definition_hash(), arguments_sha256=digest)
+        intent = dict(operation='model.chat', model=profile.profile_ref, version=profile.prompt_version,
+                      input_ref=profile.definition_hash(), arguments_sha256=digest)
 
         def execute():
             try:
-                data = asyncio.run(call_chat(self.profile.chosen(), payload, self.profile.timeout_seconds,
+                data = asyncio.run(call_chat(profile.chosen(), payload, profile.timeout_seconds,
                                              scene='Agent Runtime', tenant_code=context.lease.tenant,
                                              meter_usage=False, allow_retry=False, _transport=self._transport))
             except ModelCallFailure as error:
@@ -170,12 +207,12 @@ class RuntimeChatClient:
                 usage = self._usage(data.get('usage'))
             except (ValueError, TypeError, KeyError, UnicodeError):
                 raise PermanentFailure('MODEL_OUTPUT_INVALID') from None
-            value = dict(schema_version='chat-result-v1', content=content, usage=usage, profile_ref=self.profile.profile_ref,
-                         profile_hash=self.profile.definition_hash(), prompt_version=self.profile.prompt_version, request_hash=digest)
-            self._result(value, digest)
+            value = dict(schema_version='chat-result-v1', content=content, usage=usage, profile_ref=profile.profile_ref,
+                         profile_hash=profile.definition_hash(), prompt_version=profile.prompt_version, request_hash=digest)
+            self._result(value, digest, profile)
             return value
         value = context.payload_step(key, 'MODEL', 'NONE', intent, 'model-output-v1', execute)
-        res = self._result(value, digest)
+        res = self._result(value, digest, profile)
         accounted = getattr(context, '_accounted_model_keys', None)
         if accounted is None or key not in accounted:
             if accounted is not None:

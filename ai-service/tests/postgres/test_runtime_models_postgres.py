@@ -128,6 +128,67 @@ def test_permanent_provider_denial_is_not_retried(store):
     assert calls == [1] and result['retry_count'] == 0 and payload_count() == 0
 
 
+@pytest.mark.parametrize('budget', [1, 2])
+def test_explicit_fallback_reserves_its_own_step_with_the_original_budget(store, budget):
+    source = request()
+    row = store.enqueue(source, Limits(max_model_calls=budget))
+    primary = profile(provider='qwen', profile_ref='primary', base_url='http://primary.test/v1')
+    fallback = profile(provider='deepseek', profile_ref='fallback', base_url='http://fallback.test/v1')
+    calls = []
+
+    def server(request):
+        calls.append(request.url.host)
+        return response(b'private upstream', status=503) if len(calls) == 1 else response(answer())
+
+    api = RuntimeChatClient(primary, fallback_profile=fallback, transport=httpx.MockTransport(server))
+
+    def handler(ctx):
+        result = api.complete(ctx, 'plan-1', MESSAGES)
+        assert result.profile_ref == 'fallback'
+        return {'outcome': 'done'}
+
+    result = worker(store, handler).run_once(source.tenant)
+    steps = store.steps(source.tenant, row['run_id'])
+    assert [step['intent_ref']['model'] for step in steps] == ['primary', 'fallback'][:budget]
+    assert [step['state'] for step in steps] == ['UNKNOWN', 'SUCCEEDED'][:budget]
+    assert calls == ['primary.test', 'fallback.test'][:budget] and result['model_calls'] == budget
+    if budget == 1:
+        assert (result['state'], result['error_code'], payload_count()) == ('FAILED', 'BUDGET_EXHAUSTED', 0)
+    else:
+        assert (result['state'], result['error_code'], payload_count()) == ('SUCCEEDED', None, 1)
+
+
+def test_resumed_worker_reuses_completed_fallback_before_retrying_primary(store):
+    source = request()
+    store.enqueue(source, Limits(max_model_calls=2))
+    primary = profile(provider='qwen', profile_ref='primary', base_url='http://primary.test/v1')
+    fallback = profile(provider='deepseek', profile_ref='fallback', base_url='http://fallback.test/v1')
+    calls = []
+
+    def server(request):
+        calls.append(request.url.host)
+        return response(b'private upstream', status=429) if len(calls) == 1 else response(answer())
+
+    api = RuntimeChatClient(primary, fallback_profile=fallback, transport=httpx.MockTransport(server))
+
+    def first(ctx):
+        assert api.complete(ctx, 'plan-1', MESSAGES).profile_ref == 'fallback'
+        raise TransientFailure('AFTER_FALLBACK', delay_seconds=0)
+
+    assert worker(store, first).run_once(source.tenant)['state'] == 'RETRY_WAIT'
+    replacement = RuntimeChatClient(primary, fallback_profile=fallback,
+                                    transport=httpx.MockTransport(lambda _: pytest.fail('unexpected HTTP on resume')))
+
+    def resumed(ctx):
+        result = replacement.complete(ctx, 'plan-1', MESSAGES)
+        assert (result.profile_ref, result.input_tokens) == ('fallback', 13)
+        return {'outcome': 'done'}
+
+    result = worker(store, resumed, 'replacement-worker').run_once(source.tenant)
+    assert (result['state'], result['attempt'], result['model_calls']) == ('SUCCEEDED', 2, 2)
+    assert calls == ['primary.test', 'fallback.test'] and payload_count() == 1
+
+
 def test_model_diagnostics_use_the_persisted_trace_during_retry_and_worker_reuse(store, caplog):
     caplog.set_level('INFO', logger='ai.core.llm_chat')
     store.enqueue(replace(request(), trace_id='persisted-first'))

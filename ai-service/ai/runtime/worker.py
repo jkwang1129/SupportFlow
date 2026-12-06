@@ -92,6 +92,11 @@ class ExecutionContext:
                     if step['step_key'].startswith(prefix)]
         return prefix, previous
 
+    def step_completed(self, key):
+        self.check_active()
+        _, previous = self._step_history(key)
+        return any(step['state'] == 'SUCCEEDED' for step in previous)
+
     def _value(self, result, step_no, schema):
         if schema is None:
             return result

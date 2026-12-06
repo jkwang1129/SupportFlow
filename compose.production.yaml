@@ -339,6 +339,7 @@ services:
     profiles: [runtime]
     environment:
       <<: [*ai-environment, *model-environment]
+      SUPPORTFLOW_AI_RUNTIME_FALLBACK_PROVIDER: ${SUPPORTFLOW_RUNTIME_WORKER_FALLBACK_PROVIDER:-}
     command:
       - python
       - -m
