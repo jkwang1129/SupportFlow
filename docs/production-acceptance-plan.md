@@ -104,9 +104,9 @@
 
 - 复用现有 Gateway 拦截、HMAC 和 RLS。用真实 Gateway、两个接收端副本及受限数据库角色核对内部接口权限、签名和请求完整性。签名 nonce 及认证状态使用写 WAL 的 PostgreSQL 表，限定访问权限和清理期限。演练切换后继续满足防重放和租户隔离约束。[PostgreSQL 17 表持久性](https://www.postgresql.org/docs/17/sql-createtable.html)
 - **JWT 与 HMAC 双密钥轮换。** JWT 覆盖 Gateway、六个 Java 服务以及坐席和访客 Token。使用 `SUPPORTFLOW_JWT_SECRET`、`SUPPORTFLOW_JWT_SECONDARY_SECRET` 执行验签方先行、签发方切换、旧密钥撤销。按实际 Token 有效期和时钟偏差设置宽限期。HMAC 按调用方和签验协议逐组演练。复用已有本地双密钥和撤旧证据，在预生产补验在途请求、现有 WebSocket 连接及断线重连，并记录轮换时间线和验签命中计数。
-- **登录状态。** `CaptchaStore`、`LoginGuard` 已通过本地双副本验证，在同拓扑预生产复验。将 `PasswordResetStore`、`RegisterCodeStore`、`TwoFactorStore` 的验证码、冷却和尝试计数接入 PostgreSQL，验证异节点消费、并发只消费一次、过期及次数上限。
+- **登录状态。** `CaptchaStore`、`LoginGuard`、`PasswordResetStore`、`RegisterCodeStore` 和 `TwoFactorStore` 已接入 PostgreSQL。复用本地双副本的异节点消费、并发单次消费、共享冷却和锁定证据。预生产复验这些路径，并核对过期、次数上限及切换后保留的状态。[本地验收报告](production-hardening-final-report.md)
 - **Snowflake。** 在 PostgreSQL 原子分配并续租 Worker ID。每次发号检查安全租期和持久化时间上界。编号回收后新实例从旧持有者已保留的时间窗口之后发号。验收覆盖重复配置、失租、进程挂起后恢复、主备切换、编号复用和回拨。
-- **定时任务。** 逐项登记基线的 12 个 `@Scheduled` 及新增的访客心跳。本机连接清理和 Gateway 本机计数由各实例运行。队列用 `FOR UPDATE SKIP LOCKED` 领取。关闭离线会话前按租户和会话确认全节点无有效连接，并由业务写入侧在同一协调边界复核。全局互斥使用有明确作用域的 Advisory Lock，同周期最多一次另用持久化周期或业务幂等键。逐项验证 SLA、质检、邮件、用量、对账、标签和指标聚合的接管和副作用幂等。[PostgreSQL 17 队列行锁](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE)
+- **定时任务。** 逐项登记基线的 12 个 `@Scheduled`，以及新增的连接租约续期和坐席在线列表刷新，当前共 14 个。本机连接清理和 Gateway 本机计数由各实例运行。队列用 `FOR UPDATE SKIP LOCKED` 领取。关闭离线会话前按租户和会话确认全节点无有效连接，并由业务写入侧在同一协调边界复核。全局互斥使用有明确作用域的 Advisory Lock，同周期最多一次另用持久化周期或业务幂等键。逐项验证 SLA、质检、邮件、用量、对账、标签和指标聚合的接管和副作用幂等。[PostgreSQL 17 队列行锁](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE)
 - **WebSocket。** 在业务事务中保存可恢复的通知事件引用，`LISTEN/NOTIFY` 唤醒各节点。通知投递前核对租户与可见性，按事件标识去重、按会话序号补齐。双节点验证同号会话、不同主体、内部备注、节点掉线和 `SYNC` 恢复。在线状态按节点连接设置过期时间。日志和实际导出的 Trace 用合成敏感值做脱敏验证。[PostgreSQL 17 通知语义](https://www.postgresql.org/docs/17/sql-notify.html)
 
 **退出条件**是原清单的六项安全验收、多实例认证、ID 分配和任务协调都有实测证据，并覆盖数据库切换和节点重启。
@@ -158,7 +158,7 @@
 
 - **发布回滚。** CI 归档同一候选版本的全部镜像摘要。预生产先开试点租户，再扩大范围。演练停止接收新版任务、排空或妥善挂起已接任务，用已验证的 `N-1` 镜像在升级后的库上恢复核心业务。用真实读写及回执验证回滚。
 - **主备写入和隔离。** 两节点部署到独立故障域。应用统一使用 `SUPPORTFLOW_PG_WRITE_HOSTS` 配置固定的双主机候选地址，Java 使用 JDBC `targetServerType=primary`，Python 使用 `target_session_attrs=read-write`。演练通过独立虚拟机或宿主机管理面停止旧主并阻止自动启动，确认现有和新建应用连接都无法向旧主写入，再提升备用节点。无法确认隔离时暂停提升。故障注入覆盖主备网络分区、旧主恢复以及新旧连接重建。验收同一时刻只有一个可写节点、应用恢复读写、回执连续，并确认旧节点以备用库身份重新加入。[PostgreSQL 17 故障切换](https://www.postgresql.org/docs/17/warm-standby-failover.html) · [pgJDBC 多主机配置](https://jdbc.postgresql.org/documentation/use/) · [libpq 连接选项](https://www.postgresql.org/docs/17/libpq-connect.html)
-- **复制与降级。** 同拓扑预生产沿用同步 `remote_apply`。备库失联时限定写入等待时间并告警。需恢复单节点写入时，由演练负责人登记影响、时间和保障口径。演练覆盖备库失联、复制滞后、隔离失败和复归。
+- **复制与降级。** 同拓扑预生产沿用同步 `remote_apply`。演练前记录应用请求与数据库写入的等待上限及告警阈值。备库失联时注入一笔有业务幂等键的写入，分别核对客户端确认、数据库实际提交和恢复后的业务回执。客户端超时且写入结果不明时，持原幂等键查询或重试，验收业务写入与回执最多各一份。分别统计已确认写入和待核销写入。需恢复单节点写入时，由演练负责人登记起止时间、RPO 保障变化和重新启用同步的条件。演练覆盖备库失联、复制滞后、隔离失败和复归。
 - **PITR 和对象恢复。** 执行基础备份和 WAL 时间点恢复。每个恢复点登记 PostgreSQL 时间线、LSN 和 RustFS 可恢复对象版本或不可覆写对象键、大小与校验值。恢复后用活跃引用核对对象清单、知识索引和回执。合成规模继续用于本地回归。正式演练按实际规模持续写入，从故障到核心探针可用计量 RTO，以共同恢复水位和已确认写入计算 RPO。目标为 **RTO ≤ 30 分钟、RPO ≤ 5 分钟**。[PostgreSQL 17 时间点恢复](https://www.postgresql.org/docs/17/continuous-archiving.html)
 - **告警投递。** 用 Prometheus 和 Alertmanager 验证触发、实际送达和恢复，由指定接收人确认。覆盖数据库复制滞后、模型故障、未知副作用和 Trace 导出异常。保存告警状态、接收时间和恢复记录。
 - **支付宝沙箱。** 验证测试下单、扫码、服务端回调验签、商户与金额核对、订单幂等、套餐生效和对账。
