@@ -49,9 +49,11 @@ Ops 告警通知使用 `customer_db_021` 和 `ops_db_004`。迁移后先部署�
 ## 3. Feature Flag 渐进放量建议
 
 1. 初始阶段保持所有 `SUPPORTFLOW_BOT_RUNTIME_*` 与 `SUPPORTFLOW_AI_*_ENABLED` 为默认 `false`，验证基础多租户认证、WebSocket、RAG 与计费通路。
-2. 用 `runtime` Profile 启动指定租户的 Worker。为同一试点租户填写 `SUPPORTFLOW_RUNTIME_WORKER_TENANT`、`SUPPORTFLOW_BOT_DURABLE_REPLY_TENANTS`、`SUPPORTFLOW_BOT_RUNTIME_DISPATCH_TENANT` 与 `SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_TENANTS`。开启 AI Runtime API 和统一 Host，以及客服侧 Durable Reply、Source、Result 和 Dispatch。
+2. 用 `runtime` Profile 启动指定租户的 Worker。为同一试点租户填写 `SUPPORTFLOW_RUNTIME_WORKER_TENANT`、`SUPPORTFLOW_BOT_DURABLE_REPLY_TENANTS`、`SUPPORTFLOW_BOT_RUNTIME_DISPATCH_TENANT` 与 `SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_TENANTS`。开启 AI Runtime API 和统一 Host，以及客服侧 Durable Reply、Source、Result 和 Dispatch。多工具链路同时要求客服侧 `SUPPORTFLOW_BOT_RUNTIME_READ_TOOLS_ENABLED=true`，读取接口仍使用原有的服务签名与 Run 绑定。
 3. 观察 `agent_event_outbox` `HELD` 积压及 `/api/internal/metrics/prometheus` 指标稳定后再扩大租户范围。
 4. 在启用工单审批的租户上同时运行 `approval` Profile。Worker 探针检查最近一次轮询心跳。业务验收另查已提交结果回执和 Run 终态。
+
+新版 Host 试点新增 Run 的准入上限为 48 个总步骤、11 次模型尝试和 28 个工具步骤。工具步骤涵盖结果读取、报告前的重新授权及写回，模型尝试包括向量调用。Run 保留首次准入的预算和截止时间，灰度切换和旧版准入端收到重复投递时复用原 Run。发布前用 `test-production-compose-smoke.py --agent-loop` 验证真实业务读取、模型决策和访客回复。
 
 ## 4. 安全回滚规程
 
