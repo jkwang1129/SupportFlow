@@ -7,17 +7,12 @@ import asyncio
 from dataclasses import dataclass, field, replace
 import json
 
-from ..core.chat_transport import ModelCallFailure, _configuration
+from ..core.chat_transport import ModelCallFailure, _configuration, can_fall_back
 from ..core.llm_chat import call_chat
 from .model_usage import checkpoint_usage
 from .payloads import encode
 from .types import tenant_code, identifier, fingerprint
 from .worker import PermanentFailure, TransientFailure
-
-
-FALLBACK_FAILURES = frozenset({
-    'MODEL_RATE_LIMITED', 'MODEL_UNAVAILABLE', 'MODEL_TIMEOUT', 'MODEL_NETWORK_ERROR', 'MODEL_CIRCUIT_OPEN',
-})
 
 
 class _FallbackEligible(TransientFailure):
@@ -191,8 +186,7 @@ class RuntimeChatClient:
                                              scene='Agent Runtime', tenant_code=context.lease.tenant,
                                              meter_usage=False, allow_retry=False, _transport=self._transport))
             except ModelCallFailure as error:
-                if (self.fallback_profile is not None and error.retryable and error.code in FALLBACK_FAILURES
-                        and (error.attempted or error.code == 'MODEL_CIRCUIT_OPEN')):
+                if self.fallback_profile is not None and can_fall_back(error):
                     raise _FallbackEligible(error.code) from None
                 failure = TransientFailure if error.retryable else PermanentFailure
                 raise failure(error.code) from None

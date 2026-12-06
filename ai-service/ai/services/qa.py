@@ -130,15 +130,17 @@ async def evaluate(
     }
     payload["response_format"] = {"type": "json_object"}
     try:
-        data = await call_chat(chosen, payload, settings.llm_timeout, scene="AI质检", tenant_code=tenant_code)
+        data = await call_chat(chosen, payload, settings.llm_timeout, scene="AI质检", tenant_code=tenant_code,
+                               fallback_scene="qa")
+        route = data.get("supportflow_route") or chosen
         content = data["choices"][0]["message"]["content"]
         result = _parse_llm_json(content)
-        result["source"] = f"llm-{chosen['provider']}"
+        result["source"] = f"llm-{route['provider']}"
         usage = data.get("usage") or {}
         logger.info(
             "AI 质检调用成功 trace=%s tenant=%s session=%s provider=%s model=%s latencyMs=%d "
             "promptTokens=%s completionTokens=%s totalTokens=%s score=%s risk=%s hitRules=%d source=%s",
-            get_trace_id() or "-", tenant_code, session_name, chosen["provider"], chosen["model"],
+            get_trace_id() or "-", tenant_code, session_name, route["provider"], route["model"],
             int((time.perf_counter() - started) * 1000),
             usage.get("prompt_tokens", "-"), usage.get("completion_tokens", "-"),
             usage.get("total_tokens", "-"), result["aiScore"], result["riskLevel"],

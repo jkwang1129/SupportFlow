@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -46,6 +47,7 @@ class Settings(BaseSettings):
     llm_default_provider: str = "mock"
     llm_default_model: str = ""
     llm_timeout: int = 30
+    llm_fallback_providers: dict[str, dict[Literal["rag", "brain", "qa"], Literal["qwen", "deepseek"]]] | None = None
 
     # 千问（DashScope OpenAI 兼容接口）
     qwen_api_key: str = ""

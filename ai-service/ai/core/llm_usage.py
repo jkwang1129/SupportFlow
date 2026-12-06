@@ -1,9 +1,8 @@
 """AI 调用计量：每次真实调模型落一条 ``ai_usage_record``。
 
-为什么埋在这一层（而不是各个业务里）：全平台的模型调用都走
-``core.llm_chat.call_chat`` 与 ``core.llm_vision.vision_chat`` 两个入口，
-在这两处各记一次，质检 / 问答 / 客服大脑 / 视觉识别一个都漏不掉；
-写在业务里迟早出现"新加的场景忘了记"。
+问答、质检和客服大脑通过 ``core.llm_chat.call_chat`` 按实际发送的请求记录用量。
+视觉识别由 ``core.llm_vision.call_vision`` 记录。
+持久化 Runtime 使用与模型步骤原子提交的 ``agent_model_usage`` 回执。
 
 三条硬约定：
   1. **绝不打扰主流程**：写计量失败只告警，模型调用该返回什么还返回什么；

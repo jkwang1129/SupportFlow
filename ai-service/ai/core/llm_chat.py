@@ -14,7 +14,7 @@ from .llm_gateway import gateway
 from .llm_usage import record_chat_usage
 from .tenant import get_tenant_code
 from .trace import get_trace_id
-from .chat_transport import ModelCallFailure
+from .chat_transport import ModelCallFailure, can_fall_back
 
 logger = logging.getLogger(__name__)
 
@@ -54,36 +54,76 @@ def _model_name(settings, provider: str, model: str) -> str:
 
 async def call_chat(chosen: dict[str, str], payload: dict[str, Any], timeout: int,
                     *, scene: str = "对话", tenant_code: str | None = None,
-                    meter_usage: bool = True, allow_retry: bool = False, _transport=None) -> dict[str, Any]:
+                    meter_usage: bool = True, allow_retry: bool = False, fallback_scene: str | None = None,
+                    _transport=None) -> dict[str, Any]:
     """Bounded chat invocation routed via ModelGateway; optional legacy metering is best-effort.
 
     Runtime opts out of legacy usage metering (`meter_usage=False`) and local retries
     (`allow_retry=False`) so durable checkpoint/budget governance remains authoritative.
     """
+    resolved_tenant = tenant_code or (get_tenant_code() if meter_usage else None) or None
+    fallback = _fallback_route(resolved_tenant, fallback_scene, chosen) if meter_usage and fallback_scene else None
+    if fallback is None or type(timeout) not in (int, float) or not .1 <= timeout <= 300:
+        data = await _call_chat_route(chosen, payload, timeout, scene, resolved_tenant, meter_usage,
+                                      allow_retry, _transport)
+    else:
+        # The configured pair shares the original timeout and at most two
+        # dispatches. The first half leaves time for recovery from a timeout.
+        deadline = time.monotonic() + timeout
+        try:
+            data = await _call_chat_route(chosen, payload, timeout / 2, scene, resolved_tenant,
+                                          meter_usage, False, _transport)
+        except ModelCallFailure as failure:
+            remaining = deadline - time.monotonic()
+            if not can_fall_back(failure) or remaining < .05:
+                raise
+            chosen = fallback
+            data = await _call_chat_route(chosen, {**payload, "model": chosen["model"]}, remaining,
+                                          scene, resolved_tenant, meter_usage, False, _transport)
+    if fallback_scene:
+        return {**data, "supportflow_route": {key: chosen[key] for key in ("provider", "model")}}
+    return data
+
+
+async def _call_chat_route(chosen, payload, timeout, scene, tenant, meter_usage, allow_retry, transport):
     trace = get_trace_id() or "-"
     started = time.perf_counter()
-    resolved_tenant = tenant_code or (get_tenant_code() if meter_usage else None) or None
+
+    def record_attempt(data, latency_ms):
+        _meter(tenant_code=tenant, chosen=chosen, scene=scene, latency_ms=int(latency_ms),
+               data=data, success=data is not None)
+
     try:
         data = await gateway.call_chat(
             chosen,
             payload,
             timeout,
-            tenant_code=resolved_tenant,
+            tenant_code=tenant,
             allow_retry=allow_retry,
-            transport=_transport,
+            transport=transport,
+            on_attempt=record_attempt if meter_usage else None,
         )
     except ModelCallFailure as failure:
         logger.warning("模型调用失败 trace=%s code=%s status=%s", trace, failure.code, failure.status_code or "-")
-        if meter_usage and failure.attempted:
-            _meter(tenant_code=tenant_code, chosen=chosen, scene=scene,
-                   latency_ms=int((time.perf_counter() - started) * 1000), success=False)
         raise
     latency_ms = int((time.perf_counter() - started) * 1000)
-    if meter_usage:
-        _meter(tenant_code=tenant_code or get_tenant_code() or None,
-               chosen=chosen, scene=scene, latency_ms=latency_ms, data=data)
     logger.info("模型调用完成 trace=%s latencyMs=%d", trace, latency_ms)
     return data
+
+
+def _fallback_route(tenant, purpose, primary):
+    if not tenant or not _TENANT.fullmatch(tenant) or tenant.upper() == "PLATFORM":
+        return None
+    settings = get_settings()
+    authorized = getattr(settings, "llm_fallback_providers", None) or {}
+    provider = authorized.get(tenant, {}).get(purpose)
+    if provider not in ("qwen", "deepseek") or provider == primary.get("provider"):
+        return None
+    key = getattr(settings, provider + "_api_key")
+    if not key.strip():
+        return None
+    return provider_conf(provider, key, getattr(settings, provider + "_base_url"),
+                         getattr(settings, provider + "_model"))
 
 
 def _meter(**values):

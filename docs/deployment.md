@@ -57,6 +57,8 @@ Ops 告警通知使用 `customer_db_021` 和 `ops_db_004`。迁移后先部署�
 
 规划器的备用供应商可通过 `SUPPORTFLOW_RUNTIME_WORKER_FALLBACK_PROVIDER` 为指定租户的 Worker 单独启用，默认为空。启用前确认该租户允许两家供应商处理对应数据，并分别配置模型、凭据和适用的价格条目。只有暂时性上游失败或主路熔断才触发备用调用。两路共用原 Run 的模型步数、Token 和成本预算。改变供应商或模型前停止该租户的新任务入队并排空在途规划任务，或保留原配置继续处理已绑定 Run。
 
+AI API 的文本备用路由按租户和业务场景配置。将 `SUPPORTFLOW_AI_LLM_FALLBACK_PROVIDERS` 设为 JSON，例如 `{"TENANT_A":{"rag":"deepseek","qa":"deepseek"}}`。只有明确登记的场景才可发送到该备用供应商，可选场景为 `rag`、`qa` 和 `brain`。主路仍由租户模型配置决定。启用备用时，在同一调用时限内最多发送两次，且每次实际发送都记录独立用量。鉴权错误和租户限流不会触发备用。配置缺省为 `null`。
+
 审批试点在同一租户启用 AI 的提案、工单执行和审批查询，以及客服侧的审批、建单和通知配置。生产 Compose 的 `runtime` Profile 负责提交提案，`approval` Profile 只消费已批准的任务。使用 `test-production-compose-smoke.py --agent-loop --hitl` 复验主管权限、普通 Worker 停止后的恢复、单次建单和访客通知。
 
 ## 4. 安全回滚规程

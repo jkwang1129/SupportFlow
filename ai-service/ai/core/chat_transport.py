@@ -68,6 +68,14 @@ class ModelCallFailure(RuntimeError):
         super().__init__(code)
 
 
+def can_fall_back(failure: ModelCallFailure) -> bool:
+    return failure.retryable and (
+        failure.code == 'MODEL_CIRCUIT_OPEN' or failure.attempted and failure.code in {
+            'MODEL_RATE_LIMITED', 'MODEL_UNAVAILABLE', 'MODEL_TIMEOUT', 'MODEL_NETWORK_ERROR',
+        }
+    )
+
+
 def _configuration(chosen, timeout):
     try:
         if type(chosen) is not dict or type(timeout) not in (int, float) or not .05 <= timeout <= 300:

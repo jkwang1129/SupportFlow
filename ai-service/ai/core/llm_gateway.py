@@ -369,6 +369,7 @@ class ModelGateway:
         allow_retry: bool = False,
         circuit_breaker: CircuitBreaker | None = None,
         sender_kwargs: Mapping[str, Any] | None = None,
+        on_attempt: Callable[[dict[str, Any] | None, float], None] | None = None,
     ) -> dict[str, Any]:
         if type(timeout) not in (int, float) or not .05 <= timeout <= 300:
             raise ModelCallFailure("MODEL_CONFIGURATION_INVALID", attempted=False)
@@ -408,6 +409,8 @@ class ModelGateway:
                         latency_ms=latency_ms,
                     )
                     permit.settle(tt if tt > 0 else est_tokens)
+                    if on_attempt is not None:
+                        on_attempt(data, latency_ms)
                     return data
             except CircuitBreakerOpenError as exc:
                 permit.release()
@@ -415,7 +418,10 @@ class ModelGateway:
                 raise ModelCallFailure(exc.code, retryable=True, status_code=503, attempted=False) from None
             except ModelCallFailure as exc:
                 permit.release()
-                self._record_metric(provider_key, succeeded=False, latency_ms=round((time.perf_counter() - started) * 1000, 3))
+                latency_ms = round((time.perf_counter() - started) * 1000, 3)
+                self._record_metric(provider_key, succeeded=False, latency_ms=latency_ms)
+                if on_attempt is not None and exc.attempted:
+                    on_attempt(None, latency_ms)
                 breaker_open = breaker is not None and breaker.state.value == "OPEN"
                 if exc.retryable and exc.attempted and not breaker_open and attempt + 1 < max_attempts:
                     delay = self._retry_delay(attempt, backoff_base)
@@ -436,6 +442,7 @@ class ModelGateway:
         allow_retry: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
         circuit_breaker: CircuitBreaker | None = None,
+        on_attempt: Callable[[dict[str, Any] | None, float], None] | None = None,
     ) -> dict[str, Any]:
         """Dispatch a chat completion request through ModelGateway governance, circuit breaker, and retry."""
         return await self._dispatch_transport(
@@ -447,6 +454,7 @@ class ModelGateway:
             allow_retry=allow_retry,
             circuit_breaker=circuit_breaker,
             sender_kwargs={"transport": transport if transport is not None else self._transport},
+            on_attempt=on_attempt,
         )
 
     async def call_vision(
