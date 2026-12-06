@@ -137,7 +137,7 @@ jobs:
         run: >-
           python scripts/verify/test-production-compose-smoke.py
           --monitoring --coordination --billing-schedule --customer-schedule --realtime-feed --ops-schedule --agent-routing --session-state
-          --knowledge-release --agent-loop --hitl --worker-recovery --side-effect-recovery --model-failure
+          --knowledge-release --agent-loop --hitl --worker-recovery --side-effect-recovery --model-failure --api-model-failure
           --output .local/verification/production-compose-smoke.json
       - name: Verify PostgreSQL failover and acknowledged writes
         run: python scripts/verify/test-postgres-ha-failover.py --output .local/verification/production-compose-postgres-ha.json
