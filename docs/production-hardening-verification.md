@@ -1,11 +1,11 @@
 # SupportFlow 生产级改造验证台账（Verification Ledger）
 
-2026 年 12 月 5 日本地复验覆盖生产 Compose、真实 PostgreSQL、独立告警投递与离线评测。原始 JSON 与日志保存在 `.local/verification/`，项目级验收状态见 [生产验收记录](production-hardening-final-report.md)。
+截至 2026 年 12 月 6 日，本地复验覆盖生产 Compose、真实 PostgreSQL、独立告警投递与离线评测。原始 JSON 与日志保存在 `.local/verification/`，项目级验收状态见 [生产验收记录](production-hardening-final-report.md)。
 
 | 门禁 | 命令 | 实测与原始报告 |
 | --- | --- | --- |
 | Java 双副本登录状态 | `python scripts/verify/test-production-compose-smoke.py --coordination` | 两副本跨节点签发、消费和冷却，二次验证码并发时仅一次成功。见 `acceptance-otp-coordination.json`。 |
-| 前版回滚 SQL 与当前 Schema | `python scripts/verify/test-migration-rollback-compat.py`、`python scripts/verify/test-schema-drift.py` | 验证 `ai_db_020`、`customer_db_020`、`ops_db_003`、`user_db_003` 的升级和前版 SQL。六库共 118 张表，拒绝 16 类 SQL 漂移与 3 类元数据漂移。 |
+| 前版回滚 SQL 与当前 Schema | `python scripts/verify/test-migration-rollback-compat.py`、`python scripts/verify/test-schema-drift.py` | 验证 `ai_db_020`、`customer_db_021`、`ops_db_004`、`user_db_003` 的升级和前版 SQL。旧版的待通知、静默、已确认、平台和预算事件按规则迁移。六库共 118 张表，拒绝 16 类 SQL 漂移与 3 类元数据漂移。 |
 | PostgreSQL WAL 归档与 RustFS 共同恢复点 | `python scripts/verify/test-postgres-pitr.py --scale 1` | 提升到时间线 2，恢复预定 LSN。已确认的恢复点前两条记录均保留，恢复点后记录排除。六库、4 条活跃对象引用、205 个对象及 HNSW 检索校验通过，存储层耗时 16.328 秒。见 `acceptance-postgres-pitr-scale.json`。 |
 | Runtime Java/Python 工单与结果交付 | `python scripts/verify/test-agent-runtime.py --with-java-delivery` | 493 项 PG 用例通过。5 条真实进程审批、3 条旧版工单 API、10 条旧版副作用工具、10 条跨服务轨迹，以及回复丢确认后核销通过。见 `acceptance-ticket-gate-rerun.log`。 |
 | PostgreSQL 主备切换与复归 | `python scripts/verify/test-postgres-ha-failover.py --jdbc-jar <本地驱动>` | JDBC 和 psycopg 找到新主，40 条确认写入全部保留。2.875 秒恢复首次写入，15.578 秒完成备库重建、只读校验与重新同步。见 `acceptance-postgres-ha-rejoin.json`。 |
@@ -19,6 +19,7 @@
 | 当前确定性业务契约和 Golden | `python scripts/verify/test-acceptance-scenarios.py`、`python scripts/benchmarks/golden_eval_runner.py` | `5cb2ac9` 的确定性契约 10/10、其中 5 条双模式。Golden 冻结集 189/200，工具替身执行 45 次成功。见 `acceptance-current-deterministic-scenarios.json`、`acceptance-current-golden-offline.json`。 |
 | 认证日志脱敏 | `mvn -B -f backend/pom.xml -pl supportflow-user-service,supportflow-customer-service -am test` | 未知账号走真实重置服务方法，捕获的应用日志中没有原始账号。Java 回归、隐私专项及安全卫生检查通过。 |
 | 内部租户通知回执 | `mvn -B -f backend/pom.xml -pl supportflow-customer-service,supportflow-ops-service -am test`、`python scripts/verify/test-customer-rls.py --with-ai` | 两模块通过。新增 4 项覆盖客服拒绝写入、广播计数、Ops 收到应用错误或无回执时保留失败状态，以及正常回执。真库回归 Java 191 项、Python 37 项通过。见 `acceptance-notification-receipts-maven.log` 和 `acceptance-notification-receipts-rls.log`。 |
+| Ops 告警定时评估与重试 | `python scripts/verify/test-production-compose-smoke.py --ops-schedule --customer-schedule` | 两个 Ops 副本的定时和手动入口均受同一锁约束。真实 AI 用量查询触发 4 条事件，静默规则的 2 条事件未入通知队列。另 2 条已写入客服库的回执被丢弃，强制终止发送副本后由存活副本确认，客服库仅有 2 条通知。同期客服 SLA 接管通过。Java Reactor、签名范围与摘要检查、Java 191 项真库和 Python 37 项真库回归通过。见 `acceptance-ops-schedule-final.json`、`acceptance-ops-schedule-java-reactor.log`、`acceptance-ops-schedule-rls-final.log`。容器复验在本地缓存的生产运行层中更新两服务 JAR，Docker Hub 拉取基础镜像超时。 |
 | 本地组合门禁 | `python scripts/verify/test-production-compose-smoke.py --monitoring --coordination --billing-schedule --customer-schedule --realtime-feed` | `61fc693` 对应生产 Compose 镜像一次全量通过。覆盖新旧回复、转人工、跨副本消息和访客在线状态、跨副本登录、出账与 SLA 接管、Alertmanager 本地触发和恢复。见 `acceptance-cluster-combined.json`。 |
 | 最新本地回归 | Maven Reactor、Python `tests/unit`、前端 `test:browser` | Java 九个模块构建通过。Python 1,357 项通过、6 项跳过。浏览器 26 项通过。 |
 | 最新合成容量 PITR 复验 | `python scripts/verify/test-postgres-pitr.py --scale 1` | 六库升级后的共同恢复点验证通过，存储层 19.562 秒，恢复点前两条确认记录均保留。见 `acceptance-current-pitr-scale.json`。 |
