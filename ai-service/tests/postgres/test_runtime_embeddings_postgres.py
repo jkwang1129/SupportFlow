@@ -8,6 +8,8 @@ import httpx
 import psycopg
 import pytest
 
+from ai.core.llm_gateway import gateway
+from ai.core.model_governance import ModelGovernance
 from ai.runtime.embeddings import RuntimeEmbeddingClient
 from ai.runtime.models import RuntimeChatClient
 from ai.runtime.payloads import encode
@@ -43,6 +45,33 @@ def next_ready(runner, tenant='TENANT_A'):
             return value
         time.sleep(.05)
     raise AssertionError('Retry did not become ready naturally')
+
+
+def test_embedding_and_chat_share_gateway_rpm_without_falling_back_on_tenant_limits(store, monkeypatch):
+    with admin() as db:
+        db.execute("""
+            INSERT INTO agent_model_quota(tenant_code,max_active_steps,rpm_limit,tpm_limit)
+            VALUES ('TENANT_A', 4, 1, 10000)
+            """)
+    monkeypatch.setattr(gateway, 'governance', ModelGovernance(pg_connect=store.connector))
+    row = store.enqueue(request(), Limits(max_model_calls=3))
+    calls = []
+    embedding = client(lambda _: calls.append('embedding') or response(answer()))
+    chat = RuntimeChatClient(
+        chat_profile(provider='qwen'), fallback_profile=chat_profile(provider='deepseek', profile_ref='fallback'),
+        transport=httpx.MockTransport(lambda _: pytest.fail('tenant RPM must reject chat before either provider')))
+
+    def handler(ctx):
+        embedding.embed(ctx, 'query-1', TEXT)
+        chat.complete(ctx, 'plan-1', MESSAGES)
+        return {'outcome': 'done'}
+
+    result = worker(store, handler).run_once('TENANT_A')
+    assert (result['state'], result['error_code'], result['model_calls']) == ('RETRY_WAIT', 'MODEL_RATE_LIMITED', 2)
+    steps = store.steps('TENANT_A', row['run_id'])
+    assert [(step['intent_ref']['operation'], step['state']) for step in steps] == [
+        ('model.embedding', 'SUCCEEDED'), ('model.chat', 'UNKNOWN')]
+    assert calls == ['embedding']
 
 
 def test_success_and_cache_have_one_model_one_http_and_atomic_private_vector_usage(store):

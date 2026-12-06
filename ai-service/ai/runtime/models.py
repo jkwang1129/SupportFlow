@@ -20,6 +20,10 @@ FALLBACK_FAILURES = frozenset({
 })
 
 
+class _FallbackEligible(TransientFailure):
+    """A provider failure eligible for the configured second route."""
+
+
 @dataclass(frozen=True)
 class ChatProfile:
     tenant: str
@@ -166,9 +170,8 @@ class RuntimeChatClient:
         if not context.step_completed(fallback_key):
             try:
                 return self._complete(context, key, messages, self.profile)
-            except TransientFailure as failure:
-                if failure.code not in FALLBACK_FAILURES:
-                    raise
+            except _FallbackEligible:
+                pass
         return self._complete(context, fallback_key, messages, fallback)
 
     def _complete(self, context, key, messages, profile):
@@ -188,6 +191,9 @@ class RuntimeChatClient:
                                              scene='Agent Runtime', tenant_code=context.lease.tenant,
                                              meter_usage=False, allow_retry=False, _transport=self._transport))
             except ModelCallFailure as error:
+                if (self.fallback_profile is not None and error.retryable and error.code in FALLBACK_FAILURES
+                        and (error.attempted or error.code == 'MODEL_CIRCUIT_OPEN')):
+                    raise _FallbackEligible(error.code) from None
                 failure = TransientFailure if error.retryable else PermanentFailure
                 raise failure(error.code) from None
             try:

@@ -212,8 +212,11 @@ def test_per_attempt_host_deadline_only_reduces_network_time_and_not_profile_has
     from ai.runtime import embeddings
     seen = []
     monkeypatch.setattr(embeddings, 'monotonic', lambda: 10.0)
-    async def send(chosen, payload, timeout, **kwargs): seen.append(timeout); return answer()
-    monkeypatch.setattr(embeddings, '_send_embedding_json', send)
+    async def send(chosen, payload, timeout, *, tenant_code, allow_retry, transport):
+        assert tenant_code == 'TENANT_A' and allow_retry is False
+        seen.append(timeout)
+        return answer()
+    monkeypatch.setattr(embeddings.gateway, 'call_embedding', send)
     api = client(lambda _: pytest.fail('patched sender not used'))
     before = api.profile.definition_hash()
     api.embed(source_context(), 'query-1', TEXT, expires_at=10.0 + remaining)

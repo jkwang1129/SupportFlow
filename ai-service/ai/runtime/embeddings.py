@@ -4,7 +4,8 @@ from dataclasses import dataclass, field
 import math
 from time import monotonic
 
-from ..core.chat_transport import ModelCallFailure, _configuration, _send_embedding_json
+from ..core.chat_transport import ModelCallFailure, _configuration
+from ..core.llm_gateway import gateway
 from .model_usage import checkpoint_usage
 from .types import tenant_code, identifier, fingerprint
 from .worker import PermanentFailure, TransientFailure
@@ -125,8 +126,9 @@ class RuntimeEmbeddingClient:
 
         def execute():
             try:
-                data = asyncio.run(_send_embedding_json(self.profile.chosen(), payload,
-                                   network_timeout(), transport=self._transport))
+                data = asyncio.run(gateway.call_embedding(
+                    self.profile.chosen(), payload, network_timeout(), tenant_code=context.lease.tenant,
+                    allow_retry=False, transport=self._transport))
             except ModelCallFailure as error:
                 failure = TransientFailure if error.retryable else PermanentFailure
                 raise failure(error.code) from None
