@@ -33,7 +33,8 @@ def followup_plan(messages):
     wants_approval = 'approvalacceptance' in source['text']
     wants_recovery = 'recoveryacceptance' in source['text']
     provider_probe = 'provideracceptance' in source['text']
-    if not wants_approval and not wants_recovery and not provider_probe and 'followupacceptance' not in source['text']:
+    cost_probe = 'costacceptance' in source['text']
+    if not (wants_approval or wants_recovery or provider_probe or cost_probe or 'followupacceptance' in source['text']):
         return None
     observations = {}
     for message in messages[3::2]:
@@ -56,7 +57,7 @@ def followup_plan(messages):
     if wants_recovery:
         return {'action': 'report', 'summary': f"恢复后已核对会员等级 {profile['level']}。",
                 'evidence': [profile_result['slot']]}
-    if provider_probe:
+    if provider_probe or cost_probe:
         return {'action': 'report', 'summary': f"已核对会员等级 {profile['level']}。",
                 'evidence': [profile_result['slot']]}
     if 'get_session_history' not in observations:
@@ -96,6 +97,9 @@ def synthetic_model() -> None:
     primary_mode = 'fault'
     api_provider_calls = {'qwen': [], 'deepseek': []}
     api_primary_mode = 'fault'
+    cost_dispatches = []
+    cost_lock = Lock()
+    release_cost_response = Event()
     ingestion_auth = os.getenv('SUPPORTFLOW_SMOKE_INGESTION_AUTH')
     exported_batches = []
     export_lock = Lock()
@@ -117,6 +121,10 @@ def synthetic_model() -> None:
             if self.path == '/test-api-provider-failure':
                 with provider_lock:
                     self.respond(api_provider_calls)
+                return
+            if self.path == '/test-cost-provider':
+                with cost_lock:
+                    self.respond(cost_dispatches)
                 return
             if self.path == '/test-provider-failure':
                 with provider_lock:
@@ -156,6 +164,9 @@ def synthetic_model() -> None:
                 self.respond({})
             elif self.path == '/test-worker-recovery':
                 release_recovery_report.set()
+                self.respond({})
+            elif self.path == '/test-cost-provider':
+                release_cost_response.set()
                 self.respond({})
             elif self.path == '/test-alert-webhook':
                 with alerts_lock:
@@ -228,6 +239,16 @@ def synthetic_model() -> None:
                     answer = 'Synthetic knowledge answer [1]'
                 try:
                     input_tokens, output_tokens = (17, 7) if fallback else (12, 6)
+                    if plan is not None and 'costacceptance' in messages[1]['content']:
+                        source = messages[1]['content']
+                        case = next(label for label in ('warmup', 'accepted', 'rejected') if label in source)
+                        with cost_lock:
+                            cost_dispatches.append({'case': case, 'action': plan['action'],
+                                                    'input_tokens': input_tokens, 'output_tokens': output_tokens})
+                        if case == 'accepted' and plan['action'] == 'tool':
+                            if not release_cost_response.wait(timeout=9):
+                                self.send_error(504)
+                                return
                     self.respond({
                         'choices': [{'message': {'role': 'assistant', 'content': answer},
                                      'finish_reason': 'stop'}],
@@ -288,7 +309,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
                    billing_schedule: bool, rollback_project: str | None, realtime_feed: bool,
                    ops_schedule: bool, agent_routing: bool, session_state: bool, worker_recovery: bool,
                    side_effect_recovery: bool, model_failure: bool, api_model_failure: bool,
-                   security_isolation: bool) -> None:
+                   security_isolation: bool, cost_governance: bool) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -311,7 +332,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
             services.setdefault(name, {})['image'] = f'{image_project}-{image_service}'
     if monitoring:
         services['prometheus'] = {'ports': ['127.0.0.1::9090'], 'networks': ['supportflow-internal', 'smoke-edge']}
-    if monitoring or worker_recovery or model_failure or api_model_failure or security_isolation:
+    if monitoring or worker_recovery or model_failure or api_model_failure or security_isolation or cost_governance:
         services['synthetic-model']['ports'] = ['127.0.0.1::9088']
         services['synthetic-model']['networks'].append('smoke-edge')
     if coordination:
@@ -329,7 +350,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
         for service in ROLLBACK_APPS:
             variable = image_variable(service)
             services[service]['image'] = '${' + variable + ':-' + services[service]['image'] + '}'
-    if security_isolation:
+    if security_isolation or cost_governance:
         services['synthetic-model']['environment'] = {
             'SUPPORTFLOW_SMOKE_INGESTION_AUTH': '${SUPPORTFLOW_SMOKE_INGESTION_AUTH:?Set the fixture ingestion auth}',
         }
@@ -382,16 +403,16 @@ def run(project: str, directory: Path, image_project: str | None,
         rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool,
         agent_routing: bool, session_state: bool, knowledge_release: bool, agent_loop: bool,
         hitl: bool, worker_recovery: bool, side_effect_recovery: bool, model_failure: bool,
-        api_model_failure: bool, security_isolation: bool) -> dict:
+        api_model_failure: bool, security_isolation: bool, cost_governance: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
                    realtime_feed, ops_schedule, agent_routing, session_state, worker_recovery, side_effect_recovery,
-                   model_failure, api_model_failure, security_isolation)
+                   model_failure, api_model_failure, security_isolation, cost_governance)
     environment = test_environment()
-    if security_isolation:
+    if security_isolation or cost_governance:
         environment.update(LANGFUSE_BASE_URL='http://synthetic-model:9088',
                            LANGFUSE_PUBLIC_KEY=secrets.token_hex(24), LANGFUSE_SECRET_KEY=secrets.token_hex(24))
         ingestion_credentials = (environment['LANGFUSE_PUBLIC_KEY'] + ':' + environment['LANGFUSE_SECRET_KEY']).encode()
@@ -504,7 +525,7 @@ def run(project: str, directory: Path, image_project: str | None,
             legacy = ask(tenant_channel, "你好")
             if agent_loop:
                 environment['SUPPORTFLOW_AI_CONTEXT_ENGINE_ENABLED'] = 'true'
-            if agent_loop or hitl or worker_recovery or model_failure:
+            if agent_loop or hitl or worker_recovery or model_failure or cost_governance:
                 environment['SUPPORTFLOW_BOT_RUNTIME_READ_TOOLS_ENABLED'] = 'true'
             if hitl or side_effect_recovery:
                 environment.update(
@@ -605,6 +626,11 @@ def run(project: str, directory: Path, image_project: str | None,
                 from fixtures.compose_model_failure_fixture import verify_model_failure
                 model_failure_evidence = verify_model_failure(docker, port('synthetic-model', 9088), client, dsn,
                                                               tenant, tenant_code, tenant_channel, visitor_tokens)
+            if cost_governance:
+                from fixtures.compose_cost_governance_fixture import verify_cost_governance
+                cost_evidence = verify_cost_governance(docker, port('synthetic-model', 9088), client, environment,
+                                                       dsn, tenant, tenant_code, tenant_channel,
+                                                       visitor_tokens)
             if security_isolation:
                 from fixtures.compose_security_isolation_fixture import verify_security_isolation
                 security_evidence = verify_security_isolation(
@@ -736,6 +762,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['api_model_failure'] = api_model_evidence
         if security_isolation:
             result['security_isolation'] = security_evidence
+        if cost_governance:
+            result['cost_governance'] = cost_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -785,6 +813,7 @@ def main():
     parser.add_argument('--model-failure', action='store_true', help='Verify timeout, rate limit, failover and circuit recovery')
     parser.add_argument('--api-model-failure', action='store_true', help='Verify explicitly scoped business API fallback')
     parser.add_argument('--security-isolation', action='store_true', help='Correlate tenant isolation across live services')
+    parser.add_argument('--cost-governance', action='store_true', help='Reconcile live model reservations, costs and trace')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -798,7 +827,8 @@ def main():
                      options.rollback_image_project, options.customer_schedule, options.realtime_feed,
                      options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release,
                      options.agent_loop, options.hitl, options.worker_recovery, options.side_effect_recovery,
-                     options.model_failure, options.api_model_failure, options.security_isolation)
+                     options.model_failure, options.api_model_failure, options.security_isolation,
+                     options.cost_governance)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
