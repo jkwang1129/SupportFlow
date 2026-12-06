@@ -88,6 +88,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 @Service
 public class SessionService {
+    @org.springframework.beans.factory.annotation.Value("${SUPPORTFLOW_WS_CLUSTER_AGENT_ROUTING:false}")
+    private boolean clusteredRouting;
 
     private static final Logger log = LoggerFactory.getLogger(SessionService.class);
 
@@ -1060,7 +1062,12 @@ public class SessionService {
         if (session.getAgentId() != null) {
             return session;
         }
-        if (sessionMapper.claimUnassigned(tenantCode, session.getId(), agentId) != 1) {
+        boolean byRouting = RoutingService.SOURCE_ROUTING.equals(source);
+        boolean guardSeat = byRouting && clusteredRouting;
+        if (guardSeat && sessionMapper.lockRoutingSeat(tenantCode, agentId) == null) {
+            throw new BizException(40901, "坐席当前不可分派");
+        }
+        if (sessionMapper.claimUnassigned(tenantCode, session.getId(), agentId, guardSeat) != 1) {
             Session current = requireSession(tenantCode, sessionNo);
             if (Integer.valueOf(STATUS_CLOSED).equals(current.getStatus())) {
                 throw new BizException(40301, "会话已结束");
@@ -1072,9 +1079,11 @@ public class SessionService {
         }
         session.setAgentId(agentId);
         session.setStatus(STATUS_AGENT);
-        boolean byRouting = RoutingService.SOURCE_ROUTING.equals(source);
         recordEvent(tenantCode, session.getId(), EVENT_ASSIGN, agentId, QUEUE_TARGET, String.valueOf(agentId),
                 byRouting ? "智能路由自动分配" : "坐席接入");
+        if (guardSeat) {
+            sessionMapper.insertRoutingNotice(tenantCode, session.getId(), sessionNo, agentId);
+        }
         appendSystemMessage(tenantCode, session, "人工客服已接入，很高兴为您服务");
         log.info("坐席认领会话 tenant={} sessionNo={} agentId={} 来源={}",
                 tenantCode, sessionNo, agentId, byRouting ? "智能路由" : "人工");

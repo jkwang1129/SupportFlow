@@ -11,6 +11,7 @@ import io.supportflow.customer.service.session.AgentStatusService;
 import io.supportflow.customer.service.quality.RealtimeQaService;
 import io.supportflow.customer.service.session.RoutingService;
 import jakarta.validation.Valid;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestAttribute;
@@ -26,6 +27,8 @@ import org.springframework.web.bind.annotation.RestController;
 @InternalCustomerEndpoint(Caller.REALTIME)
 @RequestMapping("/api/customer/internal/agent")
 public class AgentInternalController {
+    @Value("${SUPPORTFLOW_WS_CLUSTER_AGENT_ROUTING:false}")
+    private boolean clusteredRouting;
 
     private final AgentStatusService agentStatusService;
     private final RoutingService routingService;
@@ -48,6 +51,12 @@ public class AgentInternalController {
     public ApiResponse<Void> connection(@RequestAttribute(CustomerInternalCall.ATTRIBUTE) CustomerInternalCall call,
                                         @Valid @RequestBody ConnectionBody body) {
         return call.inTenant(body.tenantCode(), () -> {
+            if (clusteredRouting) {
+                if (Boolean.TRUE.equals(body.connected())) {
+                    agentStatusService.of(body.tenantCode(), body.agentId());
+                }
+                return ApiResponse.ok(null);
+            }
             agentStatusService.markConnected(body.tenantCode(), body.agentId(), body.connected());
             if (Boolean.TRUE.equals(body.connected())) {
                 routingService.assignQueue(body.tenantCode());

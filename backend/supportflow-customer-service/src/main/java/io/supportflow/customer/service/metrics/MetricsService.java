@@ -65,6 +65,8 @@ import java.util.Set;
  */
 @Service
 public class MetricsService {
+    @org.springframework.beans.factory.annotation.Value("${SUPPORTFLOW_WS_CLUSTER_AGENT_ROUTING:false}")
+    private boolean clusteredRouting;
 
     private static final Logger log = LoggerFactory.getLogger(MetricsService.class);
 
@@ -125,7 +127,7 @@ public class MetricsService {
         LocalDateTime dayStart = LocalDate.now().atStartOfDay();
         LocalDateTime now = LocalDateTime.now();
 
-        Map<String, Object> live = sessionMapper.selectRealtimeOverview(tenant, dayStart, now);
+        Map<String, Object> live = sessionMapper.selectRealtimeOverview(tenant, dayStart, now, clusteredRouting);
         Map<String, Object> today = sessionMapper.selectTodayMetrics(tenant, dayStart, now);
         List<Map<String, Object>> hourly = sessionMapper.selectHourlyTrend(tenant, dayStart, now);
         List<Map<String, Object>> channels = sessionMapper.selectChannelDistribution(tenant, dayStart, now);
@@ -139,7 +141,7 @@ public class MetricsService {
         List<Map<String, Object>> emotions = sessionMapper.selectEmotionDistribution(tenant, dayStart, now);
         List<Map<String, Object>> topAgents = sessionMapper.selectTodayAgentRanking(tenant, dayStart, now, 8);
         // 坐席实时状态与实时动态：大屏首页的两块"活"数据
-        List<Map<String, Object>> agentLive = sessionMapper.selectAgentLive(tenant, dayStart, now, 12);
+        List<Map<String, Object>> agentLive = sessionMapper.selectAgentLive(tenant, dayStart, now, 12, clusteredRouting);
         List<Map<String, Object>> activities = recentActivity(tenant, dayStart, now);
         List<Map<String, Object>> trend = metricMapper.selectTenantTrend(
                 tenant, LocalDate.now().minusDays(13), LocalDate.now());

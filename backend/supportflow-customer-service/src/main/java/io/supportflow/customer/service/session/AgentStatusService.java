@@ -6,11 +6,13 @@ import io.supportflow.common.id.SnowflakeIdGenerator;
 import io.supportflow.customer.entity.AgentStatus;
 import io.supportflow.customer.mapper.AgentStatusMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Set;
 
 /**
  * 坐席状态：在线 / 忙碌 / 小休 + 最多同时接待几单。
@@ -20,6 +22,8 @@ import java.util.List;
  */
 @Service
 public class AgentStatusService {
+    @Value("${SUPPORTFLOW_WS_CLUSTER_AGENT_ROUTING:false}")
+    private boolean clusteredRouting;
 
     /** 状态码：1-在线、2-忙碌、3-小休 */
     public static final int STATUS_ONLINE = 1;
@@ -66,8 +70,14 @@ public class AgentStatusService {
                 .creator(String.valueOf(agentId))
                 .deleted(false)
                 .build();
-        agentStatusMapper.insert(created);
-        return created;
+        if (agentStatusMapper.insertIfAbsent(created) == 1) {
+            return created;
+        }
+        AgentStatus concurrent = find(tenantCode, agentId);
+        if (concurrent == null) {
+            throw new BizException(40301, "坐席状态不可用");
+        }
+        return concurrent;
     }
 
     /**
@@ -102,8 +112,9 @@ public class AgentStatusService {
     }
 
     /** 修改当前登录坐席的状态 */
+    @Transactional
     public AgentStatus update(LoginUser user, Integer status, Integer maxConcurrency) {
-        return update(tenantOf(user), user.userId(), status, maxConcurrency);
+        return withLiveConnection(update(tenantOf(user), user.userId(), status, maxConcurrency));
     }
 
     /**
@@ -128,15 +139,28 @@ public class AgentStatusService {
 
     /** 租户内所有坐席的状态（工作台展示"同事在忙什么"） */
     public List<AgentStatus> list(String tenantCode) {
-        return agentStatusMapper.selectList(Wrappers.<AgentStatus>lambdaQuery()
+        List<AgentStatus> agents = agentStatusMapper.selectList(Wrappers.<AgentStatus>lambdaQuery()
                 .eq(AgentStatus::getTenantCode, tenantCode)
                 .eq(AgentStatus::getDeleted, false)
                 .orderByAsc(AgentStatus::getAgentId));
+        if (clusteredRouting) {
+            var alive = Set.copyOf(agentStatusMapper.selectLiveAgentIds(tenantCode));
+            agents.forEach(agent -> agent.setIsConnected(alive.contains(agent.getAgentId())));
+        }
+        return agents;
     }
 
     /** 当前登录坐席的状态 */
+    @Transactional
     public AgentStatus of(LoginUser user) {
-        return of(tenantOf(user), user.userId());
+        return withLiveConnection(of(tenantOf(user), user.userId()));
+    }
+
+    private AgentStatus withLiveConnection(AgentStatus agent) {
+        if (clusteredRouting) {
+            agent.setIsConnected(agentStatusMapper.selectLiveAgentIds(agent.getTenantCode()).contains(agent.getAgentId()));
+        }
+        return agent;
     }
 
     private AgentStatus find(String tenantCode, long agentId) {

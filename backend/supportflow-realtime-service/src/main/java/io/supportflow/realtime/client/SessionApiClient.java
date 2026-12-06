@@ -46,7 +46,15 @@ public class SessionApiClient {
     }
 
     public SessionInfo requireSession(String tenantCode, String sessionNo) {
-        ApiResponse<SessionInfo> response = restClient.get()
+        return requireSession(restClient, tenantCode, sessionNo);
+    }
+
+    public SessionInfo committedSession(String tenantCode, String sessionNo) {
+        return requireSession(ticketNoticeReads, tenantCode, sessionNo);
+    }
+
+    private SessionInfo requireSession(RestClient client, String tenantCode, String sessionNo) {
+        ApiResponse<SessionInfo> response = client.get()
                 .uri(uriBuilder -> uriBuilder.path("/api/customer/internal/sessions/{sessionNo}")
                         .queryParam("tenantCode", tenantCode)
                         .build(sessionNo))
@@ -156,7 +164,7 @@ public class SessionApiClient {
      * 在线时顺带把积压的排队会话分一次（智能路由）。
      */
     public void markAgentConnection(String tenantCode, long agentId, boolean connected) {
-        ApiResponse<Void> response = restClient.post()
+        ApiResponse<Void> response = ticketNoticeReads.post()
                 .uri("/api/customer/internal/agent/connection")
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(Map.of("tenantCode", tenantCode, "agentId", agentId, "connected", connected))
@@ -164,6 +172,15 @@ public class SessionApiClient {
                 .retrieve()
                 .body(new ParameterizedTypeReference<ApiResponse<Void>>() {
                 });
+        unwrap(response);
+    }
+
+    public void runRouting(String tenantCode) {
+        var response = ticketNoticeReads.post()
+                .uri(uri -> uri.path("/api/customer/internal/agent/routing/run").queryParam("tenantCode", tenantCode).build())
+                .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
+                .retrieve()
+                .body(new ParameterizedTypeReference<ApiResponse<Map<String, Object>>>() {});
         unwrap(response);
     }
 

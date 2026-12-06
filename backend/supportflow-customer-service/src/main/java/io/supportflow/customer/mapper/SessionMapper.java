@@ -25,7 +25,12 @@ public interface SessionMapper extends BaseMapper<Session> {
 
     /** Only the transaction which changes one still-unassigned live session owns the claim. */
     int claimUnassigned(@Param("tenantCode") String tenantCode, @Param("sessionId") Long sessionId,
-                        @Param("agentId") Long agentId);
+                        @Param("agentId") Long agentId, @Param("clusteredRouting") boolean clusteredRouting);
+
+    Long lockRoutingSeat(@Param("tenantCode") String tenantCode, @Param("agentId") Long agentId);
+
+    void insertRoutingNotice(@Param("tenantCode") String tenantCode, @Param("sessionId") Long sessionId,
+                             @Param("sessionNo") String sessionNo, @Param("agentId") Long agentId);
 
     /**
      * 坐席工作台的会话列表：带客户名与最后一条消息（SQL 见 SessionMapper.xml）。
@@ -151,7 +156,8 @@ public interface SessionMapper extends BaseMapper<Session> {
     Map<String, Object> selectRealtimeOverview(
             @Param("tenantCode") String tenantCode,
             @Param("dayStart") LocalDateTime dayStart,
-            @Param("now") LocalDateTime now
+            @Param("now") LocalDateTime now,
+            @Param("clusteredRouting") boolean clusteredRouting
     );
 
     /** 大屏"今日"：会话 / 消息 / 评价 / 首响 / 机器人占比 */
@@ -210,7 +216,8 @@ public interface SessionMapper extends BaseMapper<Session> {
             @Param("tenantCode") String tenantCode,
             @Param("dayStart") LocalDateTime dayStart,
             @Param("now") LocalDateTime now,
-            @Param("limit") int limit
+            @Param("limit") int limit,
+            @Param("clusteredRouting") boolean clusteredRouting
     );
 
     /** 大屏「实时动态」：今天的会话 / 转人工 / 评价 / 工单 / 质检预警事件流 */

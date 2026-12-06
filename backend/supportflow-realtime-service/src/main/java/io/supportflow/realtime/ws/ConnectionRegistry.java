@@ -24,6 +24,7 @@ public class ConnectionRegistry {
         private final WebSocketSession socket;
         private final RealtimePrincipal principal;
         private final Map<SessionKey, LiveMessageCursor> liveMessages = new ConcurrentHashMap<>();
+        private volatile long routingSequence = -1L;
         private volatile long lastActiveAt = System.currentTimeMillis();
         private long windowStart = System.currentTimeMillis();
         private int windowCount = 0;
@@ -47,6 +48,14 @@ public class ConnectionRegistry {
 
         public LiveMessageCursor liveMessages(SessionKey key) {
             return liveMessages.get(key);
+        }
+
+        public long routingSequence() {
+            return routingSequence;
+        }
+
+        public void advanceRouting(long sequence) {
+            routingSequence = sequence;
         }
 
         public void watchLiveMessages(SessionKey key, long sessionId, long sequence) {
@@ -193,6 +202,22 @@ public class ConnectionRegistry {
             ids.add(client.principal().id());
         }
         return ids;
+    }
+
+    public Set<String> tenantsWithConnectedAgents() {
+        Set<String> tenants = new LinkedHashSet<>();
+        for (Client client : clients.values()) {
+            if (!client.principal().isVisitor() && client.socket().isOpen()) {
+                tenants.add(client.principal().tenantCode());
+            }
+        }
+        return tenants;
+    }
+
+    public List<Client> routingSubscribers() {
+        return clients.values().stream()
+                .filter(client -> client.routingSequence() >= 0 && client.socket().isOpen())
+                .toList();
     }
 
     /**

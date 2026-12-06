@@ -13,7 +13,37 @@
         UPDATE session SET agent_id = #{agentId}, status = 3, update_time = CURRENT_TIMESTAMP
          WHERE tenant_code = #{tenantCode} AND id = #{sessionId}
            AND agent_id IS NULL AND status IN (1, 2) AND is_deleted = FALSE
+           <if test="clusteredRouting">
+           AND EXISTS (
+               SELECT 1 FROM agent_status agent
+               WHERE agent.tenant_code = #{tenantCode} AND agent.agent_id = #{agentId}
+                 AND NOT agent.is_deleted AND agent.status = 1
+                 AND EXISTS (SELECT 1 FROM realtime_agent_lease lease
+                             WHERE lease.tenant_code = agent.tenant_code AND lease.agent_id = agent.agent_id
+                               AND lease.expires_at &gt; statement_timestamp())
+                 AND (SELECT COUNT(*) FROM session assigned
+                      WHERE assigned.tenant_code = agent.tenant_code AND assigned.agent_id = agent.agent_id
+                        AND assigned.status = 3 AND NOT assigned.is_deleted) &lt; agent.max_concurrency
+           )
+           </if>
     </update>
+
+    <select id="lockRoutingSeat" resultType="java.lang.Long" flushCache="true" useCache="false">
+        SELECT id FROM agent_status
+         WHERE tenant_code = #{tenantCode} AND agent_id = #{agentId} AND NOT is_deleted
+         FOR UPDATE SKIP LOCKED
+    </select>
+
+    <!-- The head row serializes publication within the tenant until the transaction commits. -->
+    <insert id="insertRoutingNotice">
+        WITH head AS (
+            INSERT INTO realtime_routing_head (tenant_code, latest_seq) VALUES (#{tenantCode}, 1)
+            ON CONFLICT (tenant_code) DO UPDATE SET latest_seq = realtime_routing_head.latest_seq + 1
+            RETURNING latest_seq
+        )
+        INSERT INTO realtime_routing_notice (tenant_code, seq, session_id, session_no, agent_id)
+        SELECT #{tenantCode}, head.latest_seq, #{sessionId}, #{sessionNo}, #{agentId} FROM head
+    </insert>
 
     <!-- 坐席工作台会话列表：左连客户档案，再用 LATERAL 取每个会话的最后一条消息 -->
     <select id="selectAgentSessions" resultType="java.util.Map">
@@ -302,14 +332,27 @@
 
     <!-- ================================ 数据大屏（今天 / 此刻） ================================ -->
 
+    <sql id="agentConnectionForOverview">
+        <choose>
+            <when test="clusteredRouting">
+                EXISTS (SELECT 1 FROM realtime_agent_lease lease
+                         WHERE lease.tenant_code = a.tenant_code AND lease.agent_id = a.agent_id
+                           AND lease.expires_at &gt; statement_timestamp())
+            </when>
+            <otherwise>a.is_connected</otherwise>
+        </choose>
+    </sql>
+
     <select id="selectRealtimeOverview" resultType="java.util.Map">
         SELECT
             (SELECT COUNT(1) FROM agent_status a
               WHERE a.tenant_code = #{tenantCode} AND a.is_deleted = FALSE
-                AND a.is_connected = TRUE AND a.status = 1)                        AS online_agents,
+                AND <include refid="agentConnectionForOverview"/>
+                AND a.status = 1)                                                 AS online_agents,
             (SELECT COUNT(1) FROM agent_status a
               WHERE a.tenant_code = #{tenantCode} AND a.is_deleted = FALSE
-                AND a.is_connected = TRUE AND a.status &lt;&gt; 1)                     AS busy_agents,
+                AND <include refid="agentConnectionForOverview"/>
+                AND a.status &lt;&gt; 1)                                              AS busy_agents,
             -- 「在线坐席 4/7」的分母：租户下已登记过状态的坐席总数（登录过长连接的都会有一条）
             (SELECT COUNT(1) FROM agent_status a
               WHERE a.tenant_code = #{tenantCode} AND a.is_deleted = FALSE)        AS total_agents,
@@ -586,7 +629,8 @@
         -- 有人今天接待过、却没有状态行（比如刚入职没登录过长连接）：也要出现在卡片里，
         -- 否则会出现"明明有人接单，坐席实时状态却是空的"
         agents AS (
-            SELECT a.agent_id AS agent_id, a.status AS status, a.is_connected AS is_connected
+            SELECT a.agent_id AS agent_id, a.status AS status,
+                   <include refid="agentConnectionForOverview"/> AS is_connected
               FROM agent_status a
              WHERE a.tenant_code = #{tenantCode}
                AND a.is_deleted = FALSE

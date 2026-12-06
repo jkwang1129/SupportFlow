@@ -91,7 +91,7 @@ def test_environment() -> dict[str, str]:
 
 def write_override(path: Path, project: str, image_project: str | None, monitoring: bool, coordination: bool,
                    billing_schedule: bool, rollback_project: str | None, realtime_feed: bool,
-                   ops_schedule: bool) -> None:
+                   ops_schedule: bool, agent_routing: bool) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -131,7 +131,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
         for service in ROLLBACK_APPS:
             variable = image_variable(service)
             services[service]['image'] = '${' + variable + ':-' + services[service]['image'] + '}'
-    if realtime_feed:
+    if realtime_feed or agent_routing:
         services.setdefault('realtime-service', {}).update({
             'ports': ['127.0.0.1::9096'], 'networks': ['supportflow-internal', 'smoke-edge'],
         })
@@ -160,13 +160,14 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
 
 def run(project: str, directory: Path, image_project: str | None,
         monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool,
-        rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool) -> dict:
+        rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool,
+        agent_routing: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
-                   realtime_feed, ops_schedule)
+                   realtime_feed, ops_schedule, agent_routing)
     environment = test_environment()
     if realtime_feed:
         environment['SUPPORTFLOW_WS_VISITOR_OFFLINE_CLOSE_MINUTES'] = '1'
@@ -371,6 +372,15 @@ def run(project: str, directory: Path, image_project: str | None,
                 realtime_evidence = verify_realtime_feed(docker, port, client, environment, dsn, tenant_code,
                                                         control_code, tenant_channel, control_channel, tenant, control,
                                                         visitor_tokens)
+            if agent_routing:
+                from fixtures.compose_agent_routing_fixture import verify_agent_routing
+                route_agent = client.enroll(admin, 'agent-route')
+                foreign_agent = client.enroll(admin, 'agent-control')
+                route_tenant = client.api('GET', '/user/auth/me', route_agent)['tenantCode']
+                foreign_tenant = client.api('GET', '/user/auth/me', foreign_agent)['tenantCode']
+                routing_evidence = verify_agent_routing(docker, port, client, dsn, route_tenant, foreign_tenant,
+                                                       channel_for(route_agent), channel_for(foreign_agent),
+                                                       route_agent, foreign_agent, visitor_tokens)
             rotation_evidence = {}
             if rotation:
                 rotation_evidence = rotate_jwt(
@@ -401,6 +411,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['previous_release_rollback'] = rollback_evidence
         if realtime_feed:
             result['realtime_message_feed'] = realtime_evidence
+        if agent_routing:
+            result['agent_routing'] = routing_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -439,6 +451,7 @@ def main():
     parser.add_argument('--customer-schedule', action='store_true', help='Exercise customer SLA scheduling with two replicas')
     parser.add_argument('--realtime-feed', action='store_true', help='Exercise chat sessions across two realtime nodes')
     parser.add_argument('--ops-schedule', action='store_true', help='Exercise Ops alert retries across two replicas')
+    parser.add_argument('--agent-routing', action='store_true', help='Exercise realtime agent lease and assignment recovery')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -449,7 +462,8 @@ def main():
     with TemporaryDirectory(prefix='supportflow-compose-smoke-') as directory:
         result = run('supportflow-smoke-' + secrets.token_hex(5), Path(directory), options.image_project,
                      options.monitoring, options.rotation, options.coordination, options.billing_schedule,
-                     options.rollback_image_project, options.customer_schedule, options.realtime_feed, options.ops_schedule)
+                     options.rollback_image_project, options.customer_schedule, options.realtime_feed,
+                     options.ops_schedule, options.agent_routing)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)

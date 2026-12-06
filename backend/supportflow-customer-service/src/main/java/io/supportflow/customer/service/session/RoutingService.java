@@ -41,6 +41,8 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 @Service
 public class RoutingService {
+    @org.springframework.beans.factory.annotation.Value("${SUPPORTFLOW_WS_CLUSTER_AGENT_ROUTING:false}")
+    private boolean clusteredRouting;
 
     private static final Logger log = LoggerFactory.getLogger(RoutingService.class);
 
@@ -146,7 +148,9 @@ public class RoutingService {
             log.info("智能路由分配 tenant={} sessionNo={} agentId={} 原负载={} 升级={}",
                     tenantCode, session.getSessionNo(), candidate.agentId(),
                     candidate.activeCount(), candidate.overflow());
-            notifyAssignedAfterCommit(tenantCode, candidate.agentId(), session.getSessionNo());
+            if (!clusteredRouting) {
+                notifyAssignedAfterCommit(tenantCode, candidate.agentId(), session.getSessionNo());
+            }
             return true;
         } catch (BizException e) {
             // 抢单失败（刚好被人工接入等）属于正常情况，交给下一轮
@@ -171,7 +175,7 @@ public class RoutingService {
         lastNoCandidateLog.put(tenantCode, now);
 
         Long groupId = session.getSkillGroupId();
-        List<Map<String, Object>> online = agentStatusMapper.selectCandidates(tenantCode, null);
+        List<Map<String, Object>> online = agentStatusMapper.selectCandidates(tenantCode, null, clusteredRouting);
         if (online.isEmpty()) {
             log.warn("没人可派：租户 {} 当前没有【在线·可接单 + 长连接在线】的坐席，会话 {} 只能留在队列里。"
                             + "让坐席打开在线客服工作台并把状态切成「在线·可接单」即可自动接入",
@@ -276,7 +280,8 @@ public class RoutingService {
      */
     private Candidate pick(String tenantCode, Session session) {
         Long skillGroupId = effectiveGroupId(tenantCode, session.getSkillGroupId());
-        Candidate inGroup = firstAvailable(agentStatusMapper.selectCandidates(tenantCode, skillGroupId), false);
+        Candidate inGroup = firstAvailable(
+                agentStatusMapper.selectCandidates(tenantCode, skillGroupId, clusteredRouting), false);
         if (inGroup != null) {
             return inGroup;
         }
@@ -293,7 +298,7 @@ public class RoutingService {
             return null;
         }
         // 排队超时：放宽技能组限制，交给其它在线坐席
-        return firstAvailable(agentStatusMapper.selectCandidates(tenantCode, null), true);
+        return firstAvailable(agentStatusMapper.selectCandidates(tenantCode, null, clusteredRouting), true);
     }
 
     /** 这个技能组是不是一个人都没有（没有任何启用成员） */

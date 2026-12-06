@@ -90,6 +90,14 @@ def main() -> int:
                 SELECT id FROM observability_alert_event
                 WHERE id BETWEEN 881012 AND 881016 AND next_notification_at IS NOT NULL ORDER BY id
                 """).fetchall() == [(881012,), (881016,)]
+        with connect("customer_db") as conn:
+            conn.execute("""
+                INSERT INTO agent_status (id, tenant_code, agent_id)
+                VALUES (881031, 'ROLLBACK_A', 881030), (881032, 'ROLLBACK_B', 881030)
+                """)
+            for tenant in ("ROLLBACK_A", "ROLLBACK_B"):
+                assert conn.execute("SELECT supportflow_realtime_agent_lease(%s,%s,%s,'open')",
+                                    (tenant, 881030, uuid4())).fetchone() == (True,)
 
         # 4. Provision least-privilege runtime roles (N schema)
         passwords = {
@@ -136,6 +144,13 @@ def main() -> int:
         post_run_id = uuid4()
         with psycopg.connect(cust_dsn) as cconn, cconn.transaction():
             cconn.execute("SELECT set_config('app.tenant_code', 'ROLLBACK_A', true)")
+            assert cconn.execute("SELECT tenant_code FROM realtime_agent_lease WHERE agent_id=881030").fetchall() == [
+                ("ROLLBACK_A",),
+            ]
+            assert cconn.execute("""
+                SELECT has_table_privilege(current_user, 'public.realtime_routing_notice', 'INSERT'),
+                       has_table_privilege(current_user, 'public.realtime_routing_notice', 'SELECT')
+                """).fetchone() == (True, False)
             row = cconn.execute(
                 "SELECT event_id, trace_id, traceparent FROM agent_event_outbox WHERE tenant_code='ROLLBACK_A' AND event_id=%s",
                 (pre_event_id,),

@@ -2,6 +2,19 @@
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
 <mapper namespace="io.supportflow.customer.mapper.AgentStatusMapper">
 
+    <insert id="insertIfAbsent">
+        INSERT INTO agent_status (id, tenant_code, agent_id, status, max_concurrency, status_time,
+                                  create_time, update_time, creator, is_deleted)
+        VALUES (#{id}, #{tenantCode}, #{agentId}, #{status}, #{maxConcurrency}, #{statusTime},
+                #{createTime}, #{updateTime}, #{creator}, FALSE)
+        ON CONFLICT (tenant_code, agent_id) DO NOTHING
+    </insert>
+
+    <select id="selectLiveAgentIds" resultType="long">
+        SELECT DISTINCT agent_id FROM realtime_agent_lease
+         WHERE tenant_code = #{tenantCode} AND expires_at &gt; statement_timestamp()
+    </select>
+
     <!-- 路由候选：只取"在线"的坐席，带上当前接待量；
          指定技能组时要求"在组"；同一个租户内按负载升序、状态停留时间升序排，
          这样负载最轻、最久没被分配过的人会排在前面 -->
@@ -22,7 +35,14 @@
                ) l ON TRUE
          WHERE a.tenant_code = #{tenantCode}
            AND a.status = 1
-           AND a.is_connected = TRUE
+           <choose>
+               <when test="clusteredRouting">
+                   AND EXISTS (SELECT 1 FROM realtime_agent_lease lease
+                                WHERE lease.tenant_code = a.tenant_code AND lease.agent_id = a.agent_id
+                                  AND lease.expires_at &gt; statement_timestamp())
+               </when>
+               <otherwise>AND a.is_connected</otherwise>
+           </choose>
            AND a.is_deleted = FALSE
            <if test="skillGroupId != null">
            AND EXISTS (

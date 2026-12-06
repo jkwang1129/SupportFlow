@@ -13,6 +13,9 @@ import java.util.Map;
  */
 @Mapper
 public interface AgentStatusMapper extends BaseMapper<AgentStatus> {
+    int insertIfAbsent(AgentStatus status);
+
+    List<Long> selectLiveAgentIds(@Param("tenantCode") String tenantCode);
 
     /**
      * 路由候选：在线坐席 + 当前接待量（按负载升序、状态停留时间升序）。
@@ -21,6 +24,7 @@ public interface AgentStatusMapper extends BaseMapper<AgentStatus> {
      */
     List<Map<String, Object>> selectCandidates(
             @Param("tenantCode") String tenantCode,
-            @Param("skillGroupId") Long skillGroupId
+            @Param("skillGroupId") Long skillGroupId,
+            @Param("clusteredRouting") boolean clusteredRouting
     );
 }

@@ -73,7 +73,8 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
     private final SessionApiClient sessionApi;
     private final RealtimeProperties properties;
     private final PostgresMessageFeed messageFeed;
-    private final PostgresVisitorPresence visitorPresence;
+    private final PostgresSocketPresence presence;
+    private final Map<String, Set<Long>> lastOnlineAgents = new ConcurrentHashMap<>();
 
     /** 访客离线超过多少分钟自动结束会话（0 表示不自动结束） */
     private final int visitorOfflineCloseMinutes;
@@ -86,14 +87,14 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             SessionApiClient sessionApi,
             RealtimeProperties properties,
             PostgresMessageFeed messageFeed,
-            PostgresVisitorPresence visitorPresence,
+            PostgresSocketPresence presence,
             @Value("${supportflow.realtime.visitor-offline-close-minutes:10}") int visitorOfflineCloseMinutes
     ) {
         this.registry = registry;
         this.sessionApi = sessionApi;
         this.properties = properties;
         this.messageFeed = messageFeed;
-        this.visitorPresence = visitorPresence;
+        this.presence = presence;
         this.visitorOfflineCloseMinutes = visitorOfflineCloseMinutes;
     }
 
@@ -107,7 +108,28 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         // 包装成并发安全的 session：广播和心跳可能同时往一条连接写
         WebSocketSession socket = new ConcurrentWebSocketSessionDecorator(
                 rawSession, properties.getSendTimeLimitMs(), properties.getSendBufferSizeLimit());
+        long routingHead;
+        try {
+            routingHead = messageFeed.routingHead(principal.tenantCode());
+        } catch (BizException unavailable) {
+            closeQuietly(socket, CloseStatus.SERVER_ERROR);
+            return;
+        }
         registry.bind(socket, principal);
+        if (!principal.isVisitor() && presence.agentEnabled()) {
+            try {
+                sessionApi.markAgentConnection(principal.tenantCode(), principal.id(), true);
+                var client = registry.get(socket.getId());
+                if (client == null) {
+                    return;
+                }
+                presence.attachAgent(client);
+            } catch (RuntimeException failure) {
+                log.warn("Could not register agent connection errorType={}", failure.getClass().getSimpleName());
+                closeQuietly(socket, CloseStatus.SERVER_ERROR);
+                return;
+            }
+        }
         log.info("长连接建立 userId={} identity={} tenant={} 租户连接数={}",
                 principal.id(), principal.identity(), principal.tenantCode(),
                 registry.tenantConnections(principal.tenantCode()));
@@ -153,17 +175,55 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
                 return;
             }
             if (session != null) {
+                beginRoutingFeed(socket.getId(), routingHead);
                 // 客户回来了：撤销离线标记，并让所有坐席把状态点切回"在线"
-                if (!visitorPresence.enabled()) {
+                if (!presence.visitorEnabled()) {
                     offlineVisitors.remove(new SessionKey(principal.tenantCode(), session.sessionNo()));
                 }
                 notifySessionChanged(principal.tenantCode(), session.sessionNo(), "VISITOR_ONLINE", true);
             }
         } else {
+            beginRoutingFeed(socket.getId(), routingHead);
             // 坐席上线：让所有在线坐席看到彼此的状态与接待量
             broadcastAgents(principal.tenantCode());
             // 通知 customer-service：这个坐席现在能接单了（并触发一次排队调度）
-            markAgentConnection(principal.tenantCode(), principal.id(), true);
+            if (presence.agentEnabled()) {
+                try {
+                    sessionApi.runRouting(principal.tenantCode());
+                } catch (RuntimeException failure) {
+                    log.warn("Could not trigger routing for connected agent errorType={}", failure.getClass().getSimpleName());
+                }
+            } else {
+                markAgentConnection(principal.tenantCode(), principal.id(), true);
+            }
+        }
+    }
+
+    private void beginRoutingFeed(String socketId, long routingHead) {
+        var client = registry.get(socketId);
+        if (client != null && routingHead >= 0) {
+            client.advanceRouting(routingHead);
+        }
+    }
+
+    void sendCommittedAssignment(ConnectionRegistry.Client client, SessionInfo session) {
+        var principal = client.principal();
+        if (!session.tenantCode().equals(principal.tenantCode())
+                || (principal.isVisitor() && !session.sessionNo().equals(principal.sessionNo()))) {
+            return;
+        }
+        var socket = client.socket();
+        boolean sent = send(socket, RealtimeMessage.withData("SESSION", session.sessionNo(), session));
+        if (sent && !principal.isVisitor()) {
+            sent = send(socket, RealtimeMessage.withData("QUEUE", session.sessionNo(),
+                    Map.of("sessionNo", session.sessionNo(), "reason", "SESSION_CLAIMED")));
+            if (sent && Long.valueOf(principal.id()).equals(session.agentId())) {
+                sent = send(socket, RealtimeMessage.withData("ASSIGNED", session.sessionNo(),
+                        Map.of("sessionNo", session.sessionNo(), "agentId", principal.id(), "reason", "routing")));
+            }
+        }
+        if (!sent) {
+            closeQuietly(socket, CloseStatus.SESSION_NOT_RELIABLE);
         }
     }
 
@@ -175,7 +235,8 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             log.debug("收到消息但连接已注销 socketId={}", rawSession.getId());
             return;
         }
-        if (client.principal().isVisitor() && visitorPresence.enabled() && !visitorPresence.isLive(rawSession.getId())) {
+        boolean leased = client.principal().isVisitor() ? presence.visitorEnabled() : presence.agentEnabled();
+        if (leased && !presence.isLive(rawSession.getId())) {
             closeQuietly(client.socket(), CloseStatus.SESSION_NOT_RELIABLE);
             return;
         }
@@ -274,6 +335,15 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         } else {
             String tenantCode = client.principal().tenantCode();
             long agentId = client.principal().id();
+            if (presence.agentEnabled()) {
+                try {
+                    presence.detach(rawSession.getId());
+                } catch (BizException failure) {
+                    // The database expiry reconciles a release that could not be sent.
+                }
+                broadcastAgents(tenantCode);
+                return;
+            }
             broadcastAgents(tenantCode);
             // 关掉浏览器 / 断线：不能再给他分派新会话。
             //
@@ -290,14 +360,14 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
     }
 
     public Set<String> onlineVisitorSessions(String tenantCode) {
-        return visitorPresence.enabled()
-                ? visitorPresence.onlineSessions(tenantCode) : registry.onlineVisitorSessions(tenantCode);
+        return presence.visitorEnabled()
+                ? presence.onlineSessions(tenantCode) : registry.onlineVisitorSessions(tenantCode);
     }
 
     private boolean visitorWentOffline(String socketId, String tenantCode, String sessionNo) {
-        if (visitorPresence.enabled()) {
+        if (presence.visitorEnabled()) {
             try {
-                return !visitorPresence.detach(socketId);
+                return !presence.detach(socketId);
             } catch (BizException unavailable) {
                 return false;
             }
@@ -560,7 +630,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
      */
     @Scheduled(fixedDelay = OFFLINE_SWEEP_MILLIS)
     public void closeOfflineSessions() {
-        if (visitorPresence.enabled()) {
+        if (presence.visitorEnabled()) {
             closeClusterOfflineSessions();
             return;
         }
@@ -605,7 +675,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         }
         List<SessionKey> candidates;
         try {
-            candidates = visitorPresence.offlineCandidates(visitorOfflineCloseMinutes);
+            candidates = presence.offlineCandidates(visitorOfflineCloseMinutes);
         } catch (BizException unavailable) {
             return;
         }
@@ -664,8 +734,8 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
             sendJoined(socket, principal, session);
             return session;
         }
-        if (principal.isVisitor() && visitorPresence.enabled()) {
-            visitorPresence.attach(client, session);
+        if (principal.isVisitor() && presence.visitorEnabled()) {
+            presence.attach(client, session);
         }
         registry.subscribe(socket.getId(), key);
         sendJoined(socket, principal, session);
@@ -969,7 +1039,34 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
      * 广播坐席在线状态与接待量：只在坐席之间同步，不给访客看。
      */
     private void broadcastAgents(String tenantCode) {
-        Set<Long> online = registry.onlineAgentIds(tenantCode);
+        try {
+            broadcastAgents(tenantCode, presence.agentEnabled()
+                    ? presence.onlineAgents(tenantCode) : registry.onlineAgentIds(tenantCode));
+        } catch (BizException unavailable) {
+            // Keep the latest successful snapshot until the shared lookup recovers.
+        }
+    }
+
+    @Scheduled(fixedDelay = 10000L)
+    void refreshAgentPresence() {
+        if (!presence.agentEnabled()) {
+            return;
+        }
+        var tenants = registry.tenantsWithConnectedAgents();
+        lastOnlineAgents.keySet().retainAll(tenants);
+        for (String tenant : tenants) {
+            try {
+                var online = presence.onlineAgents(tenant);
+                if (!online.equals(lastOnlineAgents.get(tenant))) {
+                    broadcastAgents(tenant, online);
+                }
+            } catch (BizException unavailable) {
+                // Reconcile on the next successful refresh.
+            }
+        }
+    }
+
+    private void broadcastAgents(String tenantCode, Set<Long> online) {
         Map<Long, Integer> workload = new LinkedHashMap<>();
         try {
             for (AgentLoadView load : sessionApi.workload(tenantCode)) {
@@ -989,6 +1086,9 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         RealtimeMessage message = RealtimeMessage.withData("AGENTS", null, Map.of("agents", agents));
         for (ConnectionRegistry.Client client : registry.agentClients(tenantCode)) {
             send(client.socket(), message);
+        }
+        if (presence.agentEnabled()) {
+            lastOnlineAgents.put(tenantCode, Set.copyOf(online));
         }
     }
 
