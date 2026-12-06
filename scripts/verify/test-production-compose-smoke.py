@@ -12,7 +12,7 @@ import secrets
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Event, Lock
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,7 +30,8 @@ def followup_plan(messages):
     if source.get('kind') != 'untrusted_user_input':
         return None
     wants_approval = 'approvalacceptance' in source['text']
-    if not wants_approval and 'followupacceptance' not in source['text']:
+    wants_recovery = 'recoveryacceptance' in source['text']
+    if not wants_approval and not wants_recovery and 'followupacceptance' not in source['text']:
         return None
     observations = {}
     for message in messages[3::2]:
@@ -49,6 +50,9 @@ def followup_plan(messages):
     if wants_approval:
         return {'action': 'propose_ticket', 'title': '访客售后工单审批验收',
                 'content': f"访客申请售后处理，已核对会员等级 {profile['level']}。",
+                'evidence': [profile_result['slot']]}
+    if wants_recovery:
+        return {'action': 'report', 'summary': f"恢复后已核对会员等级 {profile['level']}。",
                 'evidence': [profile_result['slot']]}
     if 'get_session_history' not in observations:
         return read('get_session_history', 'session-history-v1', limit=2)
@@ -79,6 +83,9 @@ def followup_plan(messages):
 def synthetic_model() -> None:
     received_alerts = []
     alerts_lock = Lock()
+    recovery_calls = {'profile': 0, 'report': 0}
+    recovery_lock = Lock()
+    release_recovery_report = Event()
 
     class ModelHandler(BaseHTTPRequestHandler):
         def respond(self, value):
@@ -90,6 +97,10 @@ def synthetic_model() -> None:
             self.wfile.write(payload)
 
         def do_GET(self):
+            if self.path == '/test-worker-recovery':
+                with recovery_lock:
+                    self.respond(recovery_calls)
+                return
             if self.path != '/received-alerts':
                 self.send_error(404)
                 return
@@ -102,7 +113,10 @@ def synthetic_model() -> None:
                 self.send_error(400)
                 return
             body = json.loads(self.rfile.read(size))
-            if self.path == '/test-alert-webhook':
+            if self.path == '/test-worker-recovery':
+                release_recovery_report.set()
+                self.respond({})
+            elif self.path == '/test-alert-webhook':
                 with alerts_lock:
                     received_alerts.extend(
                         {'status': alert['status'], 'name': alert['labels']['alertname'],
@@ -118,15 +132,26 @@ def synthetic_model() -> None:
                 answer = 'Local acceptance reply'
                 if plan is not None:
                     answer = json.dumps(plan, ensure_ascii=False)
+                    if 'recoveryacceptance' in messages[1]['content']:
+                        stage = 'report' if plan['action'] == 'report' else 'profile'
+                        with recovery_lock:
+                            recovery_calls[stage] += 1
+                        if stage == 'report' and not release_recovery_report.wait(timeout=75):
+                            self.send_error(504)
+                            return
                 elif 'vaultinvalidcitationprobe' in prompt:
                     answer = 'Synthetic knowledge answer [99]'
                 elif 'vaultsemanticprobe' in prompt or 'refundvaultanchor' in prompt:
                     answer = 'Synthetic knowledge answer [1]'
-                self.respond({
-                    'choices': [{'message': {'role': 'assistant', 'content': answer},
-                                 'finish_reason': 'stop'}],
-                    'usage': {'prompt_tokens': 12, 'completion_tokens': 6, 'total_tokens': 18},
-                })
+                try:
+                    self.respond({
+                        'choices': [{'message': {'role': 'assistant', 'content': answer},
+                                     'finish_reason': 'stop'}],
+                        'usage': {'prompt_tokens': 12, 'completion_tokens': 6, 'total_tokens': 18},
+                    })
+                except (BrokenPipeError, ConnectionResetError):
+                    # The interrupted Worker closes its socket before the gate is released.
+                    pass
             elif self.path == '/v1/embeddings':
                 model = body.get('model')
                 items = body.get('input')
@@ -176,7 +201,7 @@ def test_environment() -> dict[str, str]:
 
 def write_override(path: Path, project: str, image_project: str | None, monitoring: bool, coordination: bool,
                    billing_schedule: bool, rollback_project: str | None, realtime_feed: bool,
-                   ops_schedule: bool, agent_routing: bool, session_state: bool) -> None:
+                   ops_schedule: bool, agent_routing: bool, session_state: bool, worker_recovery: bool) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -199,6 +224,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
             services.setdefault(name, {})['image'] = f'{image_project}-{image_service}'
     if monitoring:
         services['prometheus'] = {'ports': ['127.0.0.1::9090'], 'networks': ['supportflow-internal', 'smoke-edge']}
+    if monitoring or worker_recovery:
         services['synthetic-model']['ports'] = ['127.0.0.1::9088']
         services['synthetic-model']['networks'].append('smoke-edge')
     if coordination:
@@ -247,13 +273,13 @@ def run(project: str, directory: Path, image_project: str | None,
         monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool,
         rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool,
         agent_routing: bool, session_state: bool, knowledge_release: bool, agent_loop: bool,
-        hitl: bool) -> dict:
+        hitl: bool, worker_recovery: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
-                   realtime_feed, ops_schedule, agent_routing, session_state)
+                   realtime_feed, ops_schedule, agent_routing, session_state, worker_recovery)
     environment = test_environment()
     if realtime_feed:
         environment['SUPPORTFLOW_WS_VISITOR_OFFLINE_CLOSE_MINUTES'] = '1'
@@ -358,7 +384,7 @@ def run(project: str, directory: Path, image_project: str | None,
             legacy = ask(tenant_channel, "你好")
             if agent_loop:
                 environment['SUPPORTFLOW_AI_CONTEXT_ENGINE_ENABLED'] = 'true'
-            if agent_loop or hitl:
+            if agent_loop or hitl or worker_recovery:
                 environment['SUPPORTFLOW_BOT_RUNTIME_READ_TOOLS_ENABLED'] = 'true'
             if hitl:
                 environment.update(
@@ -444,6 +470,10 @@ def run(project: str, directory: Path, image_project: str | None,
                 from fixtures.compose_hitl_fixture import verify_hitl
                 hitl_evidence = verify_hitl(docker, client, dsn, tenant, control, tenant_code, tenant_channel,
                                             visitor_tokens, build_images=image_project is None)
+            if worker_recovery:
+                from fixtures.compose_worker_recovery_fixture import verify_worker_recovery
+                recovery_evidence = verify_worker_recovery(docker, port('synthetic-model', 9088), client, dsn,
+                                                           tenant, tenant_code, tenant_channel, visitor_tokens)
             if rotation:
                 from fixtures.compose_rotation_fixture import rotate_jwt, rotate_runtime_signing
                 previous_runtime_key = rotate_runtime_signing(docker, environment)
@@ -555,6 +585,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['agent_loop'] = agent_loop_evidence
         if hitl:
             result['hitl'] = hitl_evidence
+        if worker_recovery:
+            result['worker_recovery'] = recovery_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -598,6 +630,7 @@ def main():
     parser.add_argument('--knowledge-release', action='store_true', help='Exercise knowledge file upload, model version change and rollback')
     parser.add_argument('--agent-loop', action='store_true', help='Exercise context-dependent tools through the visitor and durable worker')
     parser.add_argument('--hitl', action='store_true', help='Exercise staff approval and the separate ticket execution worker')
+    parser.add_argument('--worker-recovery', action='store_true', help='Kill a Worker and verify fenced takeover and checkpoint reuse')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -610,7 +643,7 @@ def main():
                      options.monitoring, options.rotation, options.coordination, options.billing_schedule,
                      options.rollback_image_project, options.customer_schedule, options.realtime_feed,
                      options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release,
-                     options.agent_loop, options.hitl)
+                     options.agent_loop, options.hitl, options.worker_recovery)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
