@@ -42,8 +42,11 @@ class RuntimeStore:
                     "SELECT set_config('app.tenant_code',%s,true),set_config('lock_timeout','2000',true),set_config('statement_timeout','5000',true)", (tenant,))
                 yield connection
 
-    def enqueue(self, input: RunInput, limits=Limits()):
+    def enqueue(self, input: RunInput, limits=Limits(), *, execution_limits: Limits | None = None):
+        # A receiver-owned policy can change without changing the wire request.
+        # Keep the v1 digest compatible with receivers running during a rollback.
         digest = input.hash(limits)
+        limits = limits if execution_limits is None else execution_limits
         with self._scope(input.tenant) as connection:
             # A short per-tenant admission lock makes the backlog limit atomic;
             # execution/heartbeats never hold this lock.

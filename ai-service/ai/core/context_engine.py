@@ -182,6 +182,7 @@ DEFAULT_TOOL_ALLOWLISTS: dict[str, tuple[str, ...]] = {
     "get_ticket_status": (
         "ticket_no",
         "status",
+        "status_label",
         "priority",
         "title",
         "updated_at",

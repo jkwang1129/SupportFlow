@@ -10,7 +10,7 @@ from uuid import uuid4
 import psycopg
 
 from ..config import get_settings
-from ..core.context_engine import ContextEngine
+from ..core.context_engine import ContextEngine, TokenBudgetManager, ToolResultPruner
 from ..core.llm_chat import provider_conf
 from ..core.schema_guard import runtime_missing
 from .agent_loop import AGENT_PROMPTS, AGENT_STABLE_PROMPT, CustomerAgentLoop
@@ -114,7 +114,12 @@ def build_unified_worker(
     ]
     router = IntentRouter(available_tools=available_names)
     model = RuntimeChatClient(profile)
-    context_engine = ContextEngine() if getattr(settings, 'context_engine_enabled', False) else None
+    # Keep the tool catalog and several read results in the same planner turn.
+    # Legacy single-answer flows keep their smaller context budgets.
+    context_engine = ContextEngine(
+        tool_pruner=ToolResultPruner(max_bytes=1800),
+        budget_manager=TokenBudgetManager(max_input_tokens=8192),
+    ) if getattr(settings, 'context_engine_enabled', False) else None
 
     def make_loop(context) -> CustomerAgentLoop:
         tools = [

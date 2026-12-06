@@ -14,6 +14,7 @@ from ai.runtime.profile_tools import (
     SessionHistoryResult,
     customer_profile_digest,
     customer_profile_tool,
+    decode_session_history,
     session_history_digest,
     session_history_tool,
 )
@@ -281,6 +282,25 @@ def test_session_history_rejects_oversized_messages_unordered_seq_or_unbound_mul
     client2 = SessionHistoryClient('http://customer.test', KEY, transport=httpx.MockTransport(lambda _: response(env2)))
     with pytest.raises(PermanentFailure, match='^SESSION_HISTORY_PAYLOAD_INVALID$'):
         asyncio.run(client2.read(INPUT, RUN))
+
+
+def test_session_history_reads_decimal_long_sequence_with_original_proof():
+    sessions = sample_sessions(1)
+    sessions[0]['messages'][1]['seq'] = 9223372036854775807
+    envelope = history_envelope(sessions=sessions)
+    expected = decode_session_history(envelope['data'], INPUT, RUN)
+    for message in envelope['data']['sessions'][0]['messages']:
+        message['seq'] = str(message['seq'])
+    assert decode_session_history(envelope['data'], INPUT, RUN) == expected
+
+
+@pytest.mark.parametrize('seq', ['01', '+1', '9223372036854775808', '2'])
+def test_session_history_rejects_noncanonical_or_duplicate_decimal_sequences(seq):
+    sessions = sample_sessions(1)
+    sessions[0]['messages'][0]['seq'] = seq
+    envelope = history_envelope(sessions=sessions)
+    with pytest.raises(PermanentFailure, match='^SESSION_HISTORY_PAYLOAD_INVALID$'):
+        decode_session_history(envelope['data'], INPUT, RUN)
 
 
 @pytest.mark.parametrize('status,code,expected', [

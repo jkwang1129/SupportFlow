@@ -22,6 +22,52 @@ ADMIN_EMAIL = 'compose-admin@example.test'
 EMBEDDING_MODELS = ('acceptance-embedding-v1', 'acceptance-embedding-v2')
 
 
+def followup_plan(messages):
+    """The local model chooses its next action from the real tool projection."""
+    if len(messages) < 2 or 'bounded customer-support planner' not in messages[0]['content']:
+        return None
+    source = json.loads(messages[1]['content'])
+    if source.get('kind') != 'untrusted_user_input' or 'followupacceptance' not in source['text']:
+        return None
+    observations = {}
+    for message in messages[3::2]:
+        entry = json.loads(message['content'])
+        assert entry['kind'] == 'untrusted_tool_result'
+        observations[entry['name']] = entry
+
+    def read(name, version, **arguments):
+        return {'action': 'tool', 'call': {'name': name, 'version': version, 'arguments': arguments}}
+
+    if 'get_customer_profile' not in observations:
+        return read('get_customer_profile', 'customer-profile-v1')
+    profile = observations['get_customer_profile']['value']
+    assert profile['bound'] and isinstance(profile['level'], int)
+    if 'get_session_history' not in observations:
+        return read('get_session_history', 'session-history-v1', limit=2)
+    history = observations['get_session_history']['value']
+    sessions = history['sessions']
+    sessions = sessions['items'] if isinstance(sessions, dict) else sessions
+    assert history['bound'] and len(sessions) == 2
+    previous = next(session for session in sessions if session['status'] == 4)
+    previous_messages = previous['messages']
+    previous_messages = previous_messages['items'] if isinstance(previous_messages, dict) else previous_messages
+    prior_text = ' '.join(message['content'] for message in previous_messages)
+    assert 'previous public transcript' in prior_text and 'private-agent-note-' not in prior_text
+    ticket = re.search(r'\b(TK[0-9]+[A-Z]?)\b', prior_text)
+    summary = f"会员等级 {profile['level']}，已核对历史会话。"
+    if ticket:
+        if 'get_ticket_status' not in observations:
+            return read('get_ticket_status', 'ticket-status-v2', ticket_no=ticket.group(1))
+        status = observations['get_ticket_status']['value']
+        assert status['ticket_no'] == ticket.group(1)
+        summary += f"工单 {status['ticket_no']} 当前状态：{status['status_label']}。"
+    else:
+        assert 'get_ticket_status' not in observations
+        summary += '历史会话没有可跟进工单。'
+    return {'action': 'report', 'summary': summary,
+            'evidence': [entry['slot'] for entry in observations.values()]}
+
+
 def synthetic_model() -> None:
     received_alerts = []
     alerts_lock = Lock()
@@ -57,10 +103,14 @@ def synthetic_model() -> None:
                     )
                 self.respond({})
             elif self.path == '/v1/chat/completions':
-                prompt = ' '.join(message['content'] for message in body.get('messages', [])
+                messages = body.get('messages', [])
+                plan = followup_plan(messages)
+                prompt = ' '.join(message['content'] for message in messages
                                   if isinstance(message.get('content'), str))
                 answer = 'Local acceptance reply'
-                if 'vaultinvalidcitationprobe' in prompt:
+                if plan is not None:
+                    answer = json.dumps(plan, ensure_ascii=False)
+                elif 'vaultinvalidcitationprobe' in prompt:
                     answer = 'Synthetic knowledge answer [99]'
                 elif 'vaultsemanticprobe' in prompt or 'refundvaultanchor' in prompt:
                     answer = 'Synthetic knowledge answer [1]'
@@ -188,7 +238,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
 def run(project: str, directory: Path, image_project: str | None,
         monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool,
         rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool,
-        agent_routing: bool, session_state: bool, knowledge_release: bool) -> dict:
+        agent_routing: bool, session_state: bool, knowledge_release: bool, agent_loop: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
@@ -295,6 +345,9 @@ def run(project: str, directory: Path, image_project: str | None,
                 return visitor['sessionNo']
 
             legacy = ask(tenant_channel, "你好")
+            if agent_loop:
+                environment['SUPPORTFLOW_AI_CONTEXT_ENGINE_ENABLED'] = 'true'
+                environment['SUPPORTFLOW_BOT_RUNTIME_READ_TOOLS_ENABLED'] = 'true'
             environment.update(
                 SUPPORTFLOW_AI_RUNTIME_API_ENABLED='true',
                 SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_ENABLED='true',
@@ -362,6 +415,9 @@ def run(project: str, directory: Path, image_project: str | None,
                     'SELECT run_id,trace_id,traceparent FROM agent_run WHERE tenant_code=%s AND run_id=ANY(%s) ORDER BY run_id',
                     (tenant_code, runtime_run_ids),
                 ).fetchall() == traces
+            if agent_loop:
+                from fixtures.compose_agent_loop_fixture import verify_agent_loop
+                agent_loop_evidence = verify_agent_loop(client, dsn, tenant, tenant_code, tenant_channel, visitor_tokens)
             if rotation:
                 from fixtures.compose_rotation_fixture import rotate_jwt, rotate_runtime_signing
                 previous_runtime_key = rotate_runtime_signing(docker, environment)
@@ -382,6 +438,7 @@ def run(project: str, directory: Path, image_project: str | None,
             environment.update(
                 SUPPORTFLOW_AI_RUNTIME_API_ENABLED='false',
                 SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_ENABLED='false',
+                SUPPORTFLOW_BOT_RUNTIME_READ_TOOLS_ENABLED='false',
                 SUPPORTFLOW_BOT_DURABLE_REPLY_ENABLED='false',
                 SUPPORTFLOW_BOT_RUNTIME_SOURCE_ENABLED='false',
                 SUPPORTFLOW_BOT_RUNTIME_RESULT_ENABLED='false',
@@ -460,6 +517,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['manual_session_state'] = session_state_evidence
         if knowledge_release:
             result['knowledge_release'] = knowledge_evidence
+        if agent_loop:
+            result['agent_loop'] = agent_loop_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -501,6 +560,7 @@ def main():
     parser.add_argument('--agent-routing', action='store_true', help='Exercise realtime agent lease and assignment recovery')
     parser.add_argument('--session-state', action='store_true', help='Exercise committed manual session state on two realtime replicas')
     parser.add_argument('--knowledge-release', action='store_true', help='Exercise knowledge file upload, model version change and rollback')
+    parser.add_argument('--agent-loop', action='store_true', help='Exercise context-dependent tools through the visitor and durable worker')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -512,7 +572,8 @@ def main():
         result = run('supportflow-smoke-' + secrets.token_hex(5), Path(directory), options.image_project,
                      options.monitoring, options.rotation, options.coordination, options.billing_schedule,
                      options.rollback_image_project, options.customer_schedule, options.realtime_feed,
-                     options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release)
+                     options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release,
+                     options.agent_loop)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)

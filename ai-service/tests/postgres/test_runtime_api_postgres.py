@@ -7,8 +7,9 @@ from uuid import UUID
 from fastapi.testclient import TestClient
 import pytest
 
+from ai.api import runtime
 from ai.core import schema_guard
-from ai.runtime.types import Lease
+from ai.runtime.types import Lease, RunInput
 from runtime_api_support import PATH, build_app, encode, event, signed
 from test_runtime_store_postgres import admin, store
 
@@ -46,6 +47,46 @@ def test_duplicate_delivery_is_one_run_and_does_not_refresh_budget_or_identity(r
     assert (row['attempt'], row['step_count'], row['model_calls']) == (0, 0, 0)
     with admin() as connection:
         assert connection.execute('SELECT count(*) AS n FROM agent_run').fetchone()['n'] == 1
+
+
+def test_unified_rollout_retries_keep_original_limits_and_reject_changed_inputs(receiver, monkeypatch):
+    client, store = receiver
+    settings = runtime.get_settings()
+
+    def assert_limits(admission, limits):
+        row = store.get('TENANT_A', UUID(admission.json()['run_id']))
+        assert (row['max_steps'], row['max_model_calls'], row['max_tool_calls'], row['max_retries']) == (
+            limits.max_steps, limits.max_model_calls, limits.max_tool_calls, limits.max_retries,
+        )
+        return row['deadline_at']
+
+    older_input = event()
+    old = post(client, older_input)
+    old_deadline = assert_limits(old, runtime.V1_LIMITS)
+
+    monkeypatch.setattr(runtime, 'get_settings', lambda: settings.model_copy(update={
+        'runtime_unified_host_enabled': True, 'runtime_unified_host_tenants': 'TENANT_A',
+    }))
+    assert post(client, older_input).json() == old.json()
+    assert assert_limits(old, runtime.V1_LIMITS) == old_deadline
+    assert post(client, {**older_input, 'message_id': 99}).status_code == 409
+    newer_input = event(session_no='unified-session')
+    new = post(client, newer_input)
+    new_deadline = assert_limits(new, runtime.UNIFIED_V1_LIMITS)
+    admitted = store.get('TENANT_A', UUID(new.json()['run_id']))
+    original_wire = RunInput.from_run(admitted)
+    assert admitted['input_hash'] == original_wire.hash(runtime.V1_LIMITS)
+    assert store.enqueue(original_wire, runtime.V1_LIMITS) == admitted
+    foreign = event(tenant_code='TENANT_B')
+    raw = encode(foreign)
+    other = client.post(PATH, content=raw, headers=signed('POST', body=raw, tenant='TENANT_B'))
+    assert other.status_code == 202
+    assert store.get('TENANT_B', UUID(other.json()['run_id']))['max_steps'] == runtime.V1_LIMITS.max_steps
+
+    monkeypatch.setattr(runtime, 'get_settings', lambda: settings)
+    assert post(client, newer_input).json() == new.json()
+    assert assert_limits(new, runtime.UNIFIED_V1_LIMITS) == new_deadline
+    assert post(client, {**newer_input, 'trace_id': 'changed-trace'}).status_code == 409
 
 
 def test_eight_concurrent_duplicate_http_deliveries_create_one_run(receiver):

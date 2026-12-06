@@ -15,6 +15,10 @@ from ..runtime.authority import sign as sign_authority
 
 router = APIRouter(prefix='/ai/v1/runtime/runs', tags=['internal-runtime'])
 V1_LIMITS = Limits(max_steps=12, max_model_calls=4, max_tool_calls=8, max_retries=2, wall_seconds=120)
+# Six planner turns can include five reads. Each read can take an authorization,
+# a data fetch, a report-time recheck, and another fetch if the resource changed.
+# Knowledge reads also reserve embedding attempts inside the same model budget.
+UNIFIED_V1_LIMITS = Limits(max_steps=48, max_model_calls=11, max_tool_calls=28, max_retries=2, wall_seconds=120)
 
 
 class RunRequest(BaseModel):
@@ -195,7 +199,8 @@ def enqueue(body: RunRequest, request: Request, store=Depends(runtime_store)):
     traceparent = body.traceparent or (parsed_header_tp.to_header() if parsed_header_tp is not None else None)
     value = RunInput(tenant, UUID(body.source_event_id), body.session_no, body.event_seq, body.message_id,
                      body.principal_ref, body.trace_id, body.runtime_version, traceparent)
-    return database_operation(lambda: store.enqueue(value, V1_LIMITS))
+    execution_limits = UNIFIED_V1_LIMITS if get_settings().is_unified_host_tenant(tenant) else V1_LIMITS
+    return database_operation(lambda: store.enqueue(value, V1_LIMITS, execution_limits=execution_limits))
 
 
 @router.get('/by-source-event/{source_event_id}')

@@ -155,6 +155,15 @@ def test_tool_result_pruner_allowlist_pagination_and_byte_ceiling() -> None:
     assert len(items_block["items"]) == 3
 
 
+def test_ticket_projection_preserves_the_verified_status_label() -> None:
+    pruned = ToolResultPruner().prune_one({
+        "tool_name": "get_ticket_status",
+        "output": {"ticket_no": "TK20261206", "status": 2, "status_label": "处理中",
+                   "internal_logs": "private"},
+    })
+    assert pruned["data"] == {"ticket_no": "TK20261206", "status": 2, "status_label": "处理中"}
+
+
 def test_token_budget_manager_cjk_estimation_reconciliation_and_strict_ceiling() -> None:
     budget = TokenBudgetManager(
         max_input_tokens=360,

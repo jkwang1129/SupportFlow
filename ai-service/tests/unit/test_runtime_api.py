@@ -18,8 +18,9 @@ class FakeStore:
                         attempt=0, step_count=0, model_calls=0, tool_calls=0, retry_count=0, error_code=None,
                         owner='private-owner', result_ref={'input_ref': 'private-ref'})
 
-    def enqueue(self, value, limits):
+    def enqueue(self, value, limits, *, execution_limits=None):
         self.calls.append((value, limits))
+        self.execution_limits = execution_limits
         return self.row
 
     def get(self, tenant, run_id):
@@ -49,6 +50,7 @@ def test_authenticated_reference_admission_status_and_cancel(client):
     assert response.status_code == 202 and response.json()['state'] == 'PENDING'
     value, limits = client.store.calls[0]
     assert value.tenant == 'TENANT_A' and limits == runtime.V1_LIMITS
+    assert client.store.execution_limits == runtime.V1_LIMITS
     assert 'private' not in response.text and 'owner' not in response.text and 'result_ref' not in response.text
     path = PATH + '/' + response.json()['run_id']
     assert client.get(path, headers=signed('GET', path)).status_code == 200
@@ -185,7 +187,7 @@ def test_payload_schema_cannot_inject_secrets_authority_or_budgets(client, chang
 @pytest.mark.parametrize('failure,expected', [(QueueFull('sensitive'), 429), (RuntimeConflict('sensitive'), 409),
                                               (psycopg.OperationalError('sensitive-dsn'), 503)])
 def test_storage_errors_map_to_bounded_nonleaking_protocol(client, monkeypatch, failure, expected):
-    def fail(*args): raise failure
+    def fail(*args, **kwargs): raise failure
     monkeypatch.setattr(client.store, 'enqueue', fail)
     body = encode(event())
     response = client.post(PATH, content=body, headers=signed('POST', body=body))

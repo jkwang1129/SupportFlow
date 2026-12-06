@@ -487,6 +487,10 @@ def decode_session_history(value: dict, source: RunInput, run: UUID) -> SessionH
                 if type(msg) is not dict or set(msg) != {'seq', 'sender_type', 'content', 'sent_at'}:
                     raise ValueError()
                 seq = msg['seq']
+                # Java serializes Long fields as decimal strings. Normalize the
+                # canonical wire form before verifying order and the proof hash.
+                if type(seq) is str and re.fullmatch(r'[1-9][0-9]{0,18}', seq):
+                    seq = int(seq)
                 if type(seq) is not int or not 1 <= seq <= 9223372036854775807 or seq <= last_seq:
                     raise ValueError()
                 last_seq = seq
