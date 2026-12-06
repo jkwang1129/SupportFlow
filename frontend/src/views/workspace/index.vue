@@ -845,7 +845,7 @@ const unreadMap = ref<Record<string, number>>({})
 const nowTick = ref(Date.now())
 
 const transferVisible = ref(false)
-const transferForm = ref<{ toAgentId?: number; remark: string }>({ remark: '' })
+const transferForm = ref<{ toAgentId?: string; remark: string }>({ remark: '' })
 const closeVisible = ref(false)
 const closeRemark = ref('')
 
@@ -945,7 +945,7 @@ const assistAgents = computed(() =>
 )
 const transferCandidates = computed(() =>
   members.value
-    .filter((member) => Number(member.userId) !== Number(userStore.userId))
+    .filter((member) => member.userId !== String(userStore.userId))
     .map((member) => {
       const status = agentOnline.value[String(member.userId)]
       const manual = agentStatuses.value[String(member.userId)]
@@ -1213,6 +1213,7 @@ async function handleMessage(message: RealtimeMessage) {
       // 智能路由把会话分给了我：切到"我的会话"、刷新列表、高亮这条会话
       const payload = message.data ?? {}
       const sessionNo = (payload.sessionNo as string | undefined) || message.sessionNo
+      const transferred = payload.reason === 'transfer'
       if (!sessionNo) {
         break
       }
@@ -1222,8 +1223,10 @@ async function handleMessage(message: RealtimeMessage) {
         void mergeLatestHistory(sessionNo)
       }
       ElNotification({
-        title: '已自动接入客户',
-        message: `智能路由把会话 ${sessionNo} 分配给了你，正在「我的会话」里等你接待`,
+        title: transferred ? '收到转接会话' : '已自动接入客户',
+        message: transferred
+          ? `会话 ${sessionNo} 已转接给你，请在「我的会话」中接待`
+          : `智能路由把会话 ${sessionNo} 分配给了你，正在「我的会话」里等你接待`,
         type: 'success',
         duration: 8000,
         onClick: () => {

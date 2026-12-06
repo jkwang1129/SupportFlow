@@ -10,6 +10,7 @@ import io.supportflow.customer.controller.session.SessionInternalController;
 import io.supportflow.customer.dto.internal.PublishBody;
 import io.supportflow.customer.dto.internal.PublishResultVO;
 import io.supportflow.customer.entity.Session;
+import io.supportflow.customer.internal.UserRoleClient;
 import io.supportflow.customer.service.notification.NotificationBroadcastService;
 import io.supportflow.customer.service.session.SessionService;
 import io.supportflow.customer.service.tenant.TenantSchemaUpgradeService;
@@ -62,7 +63,7 @@ class CustomerInternalAccessTest {
         sessions = mock(SessionService.class);
         notifications = mock(NotificationBroadcastService.class);
         var access = new CustomerInternalAccess(KEYS.get(Caller.REALTIME), KEYS.get(Caller.OPS), KEYS.get(Caller.TENANT));
-        mvc = MockMvcBuilders.standaloneSetup(new SessionInternalController(sessions),
+        mvc = MockMvcBuilders.standaloneSetup(new SessionInternalController(sessions, mock(UserRoleClient.class)),
                         new InternalNotificationController(notifications),
                         new InternalTenantSchemaController(mock(TenantSchemaUpgradeService.class)),
                         new UnclassifiedEndpoint())

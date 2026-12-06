@@ -35,15 +35,20 @@
     </select>
 
     <!-- The head row serializes publication within the tenant until the transaction commits. -->
-    <insert id="insertRoutingNotice">
+    <insert id="insertSessionStateNotice">
         WITH head AS (
             INSERT INTO realtime_routing_head (tenant_code, latest_seq) VALUES (#{tenantCode}, 1)
             ON CONFLICT (tenant_code) DO UPDATE SET latest_seq = realtime_routing_head.latest_seq + 1
             RETURNING latest_seq
         )
-        INSERT INTO realtime_routing_notice (tenant_code, seq, session_id, session_no, agent_id)
-        SELECT #{tenantCode}, head.latest_seq, #{sessionId}, #{sessionNo}, #{agentId} FROM head
+        INSERT INTO realtime_routing_notice (tenant_code, seq, session_id, session_no, agent_id, event_kind)
+        SELECT #{tenantCode}, head.latest_seq, #{sessionId}, #{sessionNo}, #{agentId,jdbcType=BIGINT}, #{change} FROM head
     </insert>
+
+    <update id="releaseToQueue">
+        UPDATE session SET agent_id = NULL, status = 1, update_time = CURRENT_TIMESTAMP
+         WHERE tenant_code = #{tenantCode} AND id = #{sessionId}
+    </update>
 
     <!-- 坐席工作台会话列表：左连客户档案，再用 LATERAL 取每个会话的最后一条消息 -->
     <select id="selectAgentSessions" resultType="java.util.Map">

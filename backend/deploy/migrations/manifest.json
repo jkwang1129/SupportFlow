@@ -24,6 +24,7 @@
     {"database":"customer_db","version":"021","name":"idempotent Ops alert notifications","source":"backend/deploy/migrations/sql/customer_db_021_ops_alert_notification_key.sql"},
     {"database":"customer_db","version":"022","name":"clustered realtime agent leases","source":"backend/deploy/migrations/sql/customer_db_022_realtime_agent_leases.sql"},
     {"database":"customer_db","version":"023","name":"durable realtime routing notices","source":"backend/deploy/migrations/sql/customer_db_023_realtime_routing_feed.sql"},
+    {"database":"customer_db","version":"024","name":"durable realtime session state notices","source":"backend/deploy/migrations/sql/customer_db_024_realtime_session_state.sql"},
     {"database":"billing_db","version":"001","name":"usage batch deduplication ledger","source":"backend/deploy/db-init/30-usage-batches.sql"},
     {"database":"billing_db","version":"002","name":"usage batch numeric delta reconciliation","source":"backend/deploy/migrations/sql/billing_db_002_usage_batch_reconciliation.sql"},
     {"database":"ai_db","version":"001","name":"adopt canonical AI baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/ai_db.json"},

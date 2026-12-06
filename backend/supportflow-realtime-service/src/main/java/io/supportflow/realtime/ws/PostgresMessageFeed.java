@@ -1,6 +1,7 @@
 package io.supportflow.realtime.ws;
 
 import io.supportflow.common.exception.BizException;
+import io.supportflow.common.realtime.SessionStateChange;
 import io.supportflow.realtime.client.SessionApiClient;
 import io.supportflow.realtime.dto.MessageView;
 import io.supportflow.realtime.dto.SessionInfo;
@@ -21,6 +22,7 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
@@ -32,9 +34,17 @@ public final class PostgresMessageFeed implements HealthIndicator {
     private static final Logger log = LoggerFactory.getLogger(PostgresMessageFeed.class);
     private static final int KEY_BATCH = 128;
     private static final int MESSAGE_PAGE = 100;
-    private static final String ROUTING_EVENTS = """
-            SELECT seq, session_id, session_no, agent_id FROM public.realtime_routing_notice
-            WHERE tenant_code = ? AND seq > ? ORDER BY seq LIMIT 100
+    private static final String SESSION_STATE_EVENTS = """
+            SELECT notice.seq, notice.session_id, notice.session_no, notice.agent_id, notice.event_kind,
+                   NOT EXISTS (
+                       SELECT FROM public.realtime_routing_notice newer
+                       WHERE newer.tenant_code = notice.tenant_code AND newer.session_id = notice.session_id
+                         AND newer.seq > notice.seq
+                   ) AS current_notice
+            FROM public.realtime_routing_notice notice
+            WHERE notice.tenant_code = ? AND notice.seq > ?
+              AND ((? AND notice.event_kind = 'ROUTED') OR (? AND notice.event_kind <> 'ROUTED'))
+            ORDER BY notice.seq LIMIT 100
             """;
     private static final String HEADS = """
             SELECT requested.ordinality, head.latest_seq
@@ -45,6 +55,7 @@ public final class PostgresMessageFeed implements HealthIndicator {
     private final String jdbcUrl;
     private final String password;
     private final boolean routingEnabled;
+    private final boolean sessionEventsEnabled;
     private final ConnectionRegistry registry;
     private final SessionApiClient sessionApi;
     private final ObjectProvider<RealtimeWebSocketHandler> handler;
@@ -56,16 +67,21 @@ public final class PostgresMessageFeed implements HealthIndicator {
             @Value("${SUPPORTFLOW_REALTIME_FEED_JDBC_URL:}") String jdbcUrl,
             @Value("${SUPPORTFLOW_REALTIME_FEED_DB_PASSWORD:}") String password,
             @Value("${SUPPORTFLOW_WS_CLUSTER_AGENT_ROUTING:false}") boolean routingEnabled,
+            @Value("${SUPPORTFLOW_WS_CLUSTER_SESSION_EVENTS:false}") boolean sessionEventsEnabled,
             ConnectionRegistry registry, SessionApiClient sessionApi,
             ObjectProvider<RealtimeWebSocketHandler> handler) {
         this.jdbcUrl = jdbcUrl;
         this.password = password;
         this.routingEnabled = routingEnabled;
+        this.sessionEventsEnabled = sessionEventsEnabled;
         this.registry = registry;
         this.sessionApi = sessionApi;
         this.handler = handler;
         if (enabled() && password.length() < 24) {
             throw new IllegalArgumentException("Realtime feed requires a dedicated PostgreSQL credential");
+        }
+        if (stateFeedEnabled() && !enabled()) {
+            throw new IllegalArgumentException("Session state feed requires a PostgreSQL connection");
         }
     }
 
@@ -73,8 +89,16 @@ public final class PostgresMessageFeed implements HealthIndicator {
         return !jdbcUrl.isBlank();
     }
 
+    public boolean sessionEventsEnabled() {
+        return sessionEventsEnabled;
+    }
+
+    private boolean stateFeedEnabled() {
+        return routingEnabled || sessionEventsEnabled;
+    }
+
     public long routingHead(String tenantCode) {
-        if (!routingEnabled) {
+        if (!stateFeedEnabled()) {
             return -1L;
         }
         try (Connection connection = DriverManager.getConnection(jdbcUrl, "supportflow_realtime_feed", password);
@@ -115,15 +139,15 @@ public final class PostgresMessageFeed implements HealthIndicator {
                     try (var statement = connection.createStatement()) {
                         statement.execute("LISTEN supportflow_message_committed");
                         statement.executeQuery("SELECT latest_seq FROM public.realtime_message_head LIMIT 0").close();
-                        if (routingEnabled) {
-                            statement.executeQuery("SELECT seq FROM public.realtime_routing_notice LIMIT 0").close();
+                        if (stateFeedEnabled()) {
+                            statement.executeQuery("SELECT event_kind FROM public.realtime_routing_notice LIMIT 0").close();
                         }
                     }
                     listening = true;
                     var postgres = connection.unwrap(PGConnection.class);
                     while (stopping.getCount() != 0) {
                         drain(connection);
-                        if (routingEnabled) {
+                        if (stateFeedEnabled()) {
                             drainRouting(connection);
                         }
                         if (postgres.getNotifications(750) != null && stopping.await(25, TimeUnit.MILLISECONDS)) {
@@ -146,15 +170,18 @@ public final class PostgresMessageFeed implements HealthIndicator {
     private void drainRouting(Connection connection) throws SQLException {
         var byTenant = registry.routingSubscribers().stream()
                 .collect(Collectors.groupingBy(client -> client.principal().tenantCode()));
-        try (var query = connection.prepareStatement(ROUTING_EVENTS)) {
+        try (var query = connection.prepareStatement(SESSION_STATE_EVENTS)) {
             for (var entry : byTenant.entrySet()) {
                 var clients = entry.getValue();
                 query.setString(1, entry.getKey());
                 query.setLong(2, clients.stream().mapToLong(ConnectionRegistry.Client::routingSequence).min().orElseThrow());
+                query.setBoolean(3, routingEnabled);
+                query.setBoolean(4, sessionEventsEnabled);
                 List<RoutingEvent> events = new ArrayList<>();
                 try (var rows = query.executeQuery()) {
                     while (rows.next()) {
-                        events.add(new RoutingEvent(rows.getLong(1), rows.getLong(2), rows.getString(3), rows.getLong(4)));
+                        events.add(new RoutingEvent(rows.getLong(1), rows.getLong(2), rows.getString(3),
+                                rows.getObject(4, Long.class), SessionStateChange.valueOf(rows.getString(5)), rows.getBoolean(6)));
                     }
                 }
                 deliverRouting(entry.getKey(), clients, events);
@@ -171,6 +198,10 @@ public final class PostgresMessageFeed implements HealthIndicator {
 
     private void deliverRouting(String tenant, List<ConnectionRegistry.Client> clients, List<RoutingEvent> events) {
         for (RoutingEvent event : events) {
+            if (!event.currentNotice()) {
+                advanceRouting(clients, event.sequence());
+                continue;
+            }
             var targets = clients.stream().filter(client -> client.routingSequence() < event.sequence())
                     .filter(client -> client.socket().isOpen())
                     .filter(client -> !client.principal().isVisitor()
@@ -191,16 +222,21 @@ public final class PostgresMessageFeed implements HealthIndicator {
                     return;
                 }
                 if (current != null && Long.valueOf(event.sessionId()).equals(current.sessionId())
-                        && Integer.valueOf(3).equals(current.status()) && Long.valueOf(event.agentId()).equals(current.agentId())) {
+                        && Integer.valueOf(event.change().status()).equals(current.status())
+                        && Objects.equals(event.agentId(), current.agentId())) {
                     for (var target : targets) {
-                        handler.getObject().sendCommittedAssignment(target, current);
+                        handler.getObject().sendCommittedSessionState(target, current, event.change());
                     }
                 }
             }
-            for (var client : clients) {
-                if (client.routingSequence() < event.sequence()) {
-                    client.advanceRouting(event.sequence());
-                }
+            advanceRouting(clients, event.sequence());
+        }
+    }
+
+    private void advanceRouting(List<ConnectionRegistry.Client> clients, long sequence) {
+        for (var client : clients) {
+            if (client.routingSequence() < sequence) {
+                client.advanceRouting(sequence);
             }
         }
     }
@@ -282,6 +318,7 @@ public final class PostgresMessageFeed implements HealthIndicator {
     }
 
     private record Watcher(ConnectionRegistry.Client client, LiveMessageCursor cursor) {}
-    private record RoutingEvent(long sequence, long sessionId, String sessionNo, long agentId) {}
+    private record RoutingEvent(long sequence, long sessionId, String sessionNo, Long agentId,
+                                SessionStateChange change, boolean currentNotice) {}
     private record WatchedSession(SessionKey key, long sessionId, List<Watcher> watchers) {}
 }

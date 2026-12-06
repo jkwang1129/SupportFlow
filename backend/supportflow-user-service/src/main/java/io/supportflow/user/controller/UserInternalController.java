@@ -97,4 +97,19 @@ public class UserInternalController {
         }
         return ApiResponse.ok(memberInviteService.roleCodesOf(caller.tenantCode(), userId));
     }
+
+    @GetMapping("/users/{userId}/session-transfer-eligible")
+    @InternalServiceEndpoint(
+            target = "user",
+            callers = {"CUSTOMER"},
+            scope = "user:roles:read",
+            tenantScoped = true
+    )
+    public ApiResponse<Boolean> sessionTransferEligible(@PathVariable long userId, HttpServletRequest request) {
+        InternalCallerContext caller = InternalCallerContext.from(request);
+        if (caller == null) {
+            throw new BizException(40303, "缺少租户认证上下文");
+        }
+        return ApiResponse.ok(memberInviteService.canReceiveSession(caller.tenantCode(), userId));
+    }
 }

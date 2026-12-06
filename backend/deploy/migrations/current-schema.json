@@ -10048,7 +10048,7 @@
               "default": null,
               "generated": "",
               "identity": "",
-              "not_null": true,
+              "not_null": false,
               "type": "bigint"
             },
             "created_at": {
@@ -10057,6 +10057,13 @@
               "identity": "",
               "not_null": true,
               "type": "timestamp with time zone"
+            },
+            "event_kind": {
+              "default": "'ROUTED'::character varying",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(24)"
             },
             "seq": {
               "default": null,
@@ -10088,6 +10095,7 @@
             }
           },
           "constraints": {
+            "ck_realtime_routing_notice_kind": "CHECK (((((event_kind)::text = ANY ((ARRAY['ROUTED'::character varying, 'CLAIM'::character varying, 'TRANSFER'::character varying])::text[])) AND (agent_id IS NOT NULL)) OR (((event_kind)::text = 'RELEASE'::text) AND (agent_id IS NULL)) OR ((event_kind)::text = ANY ((ARRAY['CLOSE'::character varying, 'TIMEOUT'::character varying])::text[]))))",
             "realtime_routing_notice_pkey": "PRIMARY KEY (tenant_code, seq)",
             "realtime_routing_notice_seq_check": "CHECK ((seq > 0))",
             "realtime_routing_notice_session_id_fkey": "FOREIGN KEY (session_id) REFERENCES session(id) ON DELETE CASCADE"
@@ -10095,6 +10103,10 @@
           "indexes": {
             "idx_realtime_routing_notice_retention": {
               "definition": "CREATE INDEX idx_realtime_routing_notice_retention ON public.realtime_routing_notice USING btree (created_at)",
+              "valid": true
+            },
+            "idx_realtime_routing_notice_session": {
+              "definition": "CREATE INDEX idx_realtime_routing_notice_session ON public.realtime_routing_notice USING btree (tenant_code, session_id, seq DESC)",
               "valid": true
             },
             "realtime_routing_notice_pkey": {
@@ -16025,6 +16037,10 @@
       {
         "checksum": "ee6f5569b8fbb42f1e1bc5e9bd3fa4e0af7a7f0d73aaadd8ee3a96a4f5df2a1a",
         "version": "023"
+      },
+      {
+        "checksum": "69907a75d999640eeef4ea9b419cf8b65495c7c31e75adfee4855aa7ad7045f6",
+        "version": "024"
       }
     ],
     "ops_db": [

@@ -1,6 +1,7 @@
 package io.supportflow.realtime.ws;
 
 import io.supportflow.common.exception.BizException;
+import io.supportflow.common.realtime.SessionStateChange;
 import io.supportflow.common.logging.LogSanitizer;
 import io.supportflow.realtime.client.SessionApiClient;
 import io.supportflow.realtime.config.RealtimeProperties;
@@ -206,7 +207,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         }
     }
 
-    void sendCommittedAssignment(ConnectionRegistry.Client client, SessionInfo session) {
+    void sendCommittedSessionState(ConnectionRegistry.Client client, SessionInfo session, SessionStateChange change) {
         var principal = client.principal();
         if (!session.tenantCode().equals(principal.tenantCode())
                 || (principal.isVisitor() && !session.sessionNo().equals(principal.sessionNo()))) {
@@ -216,10 +217,11 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         boolean sent = send(socket, RealtimeMessage.withData("SESSION", session.sessionNo(), session));
         if (sent && !principal.isVisitor()) {
             sent = send(socket, RealtimeMessage.withData("QUEUE", session.sessionNo(),
-                    Map.of("sessionNo", session.sessionNo(), "reason", "SESSION_CLAIMED")));
-            if (sent && Long.valueOf(principal.id()).equals(session.agentId())) {
+                    Map.of("sessionNo", session.sessionNo(), "reason", change.queueReason())));
+            if (sent && change.assignmentReason() != null && Long.valueOf(principal.id()).equals(session.agentId())) {
                 sent = send(socket, RealtimeMessage.withData("ASSIGNED", session.sessionNo(),
-                        Map.of("sessionNo", session.sessionNo(), "agentId", principal.id(), "reason", "routing")));
+                        Map.of("sessionNo", session.sessionNo(), "agentId", principal.id(),
+                                "reason", change.assignmentReason())));
             }
         }
         if (!sent) {
@@ -695,8 +697,10 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         if (closed == null) {
             return;
         }
-        broadcastSession(key.tenantCode(), key.sessionNo(), closed);
-        notifySessionChanged(key.tenantCode(), key.sessionNo(), "SESSION_CLOSED_BY_TIMEOUT", null);
+        if (!messageFeed.sessionEventsEnabled()) {
+            broadcastSession(key.tenantCode(), key.sessionNo(), closed);
+            notifySessionChanged(key.tenantCode(), key.sessionNo(), "SESSION_CLOSED_BY_TIMEOUT", null);
+        }
         broadcastAgents(key.tenantCode());
         log.info("访客离线超时，会话已自动结束 tenant={} sessionNo={} 离线时长={} 分钟",
                 key.tenantCode(), key.sessionNo(), visitorOfflineCloseMinutes);
@@ -876,10 +880,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         if (messageFeed.enabled() && client.liveMessages(key) == null && session.sessionId() != null) {
             client.watchLiveMessages(key, session.sessionId(), Math.max(0, lastSequence(session) - 1));
         }
-        broadcastSession(principal.tenantCode(), sessionNo, session);
-        // "人工客服已接入"这类系统提示要立刻出现在双方的对话窗口里，不能等刷新
-        broadcastLatestMessage(principal.tenantCode(), sessionNo);
-        broadcastAgents(principal.tenantCode());
+        refreshAfterManualChange(session, true);
         log.info("坐席认领会话 tenant={} sessionNo={} agentId={}", principal.tenantCode(), sessionNo, principal.id());
     }
 
@@ -890,8 +891,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         RealtimePrincipal principal = requireAgent(client);
         String sessionNo = resolveSessionNo(principal, inbound.sessionNo());
         SessionInfo session = sessionApi.release(principal.tenantCode(), sessionNo, principal.id());
-        broadcastSession(principal.tenantCode(), sessionNo, session);
-        broadcastAgents(principal.tenantCode());
+        refreshAfterManualChange(session, false);
     }
 
     /**
@@ -905,9 +905,7 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         }
         SessionInfo session = sessionApi.transfer(
                 principal.tenantCode(), sessionNo, principal.id(), inbound.toAgentId(), inbound.remark());
-        broadcastSession(principal.tenantCode(), sessionNo, session);
-        broadcastLatestMessage(principal.tenantCode(), sessionNo);
-        broadcastAgents(principal.tenantCode());
+        refreshAfterManualChange(session, true);
         log.info("会话转接 tenant={} sessionNo={} from={} to={}",
                 principal.tenantCode(), sessionNo, principal.id(), inbound.toAgentId());
     }
@@ -920,9 +918,17 @@ public class RealtimeWebSocketHandler extends TextWebSocketHandler {
         String sessionNo = resolveSessionNo(principal, inbound.sessionNo());
         SessionInfo session = sessionApi.close(
                 principal.tenantCode(), sessionNo, principal.id(), inbound.remark());
-        broadcastSession(principal.tenantCode(), sessionNo, session);
-        broadcastLatestMessage(principal.tenantCode(), sessionNo);
-        broadcastAgents(principal.tenantCode());
+        refreshAfterManualChange(session, true);
+    }
+
+    private void refreshAfterManualChange(SessionInfo session, boolean systemMessage) {
+        if (!messageFeed.sessionEventsEnabled()) {
+            broadcastSession(session.tenantCode(), session.sessionNo(), session);
+            if (systemMessage) {
+                broadcastLatestMessage(session.tenantCode(), session.sessionNo());
+            }
+        }
+        broadcastAgents(session.tenantCode());
     }
 
     /**

@@ -1,6 +1,7 @@
 package io.supportflow.customer.mapper;
 
 import io.supportflow.customer.entity.Session;
+import io.supportflow.common.realtime.SessionStateChange;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -29,8 +30,11 @@ public interface SessionMapper extends BaseMapper<Session> {
 
     Long lockRoutingSeat(@Param("tenantCode") String tenantCode, @Param("agentId") Long agentId);
 
-    void insertRoutingNotice(@Param("tenantCode") String tenantCode, @Param("sessionId") Long sessionId,
-                             @Param("sessionNo") String sessionNo, @Param("agentId") Long agentId);
+    void insertSessionStateNotice(@Param("tenantCode") String tenantCode, @Param("sessionId") Long sessionId,
+                                  @Param("sessionNo") String sessionNo, @Param("agentId") Long agentId,
+                                  @Param("change") SessionStateChange change);
+
+    void releaseToQueue(@Param("tenantCode") String tenantCode, @Param("sessionId") Long sessionId);
 
     /**
      * 坐席工作台的会话列表：带客户名与最后一条消息（SQL 见 SessionMapper.xml）。

@@ -1,5 +1,6 @@
 package io.supportflow.user.service;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import io.supportflow.common.auth.LoginUser;
 import io.supportflow.common.exception.BizException;
 import io.supportflow.common.id.SnowflakeIdGenerator;
@@ -653,14 +654,22 @@ public class MemberInviteService {
      */
     public List<ColleagueVO> colleagues(LoginUser user) {
         String tenant = tenantOf(user);
-        return sysUserMapper.selectList(Wrappers.<SysUser>lambdaQuery()
-                        .eq(SysUser::getTenantCode, tenant)
-                        .eq(SysUser::getUserType, UserType.ENTERPRISE.getCode())
-                        .eq(SysUser::getDeleted, false)
-                        .orderByAsc(SysUser::getId))
+        return sysUserMapper.selectList(activeColleagues(tenant).orderByAsc(SysUser::getId))
                 .stream()
                 .map(item -> new ColleagueVO(item.getId(), item.getName(), item.getUserNo(), item.getAvatar()))
                 .toList();
+    }
+
+    public boolean canReceiveSession(String tenantCode, long userId) {
+        return sysUserMapper.exists(activeColleagues(tenantCode).eq(SysUser::getId, userId));
+    }
+
+    private LambdaQueryWrapper<SysUser> activeColleagues(String tenantCode) {
+        return Wrappers.<SysUser>lambdaQuery()
+                .eq(SysUser::getTenantCode, tenantCode)
+                .eq(SysUser::getUserType, UserType.ENTERPRISE.getCode())
+                .eq(SysUser::getStatus, UserStatus.NORMAL.getCode())
+                .eq(SysUser::getDeleted, false);
     }
 
     private String statusText(int status) {

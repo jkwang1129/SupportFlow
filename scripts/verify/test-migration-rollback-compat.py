@@ -55,6 +55,13 @@ def main() -> int:
                 "VALUES('ROLLBACK_A',%s,881002,881001,'RB_S1',1,'visitor-session:881001','tr-rb-1','runtime-v1')",
                 (pre_event_id,),
             )
+            conn.execute("""
+                INSERT INTO realtime_routing_head (tenant_code, latest_seq) VALUES ('ROLLBACK_A', 1)
+                """)
+            conn.execute("""
+                INSERT INTO realtime_routing_notice (tenant_code, seq, session_id, session_no, agent_id)
+                VALUES ('ROLLBACK_A', 1, 881001, 'RB_S1', 881030)
+                """)
 
         with connect("ai_db") as conn:
             conn.execute(
@@ -151,6 +158,15 @@ def main() -> int:
                 SELECT has_table_privilege(current_user, 'public.realtime_routing_notice', 'INSERT'),
                        has_table_privilege(current_user, 'public.realtime_routing_notice', 'SELECT')
                 """).fetchone() == (True, False)
+            cconn.execute("""
+                WITH head AS (
+                    INSERT INTO realtime_routing_head (tenant_code, latest_seq) VALUES ('ROLLBACK_A', 1)
+                    ON CONFLICT (tenant_code) DO UPDATE SET latest_seq = realtime_routing_head.latest_seq + 1
+                    RETURNING latest_seq
+                )
+                INSERT INTO realtime_routing_notice (tenant_code, seq, session_id, session_no, agent_id)
+                SELECT 'ROLLBACK_A', head.latest_seq, 881001, 'RB_S1', 881030 FROM head
+                """)
             row = cconn.execute(
                 "SELECT event_id, trace_id, traceparent FROM agent_event_outbox WHERE tenant_code='ROLLBACK_A' AND event_id=%s",
                 (pre_event_id,),
@@ -170,6 +186,12 @@ def main() -> int:
                 VALUES (881012, 'ROLLBACK_A', 3, 'Rollback client notice', 2, CURRENT_TIMESTAMP)
                 """)
             assert cconn.execute("SELECT ops_alert_event_id FROM notification WHERE id=881012").fetchone() == (None,)
+
+        with connect("customer_db") as conn:
+            assert conn.execute("""
+                SELECT seq, event_kind FROM realtime_routing_notice
+                 WHERE tenant_code='ROLLBACK_A' AND session_id=881001 ORDER BY seq
+                """).fetchall() == [(1, "ROUTED"), (2, "ROUTED")]
 
         with psycopg.connect(ops_dsn) as oconn:
             oconn.execute("""

@@ -2,6 +2,7 @@ package io.supportflow.customer.controller.session;
 
 import io.supportflow.common.api.ApiResponse;
 import io.supportflow.common.auth.CustomerInternalCredential.Caller;
+import io.supportflow.common.exception.BizException;
 import io.supportflow.customer.dto.session.AgentBody;
 import io.supportflow.customer.dto.session.AgentLoadVO;
 import io.supportflow.customer.dto.session.AppendBody;
@@ -10,6 +11,7 @@ import io.supportflow.customer.dto.session.MessageVO;
 import io.supportflow.customer.dto.session.SessionInfo;
 import io.supportflow.customer.dto.session.TransferBody;
 import io.supportflow.customer.entity.Session;
+import io.supportflow.customer.internal.UserRoleClient;
 import io.supportflow.customer.security.CustomerInternalCall;
 import io.supportflow.customer.security.InternalCustomerEndpoint;
 import io.supportflow.customer.service.session.SessionService;
@@ -38,13 +40,15 @@ import java.util.List;
 public class SessionInternalController {
 
     private final SessionService sessionService;
+    private final UserRoleClient userRoles;
     @Value("${SUPPORTFLOW_WS_CLUSTER_PRESENCE:false}")
     private boolean clusteredPresence;
     @Value("${SUPPORTFLOW_WS_VISITOR_OFFLINE_CLOSE_MINUTES:10}")
     private int visitorOfflineCloseMinutes;
 
-    public SessionInternalController(SessionService sessionService) {
+    public SessionInternalController(SessionService sessionService, UserRoleClient userRoles) {
         this.sessionService = sessionService;
+        this.userRoles = userRoles;
     }
 
     /**
@@ -133,8 +137,17 @@ public class SessionInternalController {
             @PathVariable String sessionNo,
             @Valid @RequestBody TransferBody body
     ) {
-        return call.inTenant(body.tenantCode(), () -> ApiResponse.ok(toInfo(sessionService.transferSession(
-                body.tenantCode(), sessionNo, body.fromAgentId(), body.toAgentId(), body.remark()))));
+        return call.inTenant(body.tenantCode(), () -> {
+            Boolean eligible = userRoles.canReceiveSession(body.toAgentId(), body.tenantCode());
+            if (eligible == null) {
+                throw new BizException(50308, "暂时无法验证转接坐席，请重试");
+            }
+            if (!eligible) {
+                throw new BizException(40301, "转接坐席不可用");
+            }
+            return ApiResponse.ok(toInfo(sessionService.transferSession(
+                    body.tenantCode(), sessionNo, body.fromAgentId(), body.toAgentId(), body.remark())));
+        });
     }
 
     /**

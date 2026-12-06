@@ -19,7 +19,7 @@ export interface RealtimeMessage {
   content?: string
   beforeId?: number
   /** 转接目标坐席 */
-  toAgentId?: number
+  toAgentId?: string
   /** 转接原因 / 结束小结 */
   remark?: string
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

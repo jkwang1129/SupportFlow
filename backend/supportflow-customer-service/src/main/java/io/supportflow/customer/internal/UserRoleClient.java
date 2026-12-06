@@ -69,4 +69,19 @@ public class UserRoleClient {
             return null;
         }
     }
+
+    public Boolean canReceiveSession(long userId, String tenantCode) {
+        try {
+            ApiResponse<Boolean> response = restClient.get()
+                    .uri("/api/user/internal/users/{userId}/session-transfer-eligible", userId)
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
+                    .retrieve()
+                    .body(new ParameterizedTypeReference<>() {
+                    });
+            return response == null ? null : response.data();
+        } catch (Exception e) {
+            log.warn("无法校验转接坐席 errorType={}", e.getClass().getSimpleName());
+            return null;
+        }
+    }
 }

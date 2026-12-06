@@ -7,6 +7,7 @@ import io.supportflow.common.auth.LoginUser;
 import io.supportflow.common.exception.BizException;
 import io.supportflow.common.id.SnowflakeIdGenerator;
 import io.supportflow.common.logging.LogSanitizer;
+import io.supportflow.common.realtime.SessionStateChange;
 import io.supportflow.common.web.RequestUtils;
 import io.supportflow.customer.dto.bot.BotProfile;
 import io.supportflow.customer.dto.bot.VisionResult;
@@ -56,6 +57,7 @@ import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.beans.factory.ObjectProvider;
@@ -88,8 +90,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 @Service
 public class SessionService {
-    @org.springframework.beans.factory.annotation.Value("${SUPPORTFLOW_WS_CLUSTER_AGENT_ROUTING:false}")
+    @Value("${SUPPORTFLOW_WS_CLUSTER_AGENT_ROUTING:false}")
     private boolean clusteredRouting;
+    @Value("${SUPPORTFLOW_WS_CLUSTER_SESSION_EVENTS:false}")
+    private boolean clusteredSessionEvents;
 
     private static final Logger log = LoggerFactory.getLogger(SessionService.class);
 
@@ -1081,9 +1085,7 @@ public class SessionService {
         session.setStatus(STATUS_AGENT);
         recordEvent(tenantCode, session.getId(), EVENT_ASSIGN, agentId, QUEUE_TARGET, String.valueOf(agentId),
                 byRouting ? "智能路由自动分配" : "坐席接入");
-        if (guardSeat) {
-            sessionMapper.insertRoutingNotice(tenantCode, session.getId(), sessionNo, agentId);
-        }
+        publishSessionState(session, byRouting ? SessionStateChange.ROUTED : SessionStateChange.CLAIM);
         appendSystemMessage(tenantCode, session, "人工客服已接入，很高兴为您服务");
         log.info("坐席认领会话 tenant={} sessionNo={} agentId={} 来源={}",
                 tenantCode, sessionNo, agentId, byRouting ? "智能路由" : "人工");
@@ -1268,22 +1270,21 @@ public class SessionService {
      */
     @Transactional
     public Session releaseSession(String tenantCode, String sessionNo, Long agentId) {
-        Session session = requireSession(tenantCode, sessionNo);
+        Session session = requireLockedSession(tenantCode, sessionNo);
         if (Integer.valueOf(STATUS_CLOSED).equals(session.getStatus())) {
             throw new BizException(40301, "会话已结束");
         }
         if (session.getAgentId() != null && !session.getAgentId().equals(agentId)) {
             throw new BizException(40301, "只有当前接待客服可以退回队列");
         }
-        Session update = new Session();
-        update.setId(session.getId());
-        update.setAgentId(null);
-        update.setStatus(STATUS_QUEUING);
-        update.setUpdateTime(LocalDateTime.now());
-        sessionMapper.updateById(update);
+        if (session.getAgentId() == null && Integer.valueOf(STATUS_QUEUING).equals(session.getStatus())) {
+            return session;
+        }
+        sessionMapper.releaseToQueue(tenantCode, session.getId());
         session.setAgentId(null);
         session.setStatus(STATUS_QUEUING);
         recordEvent(tenantCode, session.getId(), EVENT_TRANSFER, agentId, String.valueOf(agentId), QUEUE_TARGET, "退回队列");
+        publishSessionState(session, SessionStateChange.RELEASE);
         appendSystemMessage(tenantCode, session, "会话已退回待接待队列");
         log.info("会话退回队列 tenant={} sessionNo={} agentId={}", tenantCode, sessionNo, agentId);
         return session;
@@ -1306,7 +1307,7 @@ public class SessionService {
         if (toAgentId.equals(fromAgentId)) {
             throw new BizException(40001, "不能转接给自己");
         }
-        Session session = requireSession(tenantCode, sessionNo);
+        Session session = requireLockedSession(tenantCode, sessionNo);
         if (Integer.valueOf(STATUS_CLOSED).equals(session.getStatus())) {
             throw new BizException(40301, "会话已结束");
         }
@@ -1323,6 +1324,7 @@ public class SessionService {
         session.setStatus(STATUS_AGENT);
         recordEvent(tenantCode, session.getId(), EVENT_TRANSFER, fromAgentId,
                 String.valueOf(fromAgentId), String.valueOf(toAgentId), trimRemark(remark));
+        publishSessionState(session, SessionStateChange.TRANSFER);
         appendSystemMessage(tenantCode, session, "会话已转接给其他客服，请稍候");
         log.info("会话转接 tenant={} sessionNo={} from={} to={}", tenantCode, sessionNo, fromAgentId, toAgentId);
         return session;
@@ -1333,8 +1335,12 @@ public class SessionService {
      */
     @Transactional
     public Session closeSession(String tenantCode, String sessionNo, Long operatorId, String remark) {
-        Session session = requireSession(tenantCode, sessionNo);
-        return closeSession(tenantCode, session, operatorId, remark);
+        Session session = requireLockedSession(tenantCode, sessionNo);
+        if (Integer.valueOf(STATUS_CLOSED).equals(session.getStatus())) {
+            return session;
+        }
+        return closeSession(tenantCode, session, operatorId, remark,
+                Long.valueOf(0).equals(operatorId) ? SessionStateChange.TIMEOUT : SessionStateChange.CLOSE);
     }
 
     @Transactional
@@ -1348,10 +1354,12 @@ public class SessionService {
                 || !sessionMapper.visitorOffline(tenantCode, locked.getId(), minutes)) {
             return null;
         }
-        return closeSession(tenantCode, locked, 0L, "客户已离线超过 " + minutes + " 分钟，系统自动结束会话");
+        return closeSession(tenantCode, locked, 0L, "客户已离线超过 " + minutes + " 分钟，系统自动结束会话",
+                SessionStateChange.TIMEOUT);
     }
 
-    private Session closeSession(String tenantCode, Session session, Long operatorId, String remark) {
+    private Session closeSession(String tenantCode, Session session, Long operatorId, String remark,
+                                 SessionStateChange change) {
         String sessionNo = session.getSessionNo();
         LocalDateTime now = LocalDateTime.now();
         Session update = new Session();
@@ -1363,6 +1371,7 @@ public class SessionService {
         session.setStatus(STATUS_CLOSED);
         session.setEndTime(now);
         recordEvent(tenantCode, session.getId(), EVENT_CLOSE, operatorId, null, null, trimRemark(remark));
+        publishSessionState(session, change);
         appendSystemMessage(tenantCode, session, "本次会话已结束，感谢您的咨询");
         // 客户 360：会话结束也是一条动态（轨迹里能看到详情，动态里能看到"来过"）
         dynamics.record(tenantCode, session.getCustomerId(), CustomerDynamics.SESSION_END,
@@ -1375,6 +1384,22 @@ public class SessionService {
         cancelDurableRunsAfterCommit(tenantCode, sessionNo);
         log.info("会话已结束 tenant={} sessionNo={} operator={}", tenantCode, sessionNo, operatorId);
         return session;
+    }
+
+    private Session requireLockedSession(String tenantCode, String sessionNo) {
+        Session session = requireSession(tenantCode, sessionNo);
+        Session locked = sessionMapper.lockForMessage(tenantCode, session.getId());
+        if (locked == null) {
+            throw new BizException(40401, "会话不存在");
+        }
+        return locked;
+    }
+
+    private void publishSessionState(Session session, SessionStateChange change) {
+        if (change == SessionStateChange.ROUTED ? clusteredRouting : clusteredSessionEvents) {
+            sessionMapper.insertSessionStateNotice(session.getTenantCode(), session.getId(), session.getSessionNo(),
+                    session.getAgentId(), change);
+        }
     }
 
     private void cancelDurableRunsAfterCommit(String tenantCode, String sessionNo) {

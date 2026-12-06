@@ -30,7 +30,7 @@ class WebSocketTenantIsolationTest {
         SessionApiClient sessionApi = mock(SessionApiClient.class);
         RealtimeProperties properties = new RealtimeProperties();
         RealtimeWebSocketHandler handler = new RealtimeWebSocketHandler(
-                registry, sessionApi, properties, new PostgresMessageFeed("", "", false, registry, sessionApi, null),
+                registry, sessionApi, properties, new PostgresMessageFeed("", "", false, false, registry, sessionApi, null),
                 new PostgresSocketPresence(false, false, "", "", registry), 1);
 
         SessionInfo sessionA = new SessionInfo(SHARED_SESSION_NO, "TENANT_A", 101L, 2, null, 11L, "2026-12-04T00:00:00", null, 1L);
