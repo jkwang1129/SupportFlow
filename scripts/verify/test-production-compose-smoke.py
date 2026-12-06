@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from base64 import b64encode
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -95,6 +96,9 @@ def synthetic_model() -> None:
     primary_mode = 'fault'
     api_provider_calls = {'qwen': [], 'deepseek': []}
     api_primary_mode = 'fault'
+    ingestion_auth = os.getenv('SUPPORTFLOW_SMOKE_INGESTION_AUTH')
+    exported_batches = []
+    export_lock = Lock()
 
     class ModelHandler(BaseHTTPRequestHandler):
         def respond(self, value):
@@ -106,6 +110,10 @@ def synthetic_model() -> None:
             self.wfile.write(payload)
 
         def do_GET(self):
+            if self.path == '/test-exported-traces' and ingestion_auth:
+                with export_lock:
+                    self.respond(exported_batches)
+                return
             if self.path == '/test-api-provider-failure':
                 with provider_lock:
                     self.respond(api_provider_calls)
@@ -131,7 +139,14 @@ def synthetic_model() -> None:
                 self.send_error(400)
                 return
             body = json.loads(self.rfile.read(size))
-            if self.path == '/test-api-provider-failure':
+            if self.path == '/api/public/ingestion' and ingestion_auth:
+                if self.headers.get('Authorization') != ingestion_auth:
+                    self.send_error(401)
+                    return
+                with export_lock:
+                    exported_batches.append(body)
+                self.respond({})
+            elif self.path == '/test-api-provider-failure':
                 with provider_lock:
                     api_primary_mode = body['mode']
                 self.respond({})
@@ -272,7 +287,8 @@ def test_environment() -> dict[str, str]:
 def write_override(path: Path, project: str, image_project: str | None, monitoring: bool, coordination: bool,
                    billing_schedule: bool, rollback_project: str | None, realtime_feed: bool,
                    ops_schedule: bool, agent_routing: bool, session_state: bool, worker_recovery: bool,
-                   side_effect_recovery: bool, model_failure: bool, api_model_failure: bool) -> None:
+                   side_effect_recovery: bool, model_failure: bool, api_model_failure: bool,
+                   security_isolation: bool) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -295,7 +311,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
             services.setdefault(name, {})['image'] = f'{image_project}-{image_service}'
     if monitoring:
         services['prometheus'] = {'ports': ['127.0.0.1::9090'], 'networks': ['supportflow-internal', 'smoke-edge']}
-    if monitoring or worker_recovery or model_failure or api_model_failure:
+    if monitoring or worker_recovery or model_failure or api_model_failure or security_isolation:
         services['synthetic-model']['ports'] = ['127.0.0.1::9088']
         services['synthetic-model']['networks'].append('smoke-edge')
     if coordination:
@@ -313,7 +329,11 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
         for service in ROLLBACK_APPS:
             variable = image_variable(service)
             services[service]['image'] = '${' + variable + ':-' + services[service]['image'] + '}'
-    if realtime_feed or agent_routing or session_state:
+    if security_isolation:
+        services['synthetic-model']['environment'] = {
+            'SUPPORTFLOW_SMOKE_INGESTION_AUTH': '${SUPPORTFLOW_SMOKE_INGESTION_AUTH:?Set the fixture ingestion auth}',
+        }
+    if realtime_feed or agent_routing or session_state or security_isolation:
         services.setdefault('realtime-service', {}).update({
             'ports': ['127.0.0.1::9096'], 'networks': ['supportflow-internal', 'smoke-edge'],
         })
@@ -362,15 +382,20 @@ def run(project: str, directory: Path, image_project: str | None,
         rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool,
         agent_routing: bool, session_state: bool, knowledge_release: bool, agent_loop: bool,
         hitl: bool, worker_recovery: bool, side_effect_recovery: bool, model_failure: bool,
-        api_model_failure: bool) -> dict:
+        api_model_failure: bool, security_isolation: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
                    realtime_feed, ops_schedule, agent_routing, session_state, worker_recovery, side_effect_recovery,
-                   model_failure, api_model_failure)
+                   model_failure, api_model_failure, security_isolation)
     environment = test_environment()
+    if security_isolation:
+        environment.update(LANGFUSE_BASE_URL='http://synthetic-model:9088',
+                           LANGFUSE_PUBLIC_KEY=secrets.token_hex(24), LANGFUSE_SECRET_KEY=secrets.token_hex(24))
+        ingestion_credentials = (environment['LANGFUSE_PUBLIC_KEY'] + ':' + environment['LANGFUSE_SECRET_KEY']).encode()
+        environment['SUPPORTFLOW_SMOKE_INGESTION_AUTH'] = 'Basic ' + b64encode(ingestion_credentials).decode('ascii')
     if model_failure or api_model_failure:
         environment.update(SUPPORTFLOW_AI_DEEPSEEK_API_KEY=secrets.token_hex(24),
                            SUPPORTFLOW_AI_DEEPSEEK_BASE_URL='http://synthetic-model:9088/fallback/v1')
@@ -580,6 +605,12 @@ def run(project: str, directory: Path, image_project: str | None,
                 from fixtures.compose_model_failure_fixture import verify_model_failure
                 model_failure_evidence = verify_model_failure(docker, port('synthetic-model', 9088), client, dsn,
                                                               tenant, tenant_code, tenant_channel, visitor_tokens)
+            if security_isolation:
+                from fixtures.compose_security_isolation_fixture import verify_security_isolation
+                security_evidence = verify_security_isolation(
+                    docker, port, client, environment, dsn,
+                    (tenant_code, control_code), (tenant_channel, control_channel), (tenant, control), visitor_tokens,
+                )
             if rotation:
                 from fixtures.compose_rotation_fixture import rotate_jwt, rotate_runtime_signing
                 previous_runtime_key = rotate_runtime_signing(docker, environment)
@@ -703,6 +734,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['model_failure'] = model_failure_evidence
         if api_model_failure:
             result['api_model_failure'] = api_model_evidence
+        if security_isolation:
+            result['security_isolation'] = security_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -721,7 +754,8 @@ def run(project: str, directory: Path, image_project: str | None,
     except Exception:
         logs = docker('logs', '--no-color', '--tail', '28', capture_output=True, profile=diagnostic_profiles).stdout
         for key, value in environment.items():
-            if key.startswith('SUPPORTFLOW_') and len(value) >= 24 and key.endswith(('_PASSWORD', '_SECRET', '_KEY')):
+            if (key.startswith(('SUPPORTFLOW_', 'LANGFUSE_')) and len(value) >= 24
+                    and key.endswith(('_PASSWORD', '_SECRET', '_KEY', '_AUTH'))):
                 logs = logs.replace(value, '[redacted]')
         logs = re.sub(r'(?i)([?&]token=)[^&\s"]+', r'\1[redacted]', logs)
         print(logs, file=sys.stderr)
@@ -750,6 +784,7 @@ def main():
     parser.add_argument('--side-effect-recovery', action='store_true', help='Lose write confirmations and reconcile actual receipts')
     parser.add_argument('--model-failure', action='store_true', help='Verify timeout, rate limit, failover and circuit recovery')
     parser.add_argument('--api-model-failure', action='store_true', help='Verify explicitly scoped business API fallback')
+    parser.add_argument('--security-isolation', action='store_true', help='Correlate tenant isolation across live services')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -763,7 +798,7 @@ def main():
                      options.rollback_image_project, options.customer_schedule, options.realtime_feed,
                      options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release,
                      options.agent_loop, options.hitl, options.worker_recovery, options.side_effect_recovery,
-                     options.model_failure, options.api_model_failure)
+                     options.model_failure, options.api_model_failure, options.security_isolation)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
