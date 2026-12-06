@@ -55,6 +55,8 @@ Ops 告警通知使用 `customer_db_021` 和 `ops_db_004`。迁移后先部署�
 
 新版 Host 试点新增 Run 的准入上限为 48 个总步骤、11 次模型尝试和 28 个工具步骤。工具步骤涵盖结果读取、报告前的重新授权及写回，模型尝试包括向量调用。Run 保留首次准入的预算和截止时间，灰度切换和旧版准入端收到重复投递时复用原 Run。发布前用 `test-production-compose-smoke.py --agent-loop` 验证真实业务读取、模型决策和访客回复。
 
+审批试点在同一租户启用 AI 的提案、工单执行和审批查询，以及客服侧的审批、建单和通知配置。生产 Compose 的 `runtime` Profile 负责提交提案，`approval` Profile 只消费已批准的任务。使用 `test-production-compose-smoke.py --agent-loop --hitl` 复验主管权限、普通 Worker 停止后的恢复、单次建单和访客通知。
+
 ## 4. 安全回滚规程
 
 - **应用版本回滚**：直接回退 Java / AI 服务镜像版本重拉容器；数据库结构严格遵循 Expand-and-Contract（只增可空列与受控扩展），历史版本应用可直接兼容最新 Schema（见 `scripts/verify/test-migration-rollback-compat.py` 演练验证）。
