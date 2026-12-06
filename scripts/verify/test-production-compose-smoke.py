@@ -511,7 +511,9 @@ def run(project: str, directory: Path, image_project: str | None,
     diagnostic_profiles = ('runtime', 'approval') if hitl or side_effect_recovery else ('runtime',)
     try:
         if not image_project:
-            docker('build')
+            # Build every selected image before exposing the ephemeral browser port.
+            # Rebuilding the frontend when adding Runtime can replace that port mid-test.
+            docker('build', profile=diagnostic_profiles)
         docker(*up)
         frontend_port = port('frontend', 8080)
         database_port = port('postgres', 5432)
@@ -594,10 +596,7 @@ def run(project: str, directory: Path, image_project: str | None,
                 SUPPORTFLOW_BOT_RUNTIME_DISPATCH_TENANT=tenant_code,
                 SUPPORTFLOW_RUNTIME_WORKER_TENANT=tenant_code,
             )
-            if image_project:
-                docker('up', '-d', '--wait', '--wait-timeout', '200', '--no-build', profile='runtime')
-            else:
-                docker('up', '-d', '--wait', '--wait-timeout', '200', '--build', profile='runtime')
+            docker(*up, profile='runtime')
             durable = ask(tenant_channel, "你好")
             handoff = ask(tenant_channel, "请转人工客服")
             excluded = ask(control_channel, "你好")
@@ -655,15 +654,13 @@ def run(project: str, directory: Path, image_project: str | None,
             if hitl:
                 from fixtures.compose_hitl_fixture import verify_hitl
                 hitl_evidence = verify_hitl(docker, client, dsn, tenant, control, tenant_code, tenant_channel,
-                                            visitor_tokens, build_images=image_project is None)
+                                            visitor_tokens)
             if worker_recovery:
                 from fixtures.compose_worker_recovery_fixture import verify_worker_recovery
                 recovery_evidence = verify_worker_recovery(docker, port('synthetic-model', 9088), client, dsn,
                                                            tenant, tenant_code, tenant_channel, visitor_tokens)
             if side_effect_recovery:
                 from fixtures.compose_side_effect_fixture import verify_side_effect_recovery
-                if not hitl and not image_project:
-                    docker('build', 'ai-approval-worker', profile='approval')
                 side_effect_evidence = verify_side_effect_recovery(docker, port('runtime-fault-proxy', 9097),
                                                                   environment, client, dsn, tenant, tenant_code,
                                                                   tenant_channel, visitor_tokens)

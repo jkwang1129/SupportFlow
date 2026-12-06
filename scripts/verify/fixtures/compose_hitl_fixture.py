@@ -61,9 +61,7 @@ def timeline_events(client, path, reviewer, cursor=0):
         assert page['events'], 'A non-final timeline page must advance its cursor'
 
 
-def verify_hitl(docker, client, dsn, owner, foreign, tenant, channel, observed_tokens, *, build_images):
-    if build_images:
-        docker('build', 'ai-approval-worker', profile='approval')
+def verify_hitl(docker, client, dsn, owner, foreign, tenant, channel, observed_tokens):
     for account in (owner, foreign):
         assert client.api('GET', '/user/members/access', account)['roleCode'] == 'ADMIN'
     supervisor, agent = (invite(client, owner, role) for role in ('SUPERVISOR', 'AGENT'))
