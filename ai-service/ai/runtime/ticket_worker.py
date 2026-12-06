@@ -13,6 +13,7 @@ from ..config import get_settings
 from ..core.context_engine import ContextEngine, TokenBudgetManager, ToolResultPruner
 from ..core.llm_chat import provider_conf
 from ..core.schema_guard import runtime_missing
+from ..core.telemetry import configure_otel_sdk
 from .agent_loop import AGENT_PROMPTS, AGENT_STABLE_PROMPT, CustomerAgentLoop, agent_prompt
 from .approvals import TicketApprovals
 from .customer_tools import current_message_tool, ticket_status_tool
@@ -249,6 +250,8 @@ def main(argv=None):
         if runtime_missing():
             logger.error('Ticket worker schema or role is unavailable')
             return 1
+        service_name = 'supportflow-ai-approval-worker' if args.approved_tickets_only else 'supportflow-ai-worker'
+        configure_otel_sdk(service_name=service_name)
         if args.once:
             worker.run_once(args.tenant)
             return 0

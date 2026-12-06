@@ -102,6 +102,7 @@ def synthetic_model() -> None:
     release_cost_response = Event()
     ingestion_auth = os.getenv('SUPPORTFLOW_SMOKE_INGESTION_AUTH')
     exported_batches = []
+    otlp_observations = []
     export_lock = Lock()
 
     class ModelHandler(BaseHTTPRequestHandler):
@@ -117,6 +118,10 @@ def synthetic_model() -> None:
             if self.path == '/test-exported-traces' and ingestion_auth:
                 with export_lock:
                     self.respond(exported_batches)
+                return
+            if self.path == '/test-otlp-traces' and ingestion_auth:
+                with export_lock:
+                    self.respond(otlp_observations)
                 return
             if self.path == '/test-api-provider-failure':
                 with provider_lock:
@@ -146,7 +151,11 @@ def synthetic_model() -> None:
             if not 0 < size <= 1_000_000:
                 self.send_error(400)
                 return
-            body = json.loads(self.rfile.read(size))
+            raw = self.rfile.read(size)
+            if self.path == '/v1/traces' and ingestion_auth:
+                self.receive_otlp(raw)
+                return
+            body = json.loads(raw)
             if self.path == '/api/public/ingestion' and ingestion_auth:
                 if self.headers.get('Authorization') != ingestion_auth:
                     self.send_error(401)
@@ -279,6 +288,35 @@ def synthetic_model() -> None:
                               'usage': {'prompt_tokens': 4 * len(items), 'total_tokens': 4 * len(items)}})
             else:
                 self.send_error(404)
+
+        def receive_otlp(self, body):
+            from google.protobuf.message import DecodeError
+            from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+            if self.headers.get('Content-Type') != 'application/x-protobuf':
+                self.send_error(415)
+                return
+            export = ExportTraceServiceRequest()
+            try:
+                export.ParseFromString(body)
+            except DecodeError:
+                self.send_error(400)
+                return
+            with export_lock:
+                for resource in export.resource_spans:
+                    service = next((entry.value.string_value for entry in resource.resource.attributes
+                                    if entry.key == 'service.name'), '')
+                    for scope in resource.scope_spans:
+                        otlp_observations.extend(
+                            {'trace_id': span.trace_id.hex(), 'span_id': span.span_id.hex(),
+                             'parent_id': span.parent_span_id.hex() or None, 'name': span.name, 'service': service}
+                            for span in scope.spans
+                        )
+            # ExportTraceServiceResponse has no required fields on success.
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/x-protobuf')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
 
         def log_message(self, *_):
             return
@@ -417,6 +455,8 @@ def run(project: str, directory: Path, image_project: str | None,
                            LANGFUSE_PUBLIC_KEY=secrets.token_hex(24), LANGFUSE_SECRET_KEY=secrets.token_hex(24))
         ingestion_credentials = (environment['LANGFUSE_PUBLIC_KEY'] + ':' + environment['LANGFUSE_SECRET_KEY']).encode()
         environment['SUPPORTFLOW_SMOKE_INGESTION_AUTH'] = 'Basic ' + b64encode(ingestion_credentials).decode('ascii')
+    if cost_governance:
+        environment['SUPPORTFLOW_OTEL_TRACES_ENDPOINT'] = 'http://synthetic-model:9088/v1/traces'
     if model_failure or api_model_failure:
         environment.update(SUPPORTFLOW_AI_DEEPSEEK_API_KEY=secrets.token_hex(24),
                            SUPPORTFLOW_AI_DEEPSEEK_BASE_URL='http://synthetic-model:9088/fallback/v1')

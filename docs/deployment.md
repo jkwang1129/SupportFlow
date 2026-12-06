@@ -83,11 +83,14 @@ AI API 的文本备用路由按租户和业务场景配置。将 `SUPPORTFLOW_AI
 
 ## 7. 本地验证入口
 
+为 AI API、回复 Worker 和审批 Worker 导出 OpenTelemetry Trace 时，将 `SUPPORTFLOW_OTEL_TRACES_ENDPOINT` 设为采集端完整的 OTLP/HTTP 地址，例如同一私有网络中的 `http://otel-collector:4318/v1/traces`。变量缺省为空。Python 使用有界批处理队列，API、回复 Worker 和审批 Worker 使用各自的服务名。启用 Langfuse 时，同一 Span 在两条导出链路上使用相同的 W3C Trace ID、Span ID 与父节点 ID。
+
 ```powershell
 python scripts/verify/test-production-compose-smoke.py --monitoring --coordination --output .local/verification/production-compose-smoke.json
 python scripts/verify/test-production-compose-smoke.py --rotation --output .local/verification/secret-rotation.json
 python scripts/verify/test-production-compose-smoke.py --realtime-feed --agent-routing --session-state --output .local/verification/session-state.json
 python scripts/verify/test-production-compose-smoke.py --knowledge-release --output .local/verification/knowledge-release.json
+python scripts/verify/test-production-compose-smoke.py --cost-governance --security-isolation --output .local/verification/cost-and-isolation.json
 python scripts/verify/test-postgres-ha-failover.py --output .local/verification/postgres-ha.json
 python scripts/verify/test-postgres-pitr.py --scale 1 --output .local/verification/synthetic-pitr.json
 python scripts/verify/test-database-restore.py --with-attachments --with-services --scale 1 --output .local/verification/synthetic-scale-restore.json

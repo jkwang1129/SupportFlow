@@ -90,6 +90,21 @@ def assert_trace(model, run, steps, *, rejected=False):
         assert by_id[span['parentObservationId']]['name'] == 'agent.step'
         assert (span['metadata']['llm.prompt_tokens'], span['metadata']['llm.completion_tokens']) == (
             step['input_tokens'], step['chat_output_tokens'])
+
+    def matching_native_exports():
+        native = model.get('/test-otlp-traces').raise_for_status().json()
+        w3c_trace = run['traceparent'].split('-')[1]
+        match = {span['span_id']: span for span in native if span['trace_id'] == w3c_trace}
+        return match if by_id.keys() <= match.keys() else None
+
+    native = await_value(matching_native_exports, 'Matching OTLP observation IDs in the deployed API and Worker',
+                         seconds=16)
+    for span_id, langfuse in by_id.items():
+        assert (native[span_id]['parent_id'], native[span_id]['name']) == (
+            langfuse['parentObservationId'], langfuse['name'])
+    assert native[run_span['id']]['service'] == 'supportflow-ai-worker'
+    assert any(span['name'] == 'http.request' and span['service'] != 'supportflow-ai-worker'
+               for span in native.values())
     return len(spans)
 
 
@@ -228,5 +243,6 @@ def exercise_cost_budget(docker, client, environment, dsn, owner, tenant, channe
     return {'held_cost_picos_before_provider_confirmed': HOLD, 'provider_dispatches_in_budgeted_run': len(observed),
             'concurrent_run_rejected_before_dispatch': True, 'cost_ledger_picos': observed_cost,
             'operator_usage_amount_usd': observed_amount, 'operator_timeline_matched': True,
+            'native_otlp_and_langfuse_ids_matched': True,
             'exported_observations': {'budgeted': assert_trace(model, accepted, rows),
                                       'denied': assert_trace(model, denied, [], rejected=True)}}

@@ -898,7 +898,7 @@ def configure_otel_sdk(
     service_name: str = "supportflow-ai",
     extra_span_processors: Sequence[Any] | None = None,
 ) -> bool:
-    """Attach opentelemetry-sdk TracerProvider once when installed."""
+    """Attach the SDK and an optional asynchronous OTLP/HTTP exporter."""
     global _SDK_CONFIGURED
     with _SDK_LOCK:
         if _SDK_CONFIGURED and not extra_span_processors:
@@ -910,6 +910,17 @@ def configure_otel_sdk(
             return False
 
         provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
+        endpoint = os.getenv("SUPPORTFLOW_OTEL_TRACES_ENDPOINT", "").strip()
+        if endpoint:
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+            from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+            provider.add_span_processor(BatchSpanProcessor(
+                OTLPSpanExporter(endpoint=endpoint, timeout=2.0),
+                max_queue_size=512,
+                max_export_batch_size=64,
+                schedule_delay_millis=500,
+            ))
         for processor in extra_span_processors or ():
             provider.add_span_processor(processor)
         otel_trace.set_tracer_provider(provider)
