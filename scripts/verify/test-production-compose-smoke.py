@@ -27,7 +27,10 @@ def followup_plan(messages):
     if len(messages) < 2 or 'bounded customer-support planner' not in messages[0]['content']:
         return None
     source = json.loads(messages[1]['content'])
-    if source.get('kind') != 'untrusted_user_input' or 'followupacceptance' not in source['text']:
+    if source.get('kind') != 'untrusted_user_input':
+        return None
+    wants_approval = 'approvalacceptance' in source['text']
+    if not wants_approval and 'followupacceptance' not in source['text']:
         return None
     observations = {}
     for message in messages[3::2]:
@@ -40,8 +43,13 @@ def followup_plan(messages):
 
     if 'get_customer_profile' not in observations:
         return read('get_customer_profile', 'customer-profile-v1')
-    profile = observations['get_customer_profile']['value']
+    profile_result = observations['get_customer_profile']
+    profile = profile_result['value']
     assert profile['bound'] and isinstance(profile['level'], int)
+    if wants_approval:
+        return {'action': 'propose_ticket', 'title': '访客售后工单审批验收',
+                'content': f"访客申请售后处理，已核对会员等级 {profile['level']}。",
+                'evidence': [profile_result['slot']]}
     if 'get_session_history' not in observations:
         return read('get_session_history', 'session-history-v1', limit=2)
     history = observations['get_session_history']['value']
@@ -238,7 +246,8 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
 def run(project: str, directory: Path, image_project: str | None,
         monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool,
         rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool,
-        agent_routing: bool, session_state: bool, knowledge_release: bool, agent_loop: bool) -> dict:
+        agent_routing: bool, session_state: bool, knowledge_release: bool, agent_loop: bool,
+        hitl: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
@@ -268,7 +277,8 @@ def run(project: str, directory: Path, image_project: str | None,
     compose.extend(['-f', str(override)])
 
     def docker(*args, profile=None, **kwargs):
-        selected = [] if profile is None else ['--profile', profile]
+        profiles = (profile,) if isinstance(profile, str) else (profile or ())
+        selected = [argument for name in profiles for argument in ('--profile', name)]
         if monitoring:
             selected.extend(['--profile', 'monitoring'])
         return subprocess.run([*compose, *selected, *args], cwd=ROOT, env=environment,
@@ -286,6 +296,7 @@ def run(project: str, directory: Path, image_project: str | None,
 
     admin_password = secrets.token_urlsafe(28) + 'A9'
     up = ('up', '-d', '--wait', '--wait-timeout', '200', '--no-build')
+    diagnostic_profiles = ('runtime', 'approval') if hitl else ('runtime',)
     try:
         if not image_project:
             docker('build')
@@ -347,7 +358,18 @@ def run(project: str, directory: Path, image_project: str | None,
             legacy = ask(tenant_channel, "你好")
             if agent_loop:
                 environment['SUPPORTFLOW_AI_CONTEXT_ENGINE_ENABLED'] = 'true'
+            if agent_loop or hitl:
                 environment['SUPPORTFLOW_BOT_RUNTIME_READ_TOOLS_ENABLED'] = 'true'
+            if hitl:
+                environment.update(
+                    SUPPORTFLOW_AI_RUNTIME_TICKET_ACTIONS_ENABLED='true',
+                    SUPPORTFLOW_AI_RUNTIME_TICKET_PROPOSAL_ENABLED='true',
+                    SUPPORTFLOW_AI_RUNTIME_APPROVAL_REVIEW_ENABLED='true',
+                    SUPPORTFLOW_BOT_RUNTIME_TICKET_CREATE_ENABLED='true',
+                    SUPPORTFLOW_BOT_RUNTIME_APPROVAL_REVIEW_ENABLED='true',
+                    SUPPORTFLOW_BOT_RUNTIME_TICKET_NOTICE_PUSH_ENABLED='true',
+                    SUPPORTFLOW_BOT_RUNTIME_TICKET_NOTICE_TENANT=tenant_code,
+                )
             environment.update(
                 SUPPORTFLOW_AI_RUNTIME_API_ENABLED='true',
                 SUPPORTFLOW_AI_RUNTIME_UNIFIED_HOST_ENABLED='true',
@@ -418,6 +440,10 @@ def run(project: str, directory: Path, image_project: str | None,
             if agent_loop:
                 from fixtures.compose_agent_loop_fixture import verify_agent_loop
                 agent_loop_evidence = verify_agent_loop(client, dsn, tenant, tenant_code, tenant_channel, visitor_tokens)
+            if hitl:
+                from fixtures.compose_hitl_fixture import verify_hitl
+                hitl_evidence = verify_hitl(docker, client, dsn, tenant, control, tenant_code, tenant_channel,
+                                            visitor_tokens, build_images=image_project is None)
             if rotation:
                 from fixtures.compose_rotation_fixture import rotate_jwt, rotate_runtime_signing
                 previous_runtime_key = rotate_runtime_signing(docker, environment)
@@ -444,6 +470,14 @@ def run(project: str, directory: Path, image_project: str | None,
                 SUPPORTFLOW_BOT_RUNTIME_RESULT_ENABLED='false',
                 SUPPORTFLOW_BOT_RUNTIME_DISPATCH_ENABLED='false',
             )
+            if hitl:
+                for key in ('SUPPORTFLOW_AI_RUNTIME_TICKET_ACTIONS_ENABLED',
+                            'SUPPORTFLOW_AI_RUNTIME_TICKET_PROPOSAL_ENABLED',
+                            'SUPPORTFLOW_AI_RUNTIME_APPROVAL_REVIEW_ENABLED',
+                            'SUPPORTFLOW_BOT_RUNTIME_TICKET_CREATE_ENABLED',
+                            'SUPPORTFLOW_BOT_RUNTIME_APPROVAL_REVIEW_ENABLED',
+                            'SUPPORTFLOW_BOT_RUNTIME_TICKET_NOTICE_PUSH_ENABLED'):
+                    environment[key] = 'false'
             docker(*up, 'ai-service', 'customer-service')
             rolled_back = ask(tenant_channel, "你好")
             with psycopg.connect(dbname='customer_db', **dsn) as customer:
@@ -519,6 +553,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['knowledge_release'] = knowledge_evidence
         if agent_loop:
             result['agent_loop'] = agent_loop_evidence
+        if hitl:
+            result['hitl'] = hitl_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -535,7 +571,7 @@ def run(project: str, directory: Path, image_project: str | None,
             result['customer_schedule'] = verify_sla_takeover(docker, dsn, tenant_code)
         return result
     except Exception:
-        logs = docker('logs', '--no-color', '--tail', '28', capture_output=True, profile='runtime').stdout
+        logs = docker('logs', '--no-color', '--tail', '28', capture_output=True, profile=diagnostic_profiles).stdout
         for key, value in environment.items():
             if key.startswith('SUPPORTFLOW_') and len(value) >= 24 and key.endswith(('_PASSWORD', '_SECRET', '_KEY')):
                 logs = logs.replace(value, '[redacted]')
@@ -543,7 +579,7 @@ def run(project: str, directory: Path, image_project: str | None,
         print(logs, file=sys.stderr)
         raise
     finally:
-        docker('down', '--volumes', '--remove-orphans', profile='runtime')
+        docker('down', '--volumes', '--remove-orphans', profile=diagnostic_profiles)
 
 
 def main():
@@ -561,6 +597,7 @@ def main():
     parser.add_argument('--session-state', action='store_true', help='Exercise committed manual session state on two realtime replicas')
     parser.add_argument('--knowledge-release', action='store_true', help='Exercise knowledge file upload, model version change and rollback')
     parser.add_argument('--agent-loop', action='store_true', help='Exercise context-dependent tools through the visitor and durable worker')
+    parser.add_argument('--hitl', action='store_true', help='Exercise staff approval and the separate ticket execution worker')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -573,7 +610,7 @@ def main():
                      options.monitoring, options.rotation, options.coordination, options.billing_schedule,
                      options.rollback_image_project, options.customer_schedule, options.realtime_feed,
                      options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release,
-                     options.agent_loop)
+                     options.agent_loop, options.hitl)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
