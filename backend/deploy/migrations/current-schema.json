@@ -8796,6 +8796,13 @@
               "not_null": true,
               "type": "smallint"
             },
+            "ops_alert_event_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "bigint"
+            },
             "publish_time": {
               "default": null,
               "generated": "",
@@ -8834,6 +8841,7 @@
           },
           "constraints": {
             "ck_notification_notify_type": "CHECK ((notify_type = ANY (ARRAY[1, 2, 3, 4, 5, 6])))",
+            "ck_notification_ops_alert_event_id": "CHECK ((ops_alert_event_id > 0))",
             "ck_notification_target_type": "CHECK ((target_type = ANY (ARRAY[1, 2])))",
             "notification_pkey": "PRIMARY KEY (id)"
           },
@@ -8844,6 +8852,10 @@
             },
             "notification_pkey": {
               "definition": "CREATE UNIQUE INDEX notification_pkey ON public.notification USING btree (id)",
+              "valid": true
+            },
+            "uk_notification_ops_alert": {
+              "definition": "CREATE UNIQUE INDEX uk_notification_ops_alert ON public.notification USING btree (tenant_code, ops_alert_event_id) WHERE (ops_alert_event_id IS NOT NULL)",
               "valid": true
             }
           },
@@ -12892,6 +12904,13 @@
               "not_null": true,
               "type": "numeric(14,4)"
             },
+            "next_notification_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "timestamp with time zone"
+            },
             "notified": {
               "default": "false",
               "generated": "",
@@ -12957,6 +12976,10 @@
           "indexes": {
             "idx_observability_alert_event_status": {
               "definition": "CREATE INDEX idx_observability_alert_event_status ON public.observability_alert_event USING btree (handle_status, event_time DESC)",
+              "valid": true
+            },
+            "idx_observability_notification_due": {
+              "definition": "CREATE INDEX idx_observability_notification_due ON public.observability_alert_event USING btree (next_notification_at, id) WHERE ((NOT notified) AND (next_notification_at IS NOT NULL))",
               "valid": true
             },
             "observability_alert_event_pkey": {
@@ -15780,6 +15803,10 @@
       {
         "checksum": "a788700fa24c9e2417fda0e3bc62bfedca29febbafc800de8ec5c47fb21f9bdc",
         "version": "020"
+      },
+      {
+        "checksum": "e85e89d04369ef91b374e20fa7781027834c136e98645dbf08bca6c79174ee9f",
+        "version": "021"
       }
     ],
     "ops_db": [
@@ -15794,6 +15821,10 @@
       {
         "checksum": "29924d626a3fbf813559961f62a6ac69b776c001b41e61dcf60ad8eb4ac668db",
         "version": "003"
+      },
+      {
+        "checksum": "c1be8213b7468b7d280104ce0e7d8c09ff086deb15cd16fbb79d6168466c6c71",
+        "version": "004"
       }
     ],
     "tenant_db": [

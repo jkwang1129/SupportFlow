@@ -26,6 +26,9 @@ supportflow:
   ai:
     # AI 服务内部接口地址：平台「AI 监控」的调用量与成本（ai_usage_record 在 ai_db）
     internal-base-url: ${SUPPORTFLOW_AI_INTERNAL_URL:http://127.0.0.1:9100}
+  observability:
+    evaluate-ms: ${SUPPORTFLOW_OBSERVABILITY_EVALUATE_MS:300000}
+    initial-delay-ms: ${SUPPORTFLOW_OBSERVABILITY_INITIAL_DELAY_MS:60000}
 
 management:
   endpoint:

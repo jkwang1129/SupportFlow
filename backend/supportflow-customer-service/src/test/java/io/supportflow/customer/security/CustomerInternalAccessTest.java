@@ -2,6 +2,7 @@ package io.supportflow.customer.security;
 
 import io.supportflow.common.auth.CustomerInternalCredential;
 import io.supportflow.common.auth.CustomerInternalCredential.Caller;
+import io.supportflow.common.auth.OpsAlertNotice;
 import io.supportflow.common.context.TenantContext;
 import io.supportflow.customer.controller.internal.InternalNotificationController;
 import io.supportflow.customer.controller.internal.InternalTenantSchemaController;
@@ -111,6 +112,29 @@ class CustomerInternalAccessTest {
         verifyNoInteractions(notifications);
         assertEquals(200, status(publish("TENANT_A", "TENANT_A")));
         verify(notifications, times(1)).publish(any(PublishBody.class));
+        assertNull(TenantContext.get());
+    }
+
+    @Test
+    void signedAlertRequiresTheMatchingPayloadAndTenantBeforeWriting() throws Exception {
+        var alert = new OpsAlertNotice("TENANT_A", 301L, "Test alert", "Test content");
+        var target = PUBLISH + "-alert?digest=" + alert.payloadDigest();
+        var json = """
+                {"tenantCode":"TENANT_A","eventId":301,"title":"Test alert","content":"Test content"}
+                """;
+        assertEquals(400, status(signed(HttpMethod.POST, target, Caller.OPS, "TENANT_A", Clock.systemUTC())
+                .contentType(MediaType.APPLICATION_JSON).content(json.replace("Test content", "Different content"))));
+        assertEquals(403, status(signed(HttpMethod.POST, target, Caller.OPS, "TENANT_B", Clock.systemUTC())
+                .contentType(MediaType.APPLICATION_JSON).content(json)));
+        verifyNoInteractions(notifications);
+
+        when(notifications.publishAlert(alert)).thenAnswer(invocation -> {
+            assertEquals("TENANT_A", TenantContext.get());
+            return new PublishResultVO(true, null);
+        });
+        assertEquals(200, status(signed(HttpMethod.POST, target, Caller.OPS, "TENANT_A", Clock.systemUTC())
+                .contentType(MediaType.APPLICATION_JSON).content(json)));
+        verify(notifications).publishAlert(alert);
         assertNull(TenantContext.get());
     }
 

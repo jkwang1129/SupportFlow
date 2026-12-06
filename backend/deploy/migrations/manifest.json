@@ -21,6 +21,7 @@
     {"database":"customer_db","version":"018","name":"agent handoff result receipts","source":"backend/deploy/migrations/sql/customer_db_018_agent_handoff_result.sql"},
     {"database":"customer_db","version":"019","name":"transactional realtime message heads","source":"backend/deploy/migrations/sql/customer_db_019_realtime_message_heads.sql"},
     {"database":"customer_db","version":"020","name":"transactional visitor connection leases","source":"backend/deploy/migrations/sql/customer_db_020_realtime_visitor_leases.sql"},
+    {"database":"customer_db","version":"021","name":"idempotent Ops alert notifications","source":"backend/deploy/migrations/sql/customer_db_021_ops_alert_notification_key.sql"},
     {"database":"billing_db","version":"001","name":"usage batch deduplication ledger","source":"backend/deploy/db-init/30-usage-batches.sql"},
     {"database":"billing_db","version":"002","name":"usage batch numeric delta reconciliation","source":"backend/deploy/migrations/sql/billing_db_002_usage_batch_reconciliation.sql"},
     {"database":"ai_db","version":"001","name":"adopt canonical AI baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/ai_db.json"},
@@ -49,6 +50,7 @@
     {"database":"tenant_db","version":"001","name":"adopt canonical tenant baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/tenant_db.json"},
     {"database":"ops_db","version":"001","name":"adopt canonical operations baseline","kind":"baseline","source":"backend/deploy/migrations/baselines/ops_db.json"},
     {"database":"ops_db","version":"002","name":"logged internal nonce receipts","source":"backend/deploy/migrations/sql/ops_db_002_internal_nonce_receipts.sql"},
-    {"database":"ops_db","version":"003","name":"fenced Snowflake worker leases","source":"backend/deploy/migrations/sql/ops_db_003_snowflake_worker_lease.sql"}
+    {"database":"ops_db","version":"003","name":"fenced Snowflake worker leases","source":"backend/deploy/migrations/sql/ops_db_003_snowflake_worker_lease.sql"},
+    {"database":"ops_db","version":"004","name":"durable observability notification retry","source":"backend/deploy/migrations/sql/ops_db_004_observability_notification_retry.sql"}
   ]
 }

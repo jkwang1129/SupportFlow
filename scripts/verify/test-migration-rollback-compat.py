@@ -63,12 +63,33 @@ def main() -> int:
                 (pre_run_id, pre_event_id),
             )
 
+        with connect("ops_db") as conn:
+            conn.execute("""
+                INSERT INTO observability_alert_rule (id, rule_name, metric, threshold, scope, notify_tenant)
+                VALUES (881010, 'Opted-in legacy alert', 4, 1, 2, true),
+                       (881011, 'Muted legacy alert', 4, 1, 2, false)
+                """)
+            conn.execute("""
+                INSERT INTO observability_alert_event
+                    (id, rule_id, rule_name, metric, level, tenant_code, stat_date, notified)
+                VALUES (881012, 881010, 'Opted-in legacy alert', 4, 2, 'ROLLBACK_A', CURRENT_DATE, false),
+                       (881013, 881011, 'Muted legacy alert', 4, 2, 'ROLLBACK_A', CURRENT_DATE, false),
+                       (881014, 881010, 'Delivered legacy alert', 4, 2, 'ROLLBACK_B', CURRENT_DATE, true),
+                       (881015, 881010, 'Platform legacy alert', 4, 2, NULL, CURRENT_DATE, false),
+                       (881016, 0, 'Legacy budget alert', 3, 2, 'ROLLBACK_A', CURRENT_DATE, false)
+                """)
+
         # 3. Upgrade each of the changed databases to its current schema.
         for db_name in sorted(upgrading):
             with connect(db_name) as conn:
                 up = run_plan(conn, plans[db_name])
                 assert up["applied"] == [plans[db_name][-1].version]
                 verified_upgrades.append(f"{db_name}_{up['applied'][0]}")
+        with connect("ops_db") as conn:
+            assert conn.execute("""
+                SELECT id FROM observability_alert_event
+                WHERE id BETWEEN 881012 AND 881016 AND next_notification_at IS NOT NULL ORDER BY id
+                """).fetchall() == [(881012,), (881016,)]
 
         # 4. Provision least-privilege runtime roles (N schema)
         passwords = {
@@ -106,6 +127,10 @@ def main() -> int:
             host="127.0.0.1", port=environment["SUPPORTFLOW_DB_PORT"], dbname="ai_db",
             user="supportflow_ai", password=passwords["AI"],
         )
+        ops_dsn = make_conninfo(
+            host="127.0.0.1", port=environment["SUPPORTFLOW_DB_PORT"], dbname="ops_db",
+            user="supportflow_ops", password=passwords["OPS"],
+        )
 
         post_event_id = uuid4()
         post_run_id = uuid4()
@@ -125,6 +150,20 @@ def main() -> int:
                 "VALUES('ROLLBACK_A',%s,881003,881001,'RB_S1',2,'visitor-session:881001','tr-rb-2','runtime-v1')",
                 (post_event_id,),
             )
+            cconn.execute("""
+                INSERT INTO notification (id, tenant_code, notify_type, title, target_type, publish_time)
+                VALUES (881012, 'ROLLBACK_A', 3, 'Rollback client notice', 2, CURRENT_TIMESTAMP)
+                """)
+            assert cconn.execute("SELECT ops_alert_event_id FROM notification WHERE id=881012").fetchone() == (None,)
+
+        with psycopg.connect(ops_dsn) as oconn:
+            oconn.execute("""
+                INSERT INTO observability_alert_event (id, rule_id, rule_name, metric, level, tenant_code, stat_date)
+                VALUES (881017, 881010, 'Rollback client event', 4, 2, 'ROLLBACK_C', CURRENT_DATE)
+                """)
+            assert oconn.execute("""
+                SELECT notified, next_notification_at FROM observability_alert_event WHERE id=881017
+                """).fetchone() == (False, None)
 
         with psycopg.connect(ai_dsn) as aconn, aconn.transaction():
             aconn.execute("SELECT set_config('app.tenant_code', 'ROLLBACK_A', true)")

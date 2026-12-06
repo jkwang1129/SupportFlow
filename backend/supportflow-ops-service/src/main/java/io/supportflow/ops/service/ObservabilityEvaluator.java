@@ -1,16 +1,16 @@
 package io.supportflow.ops.service;
 
+import io.supportflow.common.scheduling.PostgresTaskGate;
 import io.supportflow.ops.entity.ObservabilityAlertEvent;
 import io.supportflow.ops.internal.AiMetricsClient;
 import io.supportflow.ops.internal.CustomerNotificationClient;
 import io.supportflow.ops.mapper.ObservabilityAlertEventMapper;
-import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-import java.util.List;
+import javax.sql.DataSource;
 
 /**
  * 告警评估定时任务：判阈值 + 把该通知的推给企业。
@@ -26,6 +26,7 @@ import java.util.List;
 public class ObservabilityEvaluator {
 
     private static final Logger log = LoggerFactory.getLogger(ObservabilityEvaluator.class);
+    private static final int OBSERVABILITY_TASK = 1;
 
     /** 一次最多推多少条通知：告警风暴时也要有个上限 */
     private static final int NOTIFY_LIMIT = 50;
@@ -34,15 +35,18 @@ public class ObservabilityEvaluator {
     private final AiMetricsClient metricsClient;
     private final ObservabilityAlertEventMapper eventMapper;
     private final CustomerNotificationClient notificationClient;
+    private final PostgresTaskGate taskGate;
 
     public ObservabilityEvaluator(ObservabilityService service,
                                   AiMetricsClient metricsClient,
                                   ObservabilityAlertEventMapper eventMapper,
-                                  CustomerNotificationClient notificationClient) {
+                                  CustomerNotificationClient notificationClient,
+                                  DataSource dataSource) {
         this.service = service;
         this.metricsClient = metricsClient;
         this.eventMapper = eventMapper;
         this.notificationClient = notificationClient;
+        this.taskGate = new PostgresTaskGate(dataSource);
     }
 
     @Scheduled(fixedDelayString = "${supportflow.observability.evaluate-ms:300000}",
@@ -57,7 +61,7 @@ public class ObservabilityEvaluator {
             }
         } catch (Exception e) {
             // 定时任务抛异常会被吞掉且下一轮照跑，这里至少留下可查的一句
-            log.warn("可观测评估失败：{}", e.getMessage());
+            log.warn("可观测评估失败 errorType={}", e.getClass().getSimpleName());
         }
     }
 
@@ -70,30 +74,31 @@ public class ObservabilityEvaluator {
      * @return [新增事件数, 通知企业条数]
      */
     public int[] runOnce() {
-        int created = service.evaluate(metricsClient);
-        int notified = notifyTenants();
-        return new int[]{created, notified};
+        int[] result = new int[2];
+        taskGate.tryRun(OBSERVABILITY_TASK, () -> {
+            try {
+                result[0] = service.evaluate(metricsClient);
+            } finally {
+                result[1] = notifyTenants();
+            }
+        });
+        return result;
     }
 
     /** 把「按租户」且还没通知过的事件推给对应企业的消息中心 */
-    public int notifyTenants() {
-        List<ObservabilityAlertEvent> pending = eventMapper.selectList(
-                Wrappers.<ObservabilityAlertEvent>lambdaQuery()
-                        .eq(ObservabilityAlertEvent::getNotified, false)
-                        .isNotNull(ObservabilityAlertEvent::getTenantCode)
-                        .orderByAsc(ObservabilityAlertEvent::getEventTime)
-                        .last("LIMIT " + NOTIFY_LIMIT));
+    private int notifyTenants() {
         int sent = 0;
-        for (ObservabilityAlertEvent event : pending) {
+        for (ObservabilityAlertEvent event : eventMapper.selectDueNotifications(NOTIFY_LIMIT)) {
             String level = ObservabilityService.levelText(event.getLevel());
             String title = "AI " + ("严重".equals(level) ? "成本/稳定性告警" : "用量提醒") + " · " + level;
             String content = event.getDetail() == null ? event.getRuleName()
                     : event.getRuleName() + "：" + event.getDetail();
             // 跳「版本与升级」：成本/用量告警的下一步通常就是看套餐与配额，这个落点最有用
-            boolean ok = notificationClient.publish(event.getTenantCode(), 3, title, content, "upgrade");
+            boolean ok = notificationClient.publishAlert(event.getTenantCode(), event.getId(), title, content);
             if (ok) {
-                service.markNotified(event.getId());
-                sent++;
+                sent += eventMapper.markNotified(event.getId());
+            } else {
+                eventMapper.deferNotification(event.getId());
             }
         }
         return sent;

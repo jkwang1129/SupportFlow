@@ -2,11 +2,13 @@ package io.supportflow.ops.internal;
 
 import io.supportflow.common.api.ResultCode;
 import io.supportflow.common.auth.CustomerInternalCredential;
+import io.supportflow.common.auth.OpsAlertNotice;
 import io.supportflow.common.context.TenantContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
@@ -27,6 +29,7 @@ public class CustomerNotificationClient {
     private static final Logger log = LoggerFactory.getLogger(CustomerNotificationClient.class);
 
     private final RestClient restClient;
+    private final RestClient alertClient;
 
     public CustomerNotificationClient(
             @Value("${supportflow.customer.internal-base-url:http://127.0.0.1:9093}") String baseUrl,
@@ -34,6 +37,10 @@ public class CustomerNotificationClient {
         this.restClient = RestClient.builder().baseUrl(baseUrl)
                 .requestInterceptor(CustomerInternalCredential.signer(secret, CustomerInternalCredential.Caller.OPS))
                 .build();
+        var factory = new SimpleClientHttpRequestFactory();
+        factory.setConnectTimeout(1500);
+        factory.setReadTimeout(4000);
+        this.alertClient = restClient.mutate().requestFactory(factory).build();
     }
 
     /**
@@ -68,15 +75,26 @@ public class CustomerNotificationClient {
      * @return 成功 true；失败 false（审批动作本身已经落库，通知失败只记日志）
      */
     public boolean publish(String tenantCode, int notifyType, String title, String content, String linkView) {
+        if (tenantCode == null || title == null) {
+            return false;
+        }
+        return publishTenant(restClient, "/api/customer/internal/notifications/publish", tenantCode,
+                Map.of("tenantCode", tenantCode, "notifyType", notifyType, "title", title,
+                        "content", content == null ? "" : content, "linkView", linkView == null ? "" : linkView));
+    }
+
+    public boolean publishAlert(String tenantCode, long eventId, String title, String content) {
+        var notice = new OpsAlertNotice(tenantCode, eventId, title, content);
+        return publishTenant(alertClient, "/api/customer/internal/notifications/publish-alert?digest="
+                + notice.payloadDigest(), tenantCode, notice);
+    }
+
+    private boolean publishTenant(RestClient client, String path, String tenantCode, Object payload) {
         try {
-            Map<?, ?> response = restClient.post()
-                    .uri("/api/customer/internal/notifications/publish")
+            Map<?, ?> response = client.post()
+                    .uri(path)
                     .contentType(MediaType.APPLICATION_JSON)
-                    .body(Map.of("tenantCode", tenantCode,
-                            "notifyType", notifyType,
-                            "title", title,
-                            "content", content == null ? "" : content,
-                            "linkView", linkView == null ? "" : linkView))
+                    .body(payload)
                     .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .retrieve()
                     .body(Map.class);

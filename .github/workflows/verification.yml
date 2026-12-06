@@ -136,7 +136,7 @@ jobs:
       - name: Build images and verify visitor replies, handoff, coordination and monitoring
         run: >-
           python scripts/verify/test-production-compose-smoke.py
-          --monitoring --coordination --billing-schedule --customer-schedule --realtime-feed
+          --monitoring --coordination --billing-schedule --customer-schedule --realtime-feed --ops-schedule
           --output .local/verification/production-compose-smoke.json
       - name: Verify PostgreSQL failover and acknowledged writes
         run: python scripts/verify/test-postgres-ha-failover.py --output .local/verification/production-compose-postgres-ha.json

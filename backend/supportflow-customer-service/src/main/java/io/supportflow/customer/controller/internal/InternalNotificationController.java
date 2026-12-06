@@ -1,7 +1,9 @@
 package io.supportflow.customer.controller.internal;
 
 import io.supportflow.common.api.ApiResponse;
+import io.supportflow.common.api.ResultCode;
 import io.supportflow.common.auth.CustomerInternalCredential.Caller;
+import io.supportflow.common.auth.OpsAlertNotice;
 import io.supportflow.customer.dto.internal.BroadcastBody;
 import io.supportflow.customer.dto.internal.BroadcastResultVO;
 import io.supportflow.customer.dto.internal.PublishBody;
@@ -9,10 +11,13 @@ import io.supportflow.customer.dto.internal.PublishResultVO;
 import io.supportflow.customer.service.notification.NotificationBroadcastService;
 import io.supportflow.customer.security.CustomerInternalCall;
 import io.supportflow.customer.security.InternalCustomerEndpoint;
+import jakarta.validation.Valid;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestAttribute;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
@@ -54,5 +59,17 @@ public class InternalNotificationController {
     public ApiResponse<PublishResultVO> publish(@RequestAttribute(CustomerInternalCall.ATTRIBUTE) CustomerInternalCall call,
                                                @RequestBody PublishBody body) {
         return call.inTenant(body.tenantCode(), () -> ApiResponse.ok(broadcastService.publish(body)));
+    }
+
+    @PostMapping("/publish-alert")
+    public ResponseEntity<ApiResponse<PublishResultVO>> publishAlert(
+            @RequestAttribute(CustomerInternalCall.ATTRIBUTE) CustomerInternalCall call,
+            @RequestParam(required = false) String digest,
+            @Valid @RequestBody OpsAlertNotice body) {
+        if (!body.payloadDigest().equals(digest)) {
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.fail(ResultCode.BAD_REQUEST.getCode(), "通知内容校验失败"));
+        }
+        return call.inTenant(body.tenantCode(), () -> ResponseEntity.ok(ApiResponse.ok(broadcastService.publishAlert(body))));
     }
 }

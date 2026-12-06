@@ -70,19 +70,34 @@
 
     <update id="markNotified">
         UPDATE observability_alert_event
-           SET notified = TRUE, update_time = CURRENT_TIMESTAMP
-         WHERE id = #{id}
+           SET notified = TRUE, next_notification_at = NULL, update_time = CURRENT_TIMESTAMP
+         WHERE id = #{id} AND NOT notified
+    </update>
+
+    <select id="selectDueNotifications" resultType="io.supportflow.ops.entity.ObservabilityAlertEvent">
+        SELECT id, tenant_code, rule_name, detail, level
+          FROM observability_alert_event
+         WHERE NOT notified AND next_notification_at &lt;= CURRENT_TIMESTAMP
+         ORDER BY next_notification_at, id
+         LIMIT #{limit}
+    </select>
+
+    <update id="deferNotification">
+        UPDATE observability_alert_event
+           SET next_notification_at = CURRENT_TIMESTAMP + interval '1 minute'
+         WHERE id = #{id} AND NOT notified AND next_notification_at IS NOT NULL
     </update>
 
     <!-- 幂等落库：同规则同租户同天唯一索引兜底，重复直接跳过（不抛异常、不脏事务） -->
     <insert id="insertIgnore">
         INSERT INTO observability_alert_event (id, rule_id, rule_name, metric, level, tenant_code,
                                               metric_value, threshold, window_days, stat_date, detail,
-                                              handle_status, notified, event_time, create_time, update_time)
+                                              handle_status, notified, event_time, create_time, update_time, next_notification_at)
         VALUES (#{event.id}, #{event.ruleId}, #{event.ruleName}, #{event.metric}, #{event.level},
                 #{event.tenantCode}, #{event.metricValue}, #{event.threshold}, #{event.windowDays},
                 #{event.statDate}, #{event.detail}, #{event.handleStatus}, #{event.notified},
-                #{event.eventTime}, #{event.createTime}, #{event.updateTime})
+                #{event.eventTime}, #{event.createTime}, #{event.updateTime},
+                CASE WHEN #{notifyTenant} THEN CURRENT_TIMESTAMP ELSE NULL END)
         ON CONFLICT DO NOTHING
     </insert>
 </mapper>

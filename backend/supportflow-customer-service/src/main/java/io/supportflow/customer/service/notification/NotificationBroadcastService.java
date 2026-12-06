@@ -1,5 +1,6 @@
 package io.supportflow.customer.service.notification;
 
+import io.supportflow.common.auth.OpsAlertNotice;
 import io.supportflow.common.context.TenantContext;
 import io.supportflow.customer.dto.internal.BroadcastBody;
 import io.supportflow.customer.dto.internal.BroadcastResultVO;
@@ -83,6 +84,12 @@ public class NotificationBroadcastService {
         if (written) {
             log.info("租户通知已写入 tenant={} type={}", body.tenantCode(), notifyType);
         }
+        return new PublishResultVO(written, written ? null : "通知写入失败");
+    }
+
+    public PublishResultVO publishAlert(OpsAlertNotice body) {
+        boolean written = notificationService.publishOpsAlert(body.tenantCode(), body.eventId(), DEFAULT_NOTIFY_TYPE,
+                body.title(), body.content());
         return new PublishResultVO(written, written ? null : "通知写入失败");
     }
 }

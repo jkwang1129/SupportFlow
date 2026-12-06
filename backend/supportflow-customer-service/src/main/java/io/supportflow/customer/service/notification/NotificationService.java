@@ -89,6 +89,18 @@ public class NotificationService {
         return publish(tenantCode, notifyType, title, content, linkView, null);
     }
 
+    boolean publishOpsAlert(String tenantCode, long eventId, int notifyType, String title, String content) {
+        // The insert acknowledges either a new commit or the existing row for this exact tenant and event.
+        try {
+            notificationMapper.insertOpsAlert(newNotice(tenantCode, notifyType, title, content, "upgrade", null), eventId);
+            return true;
+        } catch (RuntimeException error) {
+            log.warn("Ops alert notification unavailable tenant={} errorType={}",
+                    tenantCode, error.getClass().getSimpleName());
+            return false;
+        }
+    }
+
     /**
      * 发一条给具体某个人的消息（"这个工单分给你了"）。
      *
@@ -105,25 +117,30 @@ public class NotificationService {
             return false;
         }
         try {
-            LocalDateTime now = LocalDateTime.now();
-            return notificationMapper.insert(Notification.builder()
-                    .id(idGenerator.nextId())
-                    .tenantCode(tenantCode)
-                    .notifyType(notifyType)
-                    .title(limit(title, 128))
-                    .content(content)
-                    .linkView(linkView)
-                    .targetType(userId == null ? TARGET_TENANT : TARGET_USER)
-                    .targetId(userId)
-                    .publishTime(now)
-                    .createTime(now)
-                    .build()) == 1;
+            return notificationMapper.insert(newNotice(tenantCode, notifyType, title, content, linkView, userId)) == 1;
         } catch (Exception e) {
             // 提醒写不进去不影响工单流转本身，但要留痕（否则"为什么没收到提醒"没法查）
             log.warn("写消息中心失败 tenant={} type={} errorType={}",
                     tenantCode, notifyType, e.getClass().getSimpleName());
             return false;
         }
+    }
+
+    private Notification newNotice(String tenantCode, int notifyType, String title, String content, String linkView,
+                                   Long userId) {
+        LocalDateTime now = LocalDateTime.now();
+        return Notification.builder()
+                .id(idGenerator.nextId())
+                .tenantCode(tenantCode)
+                .notifyType(notifyType)
+                .title(limit(title, 128))
+                .content(content)
+                .linkView(linkView)
+                .targetType(userId == null ? TARGET_TENANT : TARGET_USER)
+                .targetId(userId)
+                .publishTime(now)
+                .createTime(now)
+                .build();
     }
 
     /** 消息列表：企业级 + 发给我的，带已读状态 */

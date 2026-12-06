@@ -90,7 +90,8 @@ def test_environment() -> dict[str, str]:
 
 
 def write_override(path: Path, project: str, image_project: str | None, monitoring: bool, coordination: bool,
-                   billing_schedule: bool, rollback_project: str | None, realtime_feed: bool) -> None:
+                   billing_schedule: bool, rollback_project: str | None, realtime_feed: bool,
+                   ops_schedule: bool) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -134,6 +135,23 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
         services.setdefault('realtime-service', {}).update({
             'ports': ['127.0.0.1::9096'], 'networks': ['supportflow-internal', 'smoke-edge'],
         })
+    if ops_schedule:
+        proxy_script = '/app/scripts/verify/ops-schedule-proxy.py'
+        services['ops-notice-proxy'] = {
+            'image': f'{image_project or project}-ai-service',
+            'healthcheck': {'disable': True},
+            'ports': ['127.0.0.1::9089'],
+            'command': ['python', proxy_script],
+            'volumes': [{'type': 'bind',
+                         'source': str(Path(__file__).resolve().parent / 'fixtures' / 'compose_ops_schedule_fixture.py'),
+                         'target': proxy_script, 'read_only': True}],
+            'networks': ['supportflow-internal', 'smoke-edge'],
+        }
+        services.setdefault('ops-service', {}).update({
+            'ports': ['127.0.0.1::9095'], 'networks': ['supportflow-internal', 'smoke-edge'],
+            'environment': {'SUPPORTFLOW_CUSTOMER_INTERNAL_URL':
+                            '${SUPPORTFLOW_ACCEPTANCE_OPS_CUSTOMER_URL:-http://customer-service:9093}'},
+        })
     path.write_text(json.dumps({
         'services': services,
         'networks': {'supportflow-internal': {'internal': True}, 'smoke-edge': {}},
@@ -142,13 +160,13 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
 
 def run(project: str, directory: Path, image_project: str | None,
         monitoring: bool, rotation: bool, coordination: bool, billing_schedule: bool,
-        rollback_project: str | None, customer_schedule: bool, realtime_feed: bool) -> dict:
+        rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
-                   realtime_feed)
+                   realtime_feed, ops_schedule)
     environment = test_environment()
     if realtime_feed:
         environment['SUPPORTFLOW_WS_VISITOR_OFFLINE_CLOSE_MINUTES'] = '1'
@@ -388,6 +406,9 @@ def run(project: str, directory: Path, image_project: str | None,
         if monitoring:
             from fixtures.compose_monitoring_fixture import verify_notifications
             result['monitoring'] = verify_notifications(docker, port('prometheus', 9090), port('synthetic-model', 9088))
+        if ops_schedule:
+            from fixtures.compose_ops_schedule_fixture import verify_ops_schedule
+            result['ops_schedule'] = verify_ops_schedule(docker, port, environment, dsn, admin, tenant_code, control_code)
         if billing_schedule:
             from fixtures.compose_billing_schedule_fixture import verify_statement_takeover
             result['billing_schedule'] = verify_statement_takeover(docker, environment, dsn, tenant_code, control_code)
@@ -417,6 +438,7 @@ def main():
     parser.add_argument('--billing-schedule', action='store_true', help='Exercise statement scheduling and takeover with two replicas')
     parser.add_argument('--customer-schedule', action='store_true', help='Exercise customer SLA scheduling with two replicas')
     parser.add_argument('--realtime-feed', action='store_true', help='Exercise chat sessions across two realtime nodes')
+    parser.add_argument('--ops-schedule', action='store_true', help='Exercise Ops alert retries across two replicas')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -427,7 +449,7 @@ def main():
     with TemporaryDirectory(prefix='supportflow-compose-smoke-') as directory:
         result = run('supportflow-smoke-' + secrets.token_hex(5), Path(directory), options.image_project,
                      options.monitoring, options.rotation, options.coordination, options.billing_schedule,
-                     options.rollback_image_project, options.customer_schedule, options.realtime_feed)
+                     options.rollback_image_project, options.customer_schedule, options.realtime_feed, options.ops_schedule)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)

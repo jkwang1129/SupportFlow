@@ -510,7 +510,7 @@ public class ObservabilityService {
                 .eventTime(now)
                 .createTime(now)
                 .updateTime(now)
-                .build());
+                .build(), tenantCode != null && Boolean.TRUE.equals(rule.getNotifyTenant()));
         if (inserted == 0) {
             // 已存在：同一轮或上一轮的评估已经落下过这条，静默跳过就好
             return 0;
@@ -518,11 +518,6 @@ public class ObservabilityService {
         log.info("告警命中 rule={} tenant={} value={} threshold={}",
                 rule.getRuleName(), tenantCode, value, rule.getThreshold());
         return 1;
-    }
-
-    /** 标记事件已通知企业（幂等，重复通知会打扰同一个客户） */
-    public void markNotified(long eventId) {
-        eventMapper.markNotified(eventId);
     }
 
     // ------------------------------------------------------------------ 小工具

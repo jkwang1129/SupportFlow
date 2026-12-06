@@ -38,6 +38,10 @@ public interface ObservabilityAlertEventMapper extends BaseMapper<ObservabilityA
     /** 标记已通知企业（避免同一事件重复打扰） */
     int markNotified(@Param("id") long id);
 
+    List<ObservabilityAlertEvent> selectDueNotifications(@Param("limit") int limit);
+
+    void deferNotification(@Param("id") long id);
+
     /**
      * 落一条事件，重复就跳过（返回 1 = 新建、0 = 已存在）。
      *
@@ -47,5 +51,5 @@ public interface ObservabilityAlertEventMapper extends BaseMapper<ObservabilityA
      * 定时评估与手动评估并发时就会踩到（自检里真实复现过一次）。
      * 交给 `ON CONFLICT DO NOTHING` 判断，既没有异常也没有脏事务。</p>
      */
-    int insertIgnore(@Param("event") ObservabilityAlertEvent event);
+    int insertIgnore(@Param("event") ObservabilityAlertEvent event, @Param("notifyTenant") boolean notifyTenant);
 }

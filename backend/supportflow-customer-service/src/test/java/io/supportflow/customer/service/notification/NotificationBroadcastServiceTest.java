@@ -1,5 +1,6 @@
 package io.supportflow.customer.service.notification;
 
+import io.supportflow.common.auth.OpsAlertNotice;
 import io.supportflow.common.id.SnowflakeIdGenerator;
 import io.supportflow.customer.dto.internal.BroadcastBody;
 import io.supportflow.customer.dto.internal.PublishBody;
@@ -15,6 +16,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -45,5 +47,15 @@ class NotificationBroadcastServiceTest {
 
         assertEquals(1, result.delivered());
         assertEquals(3, result.tenants());
+    }
+
+    @Test
+    void alertRetryAcknowledgesAnExistingKeyAfterTheWriteSucceeds() {
+        when(writes.insertOpsAlert(any(Notification.class), eq(301L)))
+                .thenThrow(new IllegalStateException("fixture write failure")).thenReturn(1, 0);
+        var alert = new OpsAlertNotice("TENANT_A", 301L, "Fixture alert", null);
+        assertFalse(service.publishAlert(alert).delivered());
+        assertTrue(service.publishAlert(alert).delivered());
+        assertTrue(service.publishAlert(alert).delivered());
     }
 }
