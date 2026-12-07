@@ -107,7 +107,7 @@
 - **JWT 与 HMAC 双密钥轮换。** JWT 覆盖 Gateway、六个 Java 服务以及坐席和访客 Token。使用 `SUPPORTFLOW_JWT_SECRET`、`SUPPORTFLOW_JWT_SECONDARY_SECRET` 执行验签方先行、签发方切换、旧密钥撤销。按实际 Token 有效期和时钟偏差设置宽限期。HMAC 按调用方和签验协议逐组演练。复用已有本地双密钥和撤旧证据，在预生产补验在途请求、现有 WebSocket 连接及断线重连，并记录轮换时间线和验签命中计数。
 - **登录状态。** `CaptchaStore`、`LoginGuard`、`PasswordResetStore`、`RegisterCodeStore` 和 `TwoFactorStore` 已接入 PostgreSQL。复用本地双副本的异节点消费、并发单次消费、共享冷却和锁定证据。预生产复验这些路径，并核对过期、次数上限及切换后保留的状态。[本地验收报告](production-hardening-final-report.md)
 - **Snowflake。** 在 PostgreSQL 原子分配并续租 Worker ID。每次发号检查安全租期和持久化时间上界。编号回收后新实例从旧持有者已保留的时间窗口之后发号。验收覆盖重复配置、失租、进程挂起后恢复、主备切换、编号复用和回拨。
-- **定时任务。** 逐项登记基线的 12 个 `@Scheduled`，以及新增的连接租约续期和坐席在线列表刷新，当前共 14 个。本机连接清理和 Gateway 本机计数由各实例运行。队列用 `FOR UPDATE SKIP LOCKED` 领取。关闭离线会话前按租户和会话确认全节点无有效连接，并由业务写入侧在同一协调边界复核。全局互斥使用有明确作用域的 Advisory Lock，同周期最多一次另用持久化周期或业务幂等键。逐项验证 SLA、质检、邮件、用量、对账、标签和指标聚合的接管和副作用幂等。[PostgreSQL 17 队列行锁](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE)
+- **定时任务。** 逐项登记基线的 12 个 `@Scheduled`，以及连接租约续期、坐席在线列表刷新和付费套餐投递，当前共 15 个。本机连接清理和 Gateway 本机计数由各实例运行。队列用 `FOR UPDATE SKIP LOCKED` 领取，付费套餐投递按领取次数限制回执更新。关闭离线会话前按租户和会话确认全节点无有效连接，并由业务写入侧在同一协调边界复核。全局互斥使用有明确作用域的 Advisory Lock，同周期最多一次另用持久化周期或业务幂等键。逐项验证 SLA、质检、邮件、用量、对账、标签和指标聚合的接管和副作用幂等。[PostgreSQL 17 队列行锁](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE)
 - **WebSocket。** 在业务事务中保存可恢复的通知事件引用，`LISTEN/NOTIFY` 唤醒各节点。通知投递前核对租户与可见性，按事件标识去重、按会话序号补齐。双节点验证同号会话、不同主体、内部备注、节点掉线和 `SYNC` 恢复。在线状态按节点连接设置过期时间。日志和实际导出的 Trace 用合成敏感值做脱敏验证。[PostgreSQL 17 通知语义](https://www.postgresql.org/docs/17/sql-notify.html)
 
 **退出条件**是原清单的六项安全验收、多实例认证、ID 分配和任务协调都有实测证据，并覆盖数据库切换和节点重启。
