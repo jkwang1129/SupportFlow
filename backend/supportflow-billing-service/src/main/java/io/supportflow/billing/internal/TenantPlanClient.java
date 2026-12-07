@@ -2,12 +2,17 @@ package io.supportflow.billing.internal;
 
 import io.supportflow.billing.dto.ActiveTenants;
 import io.supportflow.billing.dto.PlanInfo;
+import io.supportflow.common.api.ApiResponse;
+import io.supportflow.common.api.ResultCode;
 import io.supportflow.common.auth.InternalServiceAuth;
+import io.supportflow.common.billing.PaidPlanActivation;
+import io.supportflow.common.billing.PaidPlanReceipt;
 import io.supportflow.common.context.TenantContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
@@ -18,6 +23,7 @@ import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * tenant-service 内部客户端：支付成功后把套餐与到期时间写回租户，并同步限流配额。
@@ -49,6 +55,9 @@ public class TenantPlanClient {
                 }
                 if ("/api/tenant/internal/isolation/usage/report".equals(rawPath)) {
                     return "tenant:usage:write";
+                }
+                if ("POST".equals(method) && rawPath.endsWith("/paid-plan")) {
+                    return "tenant:paid-plan:write";
                 }
                 return "GET".equals(method) ? "tenant:plan:read" : "tenant:plan:write";
             }));
@@ -130,6 +139,29 @@ public class TenantPlanClient {
                              int dailySessionLimit, int aiDailyLimit) {
         return applyPlan(tenantCode, planId, planName, cycle, amount, qpsLimit,
                 dailyRequestLimit, dailySessionLimit, aiDailyLimit, null);
+    }
+
+    public Optional<PaidPlanReceipt> applyPaidPlan(String tenantCode, PaidPlanActivation activation) {
+        try {
+            ApiResponse<PaidPlanReceipt> response = restClient.post()
+                    .uri("/api/tenant/internal/tenants/{tenantCode}/paid-plan", tenantCode)
+                    .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(activation)
+                    .retrieve()
+                    .body(new ParameterizedTypeReference<>() {});
+            PaidPlanReceipt receipt = response == null ? null : response.data();
+            if (response != null && response.code() == ResultCode.SUCCESS.getCode() && receipt != null
+                    && tenantCode.equals(receipt.tenantCode()) && activation.billingOrderId() == receipt.billingOrderId()
+                    && receipt.outcome() != null) {
+                return Optional.of(receipt);
+            }
+            log.warn("Paid plan delivery returned no matching receipt, code={}",
+                    response == null ? null : response.code());
+        } catch (Exception e) {
+            log.warn("Paid plan delivery failed: {}", e.getClass().getSimpleName());
+        }
+        return Optional.empty();
     }
 
     /**

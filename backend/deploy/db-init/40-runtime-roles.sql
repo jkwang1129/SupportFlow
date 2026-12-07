@@ -132,6 +132,11 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO supportflow_tenant;
 GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO supportflow_tenant;
 GRANT USAGE,SELECT ON ALL SEQUENCES IN SCHEMA public TO supportflow_tenant;
+DO $$ BEGIN
+ IF to_regclass('public.paid_plan_receipt') IS NOT NULL THEN
+   REVOKE UPDATE, DELETE ON public.paid_plan_receipt FROM supportflow_tenant;
+ END IF;
+END $$;
 \connect billing_db
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM supportflow_user,supportflow_tenant,supportflow_customer,supportflow_billing,supportflow_ops,supportflow_ai,supportflow_kb,supportflow_customer_platform;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM supportflow_user,supportflow_tenant,supportflow_customer,supportflow_billing,supportflow_ops,supportflow_ai,supportflow_kb,supportflow_customer_platform;

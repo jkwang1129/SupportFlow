@@ -1,5 +1,8 @@
 package io.supportflow.tenant.service;
 
+import io.supportflow.common.billing.PaidPlanActivation;
+import io.supportflow.common.billing.PaidPlanReceipt;
+import io.supportflow.common.billing.PaidPlanReceipt.Outcome;
 import io.supportflow.common.exception.BizException;
 import io.supportflow.common.id.SnowflakeIdGenerator;
 import io.supportflow.tenant.dto.ActiveTenantVO;
@@ -13,10 +16,16 @@ import io.supportflow.tenant.mapper.TenantQuotaMapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.ObjectMapper;
 
+import java.time.Instant;
 import java.time.LocalDateTime;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -41,13 +50,18 @@ public class TenantPlanService {
     private final TenantMapper tenantMapper;
     private final TenantQuotaMapper quotaMapper;
     private final SnowflakeIdGenerator idGenerator;
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper json;
 
     public TenantPlanService(TenantMapper tenantMapper,
                              TenantQuotaMapper quotaMapper,
-                             SnowflakeIdGenerator idGenerator) {
+                             SnowflakeIdGenerator idGenerator,
+                             JdbcTemplate jdbc, ObjectMapper json) {
         this.tenantMapper = tenantMapper;
         this.quotaMapper = quotaMapper;
         this.idGenerator = idGenerator;
+        this.jdbc = jdbc;
+        this.json = json;
     }
 
     /**
@@ -106,11 +120,68 @@ public class TenantPlanService {
      */
     @Transactional
     public AppliedPlanVO applyPlan(String tenantCode, PlanBody body) {
-        Tenant tenant = requireTenant(tenantCode);
+        Tenant tenant = requireTenant(tenantCode, true);
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime expire = body.trialDays() != null && body.trialDays() > 0
                 ? now.plusDays(body.trialDays())
-                : (body.cycle() == CYCLE_YEARLY ? now.plusYears(1) : now.plusMonths(1));
+                : expiresAfterCycle(now, body.cycle());
+        return applyPlan(tenant, body, now, expire);
+    }
+
+    @Transactional
+    public PaidPlanReceipt applyPaidPlan(String tenantCode, PaidPlanActivation request) {
+        if (request.billingOrderId() <= 0 || request.planId() <= 0 || request.paidAt() == null
+                || request.paidAt().isAfter(Instant.now().plusSeconds(60))
+                || request.planName() == null || request.planName().isBlank()
+                || (request.cycle() != 1 && request.cycle() != 2)
+                || request.amount() == null || request.amount().signum() <= 0
+                || request.qpsLimit() < 0 || request.dailyRequestLimit() < 0
+                || request.dailySessionLimit() < 0 || request.aiDailyLimit() < 0) {
+            throw new BizException(40001, "订单套餐生效参数无效");
+        }
+
+        Tenant tenant = requireTenant(tenantCode, true);
+        String payload = json.writeValueAsString(request);
+        long orderId = request.billingOrderId();
+        List<Outcome> prior = jdbc.query("""
+                SELECT outcome, payload = CAST(? AS jsonb) AS payload_matches
+                FROM public.paid_plan_receipt WHERE tenant_code = ? AND billing_order_id = ?
+                """, (row, index) -> {
+            if (!row.getBoolean("payload_matches")) {
+                throw new BizException(40901, "订单生效请求与原回执不一致");
+            }
+            return Outcome.valueOf(row.getString("outcome"));
+        }, payload, tenantCode, orderId);
+        if (!prior.isEmpty()) {
+            return new PaidPlanReceipt(tenantCode, orderId, prior.getFirst());
+        }
+
+        var paidAt = request.paidAt().truncatedTo(ChronoUnit.MICROS).atOffset(ZoneOffset.UTC);
+        boolean superseded = Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS (SELECT 1 FROM public.paid_plan_receipt WHERE tenant_code = ?
+                    AND (paid_at, billing_order_id) > (?, ?))
+                """, Boolean.class, tenantCode, paidAt, orderId));
+        Outcome outcome = superseded ? Outcome.SUPERSEDED : Outcome.APPLIED;
+        if (!superseded) {
+            PlanBody plan = new PlanBody(request.planId(), request.planName(), request.cycle(), request.amount(),
+                    request.qpsLimit(), request.dailyRequestLimit(), request.dailySessionLimit(),
+                    request.aiDailyLimit(), null);
+            LocalDateTime paidTime = LocalDateTime.ofInstant(request.paidAt(), ZoneId.systemDefault());
+            applyPlan(tenant, plan, LocalDateTime.now(), expiresAfterCycle(paidTime, request.cycle()));
+        }
+        jdbc.update("""
+                INSERT INTO public.paid_plan_receipt (tenant_code, billing_order_id, paid_at, payload, outcome)
+                VALUES (?, ?, ?, CAST(? AS jsonb), ?)
+                """, tenantCode, orderId, paidAt, payload, outcome.name());
+        return new PaidPlanReceipt(tenantCode, orderId, outcome);
+    }
+
+    private static LocalDateTime expiresAfterCycle(LocalDateTime start, int cycle) {
+        return cycle == CYCLE_YEARLY ? start.plusYears(1) : start.plusMonths(1);
+    }
+
+    private AppliedPlanVO applyPlan(Tenant tenant, PlanBody body, LocalDateTime now, LocalDateTime expire) {
+        String tenantCode = tenant.getTenantCode();
 
         Tenant update = new Tenant();
         update.setId(tenant.getId());
@@ -158,9 +229,14 @@ public class TenantPlanService {
 
     /** 取租户，不存在直接抛业务异常——四个内部接口的前置校验都一样，抽出来只写一次 */
     private Tenant requireTenant(String tenantCode) {
+        return requireTenant(tenantCode, false);
+    }
+
+    private Tenant requireTenant(String tenantCode, boolean lock) {
         Tenant tenant = tenantMapper.selectOne(Wrappers.<Tenant>lambdaQuery()
                 .eq(Tenant::getTenantCode, tenantCode)
-                .eq(Tenant::getDeleted, false));
+                .eq(Tenant::getDeleted, false)
+                .last(lock, "FOR UPDATE"));
         if (tenant == null) {
             throw new BizException(40401, "租户不存在：" + tenantCode);
         }

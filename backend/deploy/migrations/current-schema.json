@@ -14207,6 +14207,73 @@
             "policies": {}
           }
         },
+        "paid_plan_receipt": {
+          "columns": {
+            "billing_order_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
+            "outcome": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            },
+            "paid_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "payload": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "jsonb"
+            },
+            "recorded_at": {
+              "default": "CURRENT_TIMESTAMP",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "tenant_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            }
+          },
+          "constraints": {
+            "paid_plan_receipt_billing_order_id_check": "CHECK ((billing_order_id > 0))",
+            "paid_plan_receipt_outcome_check": "CHECK (((outcome)::text = ANY ((ARRAY['APPLIED'::character varying, 'SUPERSEDED'::character varying])::text[])))",
+            "paid_plan_receipt_payload_check": "CHECK ((jsonb_typeof(payload) = 'object'::text))",
+            "paid_plan_receipt_pkey": "PRIMARY KEY (tenant_code, billing_order_id)"
+          },
+          "indexes": {
+            "paid_plan_receipt_order_idx": {
+              "definition": "CREATE INDEX paid_plan_receipt_order_idx ON public.paid_plan_receipt USING btree (tenant_code, paid_at DESC, billing_order_id DESC)",
+              "valid": true
+            },
+            "paid_plan_receipt_pkey": {
+              "definition": "CREATE UNIQUE INDEX paid_plan_receipt_pkey ON public.paid_plan_receipt USING btree (tenant_code, billing_order_id)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": false,
+            "forced": false,
+            "policies": {}
+          }
+        },
         "tenant": {
           "columns": {
             "create_time": {
@@ -16065,6 +16132,10 @@
       {
         "checksum": "cc48697027a91d53b2e35136354b94686e863d68369dda74b14802b4b739e317",
         "version": "001"
+      },
+      {
+        "checksum": "d7773ed1200a7addba227066c0717be541a81c0e9d9761937eda29f9b15fd2d2",
+        "version": "002"
       }
     ],
     "user_db": [

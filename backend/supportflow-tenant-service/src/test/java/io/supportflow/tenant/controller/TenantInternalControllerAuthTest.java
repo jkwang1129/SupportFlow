@@ -4,6 +4,7 @@ import io.supportflow.common.auth.InternalBodyHashFilter;
 import io.supportflow.common.auth.InternalReplayCache;
 import io.supportflow.common.auth.InternalServiceAccessInterceptor;
 import io.supportflow.common.auth.InternalServiceAuth;
+import io.supportflow.common.billing.PaidPlanReceipt;
 import io.supportflow.common.context.TenantContext;
 import io.supportflow.common.exception.GlobalExceptionHandler;
 import io.supportflow.tenant.dto.TenantQuotaVO;
@@ -11,17 +12,22 @@ import io.supportflow.tenant.service.TenantIsolationService;
 import io.supportflow.tenant.service.TenantPlanService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.time.Clock;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -37,6 +43,8 @@ class TenantInternalControllerAuthTest {
     void setUp() {
         TenantPlanService planService = mock(TenantPlanService.class);
         when(planService.tenantCodes()).thenReturn(List.of("TENANT_A"));
+        when(planService.applyPaidPlan(eq("TENANT_A"), any())).thenReturn(
+                new PaidPlanReceipt("TENANT_A", 11L, PaidPlanReceipt.Outcome.APPLIED));
         TenantIsolationService isolationService = mock(TenantIsolationService.class);
         when(isolationService.quotaForGateway("TENANT_A"))
                 .thenReturn(new TenantQuotaVO("TENANT_A", true, 1, 1, true, 50, 10000, 1000, 500));
@@ -58,6 +66,25 @@ class TenantInternalControllerAuthTest {
                 .addFilters(new InternalBodyHashFilter())
                 .addMappedInterceptors(new String[]{"/api/tenant/internal/**"}, interceptor)
                 .build();
+    }
+
+    @Test
+    void billingCanDeliverAnAuthenticatedPaidPlan() throws Exception {
+        String path = "/api/tenant/internal/tenants/TENANT_A/paid-plan";
+        byte[] body = """
+                {"billingOrderId":11,"paidAt":"2026-12-07T00:00:00Z","planId":33,"planName":"Pro",
+                 "cycle":2,"amount":49.00,"qpsLimit":20,"dailyRequestLimit":100,
+                 "dailySessionLimit":40,"aiDailyLimit":20}
+                """.getBytes(StandardCharsets.UTF_8);
+        String credential = InternalServiceAuth.sign(BILLING_SECRET, "BILLING", "tenant", "TENANT_A",
+                "POST", path, null, body, "tenant:paid-plan:write", "nonce-paid-plan-001", Clock.systemUTC());
+        mockMvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content(body)
+                        .header(TenantContext.HEADER_TENANT_CODE, "TENANT_A")
+                        .header(InternalServiceAuth.HEADER, credential))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(0))
+                .andExpect(jsonPath("$.data.tenantCode").value("TENANT_A"))
+                .andExpect(jsonPath("$.data.outcome").value("APPLIED"));
     }
 
     @Test

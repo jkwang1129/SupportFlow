@@ -3,6 +3,8 @@ package io.supportflow.tenant.controller;
 import io.supportflow.common.api.ApiResponse;
 import io.supportflow.common.auth.InternalCallerContext;
 import io.supportflow.common.auth.InternalServiceEndpoint;
+import io.supportflow.common.billing.PaidPlanActivation;
+import io.supportflow.common.billing.PaidPlanReceipt;
 import io.supportflow.common.exception.BizException;
 import io.supportflow.tenant.dto.ActiveTenantVO;
 import io.supportflow.tenant.dto.AppliedPlanVO;
@@ -103,5 +105,23 @@ public class InternalTenantPlanController {
             throw new BizException(40303, "请求租户与服务认证上下文不一致");
         }
         return ApiResponse.ok(tenantPlanService.applyPlan(caller.tenantCode(), body));
+    }
+
+    @PostMapping("/{tenantCode}/paid-plan")
+    @InternalServiceEndpoint(
+            target = "tenant",
+            callers = {"BILLING"},
+            scope = "tenant:paid-plan:write",
+            tenantScoped = true,
+            replayProtected = true
+    )
+    public ApiResponse<PaidPlanReceipt> applyPaidPlan(@PathVariable String tenantCode,
+                                                      @RequestBody PaidPlanActivation body,
+                                                      HttpServletRequest request) {
+        InternalCallerContext caller = InternalCallerContext.from(request);
+        if (caller == null || !caller.tenantCode().equals(tenantCode)) {
+            throw new BizException(40303, "请求租户与服务认证上下文不一致");
+        }
+        return ApiResponse.ok(tenantPlanService.applyPaidPlan(caller.tenantCode(), body));
     }
 }
