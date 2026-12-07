@@ -158,54 +158,46 @@ public class BillingService {
                 cycle, amount, 1, "待支付", now);
     }
 
-    /**
-     * 支付成功（确认收款 / 三方回调都走它）。
-     *
-     * <p>支付成功之后要干三件事，缺一件都会留下不一致：</p>
-     * <ol>
-     *   <li>通知 tenant-service 更新套餐与到期时间；</li>
-     *   <li>把套餐配额同步成租户的限流配额（tenant_quota）；</li>
-     *   <li>写消息中心通知（"套餐已生效"）——这里只记录日志，通知走既有的 notification。</li>
-     * </ol>
-     *
-     * <p><b>支付方式也要在这里校验</b>：平台在「平台设置 → 支付配置」里关掉支付宝 / 微信之后，
-     * 收银台会灰掉对应按钮，但**灰按钮不算数**——带 `payMethod=1` 直接打接口一样能过。
-     * 所以这一层必须再看一次渠道开关，并且把真实支付方式落进订单
-     * （原来这里硬编码写 3，导致收款流水里所有订单都显示"对公转账"）。</p>
-     */
+    /** 免费开通、平台对公到账确认及显式启用的本地模拟结算。 */
     @Transactional
     public OrderPaidVO payOrder(String tenantCode, String orderNo, long planId, int cycle,
-                                Integer payMethod, String payNo, String operatorName) {
-        Plan plan = planMapper.selectById(planId);
-        if (plan == null) {
-            throw new BizException(40001, "套餐不存在");
-        }
+                                Integer payMethod, String payNo, String operatorName, boolean platform) {
         // 支付方式：1-支付宝、2-微信、3-对公转账；不传按对公转账处理（平台线下确认收款的场景）
         int method = payMethod == null ? PAY_METHOD_CORP : payMethod;
         if (method != PAY_METHOD_ALIPAY && method != PAY_METHOD_WECHAT && method != PAY_METHOD_CORP) {
             throw new BizException(40001, "支付方式不合法：" + method);
         }
-        if (!settingsService.channelEnabled(method)) {
-            throw new BizException(40302, method == PAY_METHOD_ALIPAY
-                    ? "平台已关闭支付宝收款，请改用微信支付或对公转账"
-                    : "平台已关闭微信收款，请改用支付宝或对公转账");
-        }
         // 金额以**订单**为准：订单查不到就说明这不是一次合法的支付
         BillingOrder order = orderMapper.selectOne(Wrappers.<BillingOrder>lambdaQuery()
                 .eq(BillingOrder::getTenantCode, tenantCode)
                 .eq(BillingOrder::getOrderNo, orderNo)
-                .eq(BillingOrder::getDeleted, false));
+                .eq(BillingOrder::getDeleted, false)
+                .last("FOR UPDATE"));
         if (order == null) {
             throw new BizException(40401, "订单不存在：" + orderNo);
         }
-        if (order.getStatus() != null && order.getStatus() == 2) {
-            throw new BizException(40001, "该订单已支付，请勿重复支付");
+        if (!Integer.valueOf(1).equals(order.getStatus())) {
+            throw new BizException(40901, "仅待支付订单可以确认收款");
         }
-        BigDecimal amount = order.getAmount() == null
-                ? (order.getCycle() != null && order.getCycle() == CYCLE_YEARLY
-                    ? plan.getPriceYearly() : plan.getPriceMonthly())
-                : order.getAmount();
-        int effectiveCycle = order.getCycle() == null ? cycle : order.getCycle();
+        if (!Long.valueOf(planId).equals(order.getPlanId()) || !Integer.valueOf(cycle).equals(order.getCycle())) {
+            throw new BizException(40901, "套餐或周期与已创建订单不一致");
+        }
+        BigDecimal amount = order.getAmount();
+        if (amount == null || amount.signum() < 0) {
+            throw new BizException(40901, "订单金额无效");
+        }
+        if (amount.signum() > 0 && !settingsService.simulatedPaymentsEnabled()
+                && (!platform || method != PAY_METHOD_CORP)) {
+            throw new BizException(40302, "付费订单须由支付渠道确认，或由平台核对对公到账");
+        }
+        if (amount.signum() > 0 && !settingsService.channelEnabled(method)) {
+            throw new BizException(40302, "所选支付渠道未启用");
+        }
+        Plan plan = planMapper.selectById(order.getPlanId());
+        if (plan == null) {
+            throw new BizException(40001, "套餐不存在");
+        }
+        int effectiveCycle = order.getCycle();
         PlanQuota quota = quotaOf(plan);
         boolean notified = tenantPlanClient.applyPlan(tenantCode, plan.getId(), plan.getPlanName(),
                 effectiveCycle, amount, quota.qpsLimit(), quota.dailyRequestLimit(),
@@ -216,8 +208,6 @@ public class BillingService {
         order.setUpdateTime(LocalDateTime.now());
         order.setEditor("platform");
         orderMapper.updateById(order);
-        // 收款流水：订单是"要收多少钱"的意向，这里才真的收到了钱——一笔订单一条流水
-        // （重复支付在上面已被拦掉；三方回调重推则由 biz_no 唯一索引兜底）
         paymentRecordService.recordOrder(tenantCode, order.getId(), orderNo, method, amount,
                 payNo, operatorName);
         return new OrderPaidVO(orderNo, 2, "已支付", LocalDateTime.now(), plan.getId(),

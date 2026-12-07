@@ -95,12 +95,12 @@
 
           <div class="pay-methods">
             <el-alert
-              v-if="payConfig && !payConfig.onlinePayEnabled"
+              v-if="!payMethods.some(method => method.id !== 3 && method.enabled)"
               type="warning"
               show-icon
               :closable="false"
               title="平台已关闭在线支付，当前仅支持对公转账"
-              description="需要支付宝 / 微信收款，请联系平台运营在「平台设置 → 支付配置」里开启。"
+              description="如需选择其他收款方式，请联系平台运营。"
               class="pay-alert"
             />
             <div
@@ -132,7 +132,7 @@
         <el-card v-else-if="step === 2" shadow="never">
           <template #header>
             <div class="card-head">
-              <span class="card-title">{{ payMethod === 3 ? '对公转账' : '扫码支付' }}</span>
+              <span class="card-title">{{ payMethod === 3 ? '对公转账' : '模拟支付' }}</span>
               <span class="muted">应付 {{ amountText(payableAmount) }}</span>
             </div>
           </template>
@@ -146,27 +146,19 @@
             title="免费套餐无需支付，点下方按钮直接开通"
           />
 
-          <div v-else-if="payMethod !== 3" class="qr-wrap">
+          <div v-else-if="payMethod !== 3 && simulatedPayments" class="qr-wrap">
             <div class="qr-box">
               <el-icon :size="64" class="qr-icon"><component :is="currentMethod.icon" /></el-icon>
-              <div class="qr-tip">演示环境未接入真实支付网关</div>
+              <div class="qr-tip">本地模拟支付</div>
             </div>
             <div class="qr-side">
-              <div class="qr-title">请使用{{ currentMethod.name }}扫码支付</div>
-              <ul class="qr-steps">
-                <li>打开 {{ currentMethod.name }} → 扫一扫</li>
-                <li>核对收款方为「SupportFlow 智能客服」与金额 {{ amountText(payableAmount) }}</li>
-                <li>支付成功后点击下方按钮，套餐立即生效</li>
-              </ul>
+              <div class="qr-title">模拟{{ currentMethod.name }}结算</div>
               <div class="qr-amount">¥ {{ payableAmount.toFixed(2) }}</div>
-              <div class="muted mt-8" v-if="currentMerchantText">
-                收款商户号：{{ currentMerchantText }}（请在付款页面核对一致）
-              </div>
               <el-button type="primary" size="large" :loading="submitting" @click="confirmPaid">
-                我已完成支付
+                模拟确认支付
               </el-button>
               <div class="muted mt-8">
-                真实环境这里由支付网关回调（验签）驱动，不需要用户手动确认。
+                模拟结算无需转账。
               </div>
             </div>
           </div>
@@ -180,26 +172,26 @@
               <el-descriptions-item label="汇款备注">请务必填写订单号 {{ orderNo }}</el-descriptions-item>
             </el-descriptions>
             <el-alert
-              v-if="payConfig && !payConfig.corpEnabled"
+              v-if="!payConfig?.corpEnabled"
               class="mt-12"
               type="warning"
               show-icon
               :closable="false"
               title="平台还没配置对公账户信息"
-              description="下方展示的是示例账户，请先联系平台运营在「平台设置 → 支付配置」里填写真实收款账户。"
+              description="请联系平台运营获取真实收款账户。"
             />
             <el-alert
               class="mt-12"
               type="info"
               show-icon
               :closable="false"
-              title="转账到账后 1 个工作日内开通"
-              description="转账完成后点下方按钮，平台核对到账即开通（也可以让平台在「计费与账单」里确认收款）。"
+              title="对公到账确认"
+              description="平台运营核对到账后会为此订单开通套餐。"
             />
             <div class="actions">
               <el-button @click="step = 1">换个支付方式</el-button>
-              <el-button type="primary" size="large" :loading="submitting" @click="confirmPaid">
-                我已完成转账
+              <el-button v-if="simulatedPayments" type="primary" size="large" :loading="submitting" @click="confirmPaid">
+                模拟确认转账
               </el-button>
             </div>
           </div>
@@ -295,9 +287,10 @@ const step = ref(0)
 const submitting = ref(false)
 const agreed = ref(false)
 const cycle = ref(1)
-const payMethod = ref(1)
+const payMethod = ref(3)
 /** 平台支付配置：哪个渠道能用、对公账户信息（收银台按它决定能选什么） */
 const payConfig = ref<ConsolePaymentConfig | null>(null)
+const simulatedPayments = computed(() => payConfig.value?.simulatedPaymentsEnabled === true)
 const plans = ref<PlanItem[]>([])
 const usage = ref<UsageView | null>(null)
 const planId = ref('')
@@ -317,27 +310,23 @@ const payMethods = computed(() => [
   {
     id: 1,
     name: '支付宝',
-    desc: payConfig.value && !payConfig.value.alipayEnabled
-      ? '平台已关闭该收款方式'
-      : '扫码支付，实时到账',
+    desc: simulatedPayments.value && payConfig.value?.alipayEnabled ? '本地模拟支付' : '当前不可用',
     icon: Wallet,
     iconClass: 'pm-blue',
-    enabled: payConfig.value ? payConfig.value.alipayEnabled : true,
+    enabled: simulatedPayments.value && payConfig.value?.alipayEnabled === true,
   },
   {
     id: 2,
     name: '微信支付',
-    desc: payConfig.value && !payConfig.value.wechatEnabled
-      ? '平台已关闭该收款方式'
-      : '扫码支付，实时到账',
+    desc: simulatedPayments.value && payConfig.value?.wechatEnabled ? '本地模拟支付' : '当前不可用',
     icon: CreditCard,
     iconClass: 'pm-green',
-    enabled: payConfig.value ? payConfig.value.wechatEnabled : true,
+    enabled: simulatedPayments.value && payConfig.value?.wechatEnabled === true,
   },
   {
     id: 3,
     name: '对公转账',
-    desc: payConfig.value?.corpEnabled ? '到账后 1 个工作日内开通' : '到账后 1 个工作日内开通（账户信息待平台配置）',
+    desc: payConfig.value?.corpEnabled ? '平台核对到账后开通' : '收款账户待配置',
     icon: Money,
     iconClass: 'pm-amber',
     enabled: true,
@@ -359,19 +348,9 @@ const currentMethod = computed(
   () => payMethods.value.find((item) => item.id === payMethod.value) ?? payMethods.value[0],
 )
 
-/** 对公账户：平台配过就用平台配的，没配过退回示例账户（同时页面提示"待配置"） */
-const corpAccountName = computed(() => payConfig.value?.corpAccountName || '杭州SupportFlow 演示商户')
-const corpBankName = computed(() => payConfig.value?.corpBankName || '招商银行杭州分行营业部')
-const corpAccountNo = computed(() => payConfig.value?.corpAccountNo || '5719 0200 8888 6666')
-
-/** 当前在线支付方式的收款商户号（掩码）：付款页对一眼收款方是不是这家 */
-const currentMerchantText = computed(() => {
-  if (!payConfig.value || payMethod.value === 3) {
-    return ''
-  }
-  const raw = payMethod.value === 1 ? payConfig.value.alipayMerchantId : payConfig.value.wechatMerchantId
-  return raw && raw !== '未填' ? raw : ''
-})
+const corpAccountName = computed(() => payConfig.value?.corpAccountName || '待配置')
+const corpBankName = computed(() => payConfig.value?.corpBankName || '待配置')
+const corpAccountNo = computed(() => payConfig.value?.corpAccountNo || '待配置')
 
 const amount = computed(() =>
   plan.value ? Number(cycle.value === 1 ? plan.value.priceYearly : plan.value.priceMonthly) : 0,
@@ -460,6 +439,7 @@ async function submitOrder() {
 /** ③ → 确认已付款：调用支付接口让套餐生效 */
 async function confirmPaid() {
   if (!plan.value || !orderNo.value) return
+  if (payableAmount.value > 0 && !simulatedPayments.value) return
   submitting.value = true
   try {
     const result = await payOrder(orderNo.value, {
@@ -492,8 +472,6 @@ async function load() {
   } catch (e) {
     showErrorMessage(e, '套餐加载失败')
   }
-  // 支付配置：决定哪些支付方式能选。**拿不到就按"都能选"处理**——
-  // 配置服务抖一下不该让企业结不了账，真关了的那一层由服务端 payOrder 兜住。
   try {
     payConfig.value = await fetchConsolePaymentConfig()
     const usable = payMethods.value.filter((item) => item.enabled)
@@ -570,7 +548,6 @@ onMounted(load)
 .qr-icon { color: #2563eb; }
 .qr-tip { font-size: 11.5px; color: #94a3b8; text-align: center; padding: 0 12px; }
 .qr-title { font-size: 15px; font-weight: 700; color: #0f172a; }
-.qr-steps { margin: 10px 0 14px; padding-left: 18px; font-size: 12.5px; color: #475569; line-height: 1.9; }
 .qr-amount { font-size: 26px; font-weight: 800; color: #dc2626; margin-bottom: 10px; }
 .bank-wrap .actions { margin-top: 14px; }
 

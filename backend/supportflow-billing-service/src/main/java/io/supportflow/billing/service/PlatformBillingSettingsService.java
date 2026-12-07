@@ -17,6 +17,7 @@ import io.supportflow.common.id.SnowflakeIdGenerator;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import tools.jackson.databind.ObjectMapper;
@@ -38,6 +39,12 @@ import java.util.List;
  */
 @Service
 public class PlatformBillingSettingsService {
+    @Value("${SUPPORTFLOW_BILLING_ALLOW_SIMULATED_PAYMENTS:false}")
+    private boolean simulatedPayments;
+
+    public boolean simulatedPaymentsEnabled() {
+        return simulatedPayments;
+    }
 
     private static final Logger log = LoggerFactory.getLogger(PlatformBillingSettingsService.class);
 
@@ -286,7 +293,7 @@ public class PlatformBillingSettingsService {
                 mask(wechat == null ? null : wechat.getMerchantId()),
                 corpAccount.accountName(), corpAccount.accountNo(), corpAccount.bankName(),
                 corpAccount.accountNo() != null && !corpAccount.accountNo().isBlank(),
-                alipay != null || wechat != null || corp != null);
+                alipay != null || wechat != null || corp != null, simulatedPayments);
     }
 
     /**

@@ -208,15 +208,7 @@ public class BillingController {
         return ApiResponse.ok(billingService.createOrder(target, body.planId(), body.cycle()));
     }
 
-    /**
-     * 确认收款 / 三方支付回调：支付成功后套餐立即生效。
-     *
-     * <p>真实环境里这一步由支付网关回调触发（要验签），这里做成显式接口：
-     * 企业侧"待付款"订单可由平台确认收款，也可以由前端在本地联调时直接调。</p>
-     *
-     * <p>`payMethod` 一定要传上来：一是要落进订单（不然收款流水里所有订单都显示同一个方式），
-     * 二是**服务端要按渠道开关校验**——前端把支付宝按钮灰掉只是提示，这里拒绝才算真的关掉。</p>
-     */
+    /** 免费开通、平台对公到账确认及本地模拟入口。 */
     @PostMapping("/orders/{orderNo}/pay")
     public ApiResponse<OrderPaidVO> payOrder(
             @PathVariable String orderNo,
@@ -225,7 +217,7 @@ public class BillingController {
         LoginUser user = LoginUserContext.require();
         String target = resolveTenant(user, body.tenantCode());
         return ApiResponse.ok(billingService.payOrder(target, orderNo, body.planId(), body.cycle(),
-                body.payMethod(), body.payNo(), user.name()));
+                body.payMethod(), body.payNo(), user.name(), user.userType() == 1));
     }
 
     /**

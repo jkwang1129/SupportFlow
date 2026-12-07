@@ -187,6 +187,7 @@ export function createOrder(body: { planId: string; cycle: number; tenantCode?: 
  * 渠道开关在这里只是"页面该不该显示/可选"，真正生效在 payOrder 的服务端校验。
  */
 export interface ConsolePaymentConfig {
+  simulatedPaymentsEnabled?: boolean
   onlinePayEnabled: boolean
   alipayEnabled: boolean
   wechatEnabled: boolean
