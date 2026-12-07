@@ -50,7 +50,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * </ol>
  *
  * <p>这一层只做"取信 + 解析"，业务动作全部交给已有的
- * {@link ChannelNativeInboundService#mailInbound}（绑客户、开会话、建工单、发回执、去重都在那边）。</p>
+ * {@link ChannelNativeInboundService#mailInbound}（绑定客户、开会话、建工单、登记待发回执和去重）。</p>
  *
  * <p>三条安全约定：只标已读、不删原件；按 {@code Message-ID} 去重（数据库里还有一层）；
  * 密码只存在渠道配置里、日志不打印账号密码。某个租户的邮箱连不上只影响它自己，不会中断其它租户。</p>

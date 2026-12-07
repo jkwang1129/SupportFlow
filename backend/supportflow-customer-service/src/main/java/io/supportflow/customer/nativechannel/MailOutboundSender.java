@@ -4,6 +4,7 @@ import io.supportflow.common.util.Texts;
 import io.supportflow.customer.dto.channel.MailSmtpSettings;
 import jakarta.mail.Authenticator;
 import jakarta.mail.Message;
+import jakarta.mail.MessagingException;
 import jakarta.mail.PasswordAuthentication;
 import jakarta.mail.Session;
 import jakarta.mail.Transport;
@@ -74,12 +75,47 @@ public class MailOutboundSender {
     }
 
     /**
-     * 发一封普通文本邮件（自动受理回执走这里）。
+     * 发一封普通文本邮件。
      *
      * @param inReplyTo 原始 Message-ID：带上它客户的邮箱会把回执归到同一线程
      */
     public boolean sendText(MailSmtpSettings smtp, String to, String subject, String text, String inReplyTo) {
         return deliver(smtp, to, subject, text, inReplyTo, null);
+    }
+
+    MailReceiptDelivery.Result sendReceipt(MailSmtpSettings smtp, MailReceiptDelivery.Attempt attempt) {
+        Session session = buildSession(smtp);
+        MimeMessage message = new MimeMessage(session) {
+            @Override
+            protected void updateMessageID() throws MessagingException {
+                setHeader("Message-ID", attempt.messageId());
+            }
+        };
+        try {
+            InternetAddress recipient = new InternetAddress(attempt.recipient(), true);
+            recipient.validate();
+            if (recipient.isGroup()) {
+                return MailReceiptDelivery.Result.INVALID_MESSAGE;
+            }
+            message.setRecipient(Message.RecipientType.TO, recipient);
+            prepare(message, smtp, attempt.subject(), attempt.body(), attempt.inReplyTo(), null);
+            message.saveChanges();
+        } catch (MessagingException | java.io.UnsupportedEncodingException invalid) {
+            return MailReceiptDelivery.Result.INVALID_MESSAGE;
+        }
+
+        MailReceiptDelivery.Result result = MailReceiptDelivery.Result.SMTP_NOT_CONNECTED;
+        try (Transport transport = session.getTransport("smtps")) {
+            transport.connect(smtp.host(), smtp.port(), smtp.username(), smtp.password());
+            // Once sending starts even a timeout may mean the relay accepted the message.
+            result = MailReceiptDelivery.Result.UNKNOWN;
+            transport.sendMessage(message, message.getAllRecipients());
+            result = MailReceiptDelivery.Result.ACCEPTED;
+        } catch (MessagingException failure) {
+            log.warn("SMTP receipt transport deliveryId={} outcome={} errorType={}",
+                    attempt.id(), result, failure.getClass().getSimpleName());
+        }
+        return result;
     }
 
     private boolean deliver(MailSmtpSettings smtp, String to, String subject, String body,
@@ -90,23 +126,8 @@ public class MailOutboundSender {
         try {
             Session session = buildSession(smtp);
             MimeMessage message = new MimeMessage(session);
-            message.setFrom(new InternetAddress(smtp.username(), smtp.fromName(), StandardCharsets.UTF_8.name()));
             message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(to, false));
-            message.setSubject(subject == null || subject.isBlank() ? "客服回复" : subject,
-                    StandardCharsets.UTF_8.name());
-            message.setContent(alternative(smtp.fromName(), body == null ? "" : body));
-            if (inReplyTo != null && !inReplyTo.isBlank()) {
-                message.setHeader("In-Reply-To", inReplyTo);
-                message.setHeader("References", inReplyTo);
-            }
-            if (sessionNo != null) {
-                message.setHeader("X-SupportFlow-Session", sessionNo);
-            }
-            // 防止"自己收自己的信"：平台发出的邮件带上标准自动回复标记，
-            // 轮询器会跳过带这个标记的邮件。本地演示用同一个邮箱既当客户又当客服邮箱时，
-            // 没有它就会形成"回执 → 被当新来信 → 再回执"的无限循环。
-            message.setHeader("Auto-Submitted", "auto-replied");
-            message.setHeader("X-SupportFlow-Mail", "outbound");
+            prepare(message, smtp, subject, body, inReplyTo, sessionNo);
             try (Transport transport = session.getTransport("smtps")) {
                 transport.connect(smtp.host(), smtp.port(), smtp.username(), smtp.password());
                 transport.sendMessage(message, message.getAllRecipients());
@@ -121,6 +142,24 @@ public class MailOutboundSender {
         }
     }
 
+    private static void prepare(MimeMessage message, MailSmtpSettings smtp, String subject, String body,
+                                String inReplyTo, String sessionNo) throws MessagingException, java.io.UnsupportedEncodingException {
+        message.setFrom(new InternetAddress(smtp.username(), smtp.fromName(), StandardCharsets.UTF_8.name()));
+        message.setSubject(subject == null || subject.isBlank() ? "客服回复" : subject, StandardCharsets.UTF_8.name());
+        message.setContent(alternative(smtp.fromName(), body == null ? "" : body));
+        if (inReplyTo != null && !inReplyTo.isBlank() && inReplyTo.length() <= 998
+                && inReplyTo.indexOf('\n') < 0 && inReplyTo.indexOf('\r') < 0) {
+            message.setHeader("In-Reply-To", inReplyTo);
+            message.setHeader("References", inReplyTo);
+        }
+        if (sessionNo != null) {
+            message.setHeader("X-SupportFlow-Session", sessionNo);
+        }
+        // The inbound poller uses these headers to avoid ingesting outbound mail again.
+        message.setHeader("Auto-Submitted", "auto-replied");
+        message.setHeader("X-SupportFlow-Mail", "outbound");
+    }
+
     private Session buildSession(MailSmtpSettings smtp) {
         Properties props = new Properties();
         props.put("mail.transport.protocol", "smtps");
@@ -130,6 +169,7 @@ public class MailOutboundSender {
         props.put("mail.smtps.ssl.enable", "true");
         props.put("mail.smtps.connectiontimeout", "8000");
         props.put("mail.smtps.timeout", "10000");
+        props.put("mail.smtps.writetimeout", "10000");
         return Session.getInstance(props, new Authenticator() {
             @Override
             protected PasswordAuthentication getPasswordAuthentication() {
@@ -145,7 +185,7 @@ public class MailOutboundSender {
      * 的第一印象。HTML 版带上品牌头、正文与页脚，和产品里的效果一致；纯文本版本留作
      * 不支持 HTML 的客户端的兜底。</p>
      */
-    private static MimeMultipart alternative(String fromName, String body) throws Exception {
+    private static MimeMultipart alternative(String fromName, String body) throws MessagingException {
         MimeBodyPart text = new MimeBodyPart();
         text.setText(body, StandardCharsets.UTF_8.name());
 

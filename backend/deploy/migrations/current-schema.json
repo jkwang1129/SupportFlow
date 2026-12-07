@@ -8882,6 +8882,171 @@
             }
           }
         },
+        "mail_receipt_delivery": {
+          "columns": {
+            "attempts": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "integer"
+            },
+            "body": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "text"
+            },
+            "channel_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
+            "due_at": {
+              "default": "clock_timestamp()",
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "timestamp with time zone"
+            },
+            "id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "uuid"
+            },
+            "in_reply_to": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "text"
+            },
+            "recipient": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "text"
+            },
+            "resolution_note": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(256)"
+            },
+            "resolved_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "timestamp with time zone"
+            },
+            "resolved_by": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "bigint"
+            },
+            "result_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(32)"
+            },
+            "state": {
+              "default": "'PENDING'::character varying",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(12)"
+            },
+            "subject": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "text"
+            },
+            "tenant_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(16)"
+            },
+            "ticket_no": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(40)"
+            },
+            "transport": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(8)"
+            },
+            "updated_at": {
+              "default": "clock_timestamp()",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            }
+          },
+          "constraints": {
+            "mail_receipt_delivery_attempts_check": "CHECK (((attempts >= 0) AND (attempts <= 4)))",
+            "mail_receipt_delivery_check": "CHECK ((((state)::text = ANY ((ARRAY['PENDING'::character varying, 'SENDING'::character varying])::text[])) = (due_at IS NOT NULL)))",
+            "mail_receipt_delivery_check1": "CHECK ((((state)::text <> 'PENDING'::text) OR (attempts < 4)))",
+            "mail_receipt_delivery_check2": "CHECK ((((state)::text <> 'SENDING'::text) OR (attempts > 0)))",
+            "mail_receipt_delivery_check3": "CHECK (((((state)::text = ANY ((ARRAY['PENDING'::character varying, 'SENDING'::character varying])::text[])) AND (recipient IS NOT NULL) AND (subject IS NOT NULL) AND (body IS NOT NULL)) OR (((state)::text <> ALL ((ARRAY['PENDING'::character varying, 'SENDING'::character varying])::text[])) AND (recipient IS NULL) AND (subject IS NULL) AND (body IS NULL) AND (in_reply_to IS NULL))))",
+            "mail_receipt_delivery_check4": "CHECK ((((resolved_by IS NULL) AND (resolved_at IS NULL) AND (resolution_note IS NULL)) OR ((resolved_by IS NOT NULL) AND (resolved_by > 0) AND (resolved_at IS NOT NULL) AND (resolution_note IS NOT NULL) AND ((state)::text = ANY ((ARRAY['ACCEPTED'::character varying, 'DISMISSED'::character varying])::text[])))))",
+            "mail_receipt_delivery_pkey": "PRIMARY KEY (id)",
+            "mail_receipt_delivery_state_check": "CHECK (((state)::text = ANY ((ARRAY['PENDING'::character varying, 'SENDING'::character varying, 'ACCEPTED'::character varying, 'UNKNOWN'::character varying, 'FAILED'::character varying, 'DISMISSED'::character varying])::text[])))",
+            "mail_receipt_delivery_tenant_code_check": "CHECK ((((tenant_code)::text ~ '^[A-Za-z0-9][A-Za-z0-9_-]{0,15}$'::text) AND (upper((tenant_code)::text) <> 'PLATFORM'::text)))",
+            "mail_receipt_delivery_tenant_code_ticket_no_key": "UNIQUE (tenant_code, ticket_no)",
+            "mail_receipt_delivery_transport_check": "CHECK (((transport)::text = ANY ((ARRAY['SMTP'::character varying, 'WEBHOOK'::character varying])::text[])))"
+          },
+          "indexes": {
+            "mail_receipt_delivery_due": {
+              "definition": "CREATE INDEX mail_receipt_delivery_due ON public.mail_receipt_delivery USING btree (tenant_code, due_at, id) WHERE ((state)::text = ANY ((ARRAY['PENDING'::character varying, 'SENDING'::character varying])::text[]))",
+              "valid": true
+            },
+            "mail_receipt_delivery_pkey": {
+              "definition": "CREATE UNIQUE INDEX mail_receipt_delivery_pkey ON public.mail_receipt_delivery USING btree (id)",
+              "valid": true
+            },
+            "mail_receipt_delivery_tenant_code_ticket_no_key": {
+              "definition": "CREATE UNIQUE INDEX mail_receipt_delivery_tenant_code_ticket_no_key ON public.mail_receipt_delivery USING btree (tenant_code, ticket_no)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": true,
+            "forced": true,
+            "policies": {
+              "mail_receipt_delivery_tenant": {
+                "check": "((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text))",
+                "command": "*",
+                "permissive": true,
+                "roles": [
+                  "supportflow_customer_tenant"
+                ],
+                "using": "((tenant_code)::text = NULLIF(current_setting('app.tenant_code'::text, true), ''::text))"
+              }
+            }
+          }
+        },
         "notification": {
           "columns": {
             "content": {
@@ -16232,6 +16397,10 @@
       {
         "checksum": "69907a75d999640eeef4ea9b419cf8b65495c7c31e75adfee4855aa7ad7045f6",
         "version": "024"
+      },
+      {
+        "checksum": "70f5f1e455d1fee7c7eff199a194d75af35719d4c360e977e84a43b7e3c1dcc0",
+        "version": "025"
       }
     ],
     "ops_db": [

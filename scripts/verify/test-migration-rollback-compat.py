@@ -62,6 +62,10 @@ def main() -> int:
                 INSERT INTO realtime_routing_notice (tenant_code, seq, session_id, session_no, agent_id)
                 VALUES ('ROLLBACK_A', 1, 881001, 'RB_S1', 881030)
                 """)
+            conn.execute("""
+                INSERT INTO channel_inbound_log (id, tenant_code, channel_id, identity_type, dedupe_key, event_type)
+                VALUES (881004, 'ROLLBACK_A', 1, 'MAIL', 'mail:legacy-receipt@example.test', 'mail_inbound')
+                """)
 
         with connect("ai_db") as conn:
             conn.execute(
@@ -162,6 +166,15 @@ def main() -> int:
         post_run_id = uuid4()
         with psycopg.connect(cust_dsn) as cconn, cconn.transaction():
             cconn.execute("SELECT set_config('app.tenant_code', 'ROLLBACK_A', true)")
+            assert cconn.execute("""
+                SELECT dedupe_key FROM channel_inbound_log WHERE tenant_code='ROLLBACK_A' AND id=881004
+                """).fetchone() == ('mail:legacy-receipt@example.test',)
+            assert cconn.execute("SELECT count(*) FROM mail_receipt_delivery").fetchone() == (0,)
+            assert cconn.execute("""
+                SELECT has_table_privilege(current_user, 'public.mail_receipt_delivery', 'DELETE'),
+                       has_column_privilege(current_user, 'public.mail_receipt_delivery', 'ticket_no', 'UPDATE'),
+                       has_column_privilege(current_user, 'public.mail_receipt_delivery', 'state', 'UPDATE')
+                """).fetchone() == (False, False, True)
             assert cconn.execute("SELECT tenant_code FROM realtime_agent_lease WHERE agent_id=881030").fetchall() == [
                 ("ROLLBACK_A",),
             ]

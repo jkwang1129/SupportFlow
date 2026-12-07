@@ -459,9 +459,10 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
             'SUPPORTFLOW_WECHAT_API_BASE'] = 'http://synthetic-wechat:9089'
     if mail_channel:
         from fixtures.compose_mail_fixture import override as mail_override
-        for name, settings in mail_override(path.parent).items():
+        for name, settings in mail_override(path.parent, f'{image_project or project}-ai-service').items():
             service = services.setdefault(name, {})
-            service.update({**settings, 'environment': {**service.get('environment', {}), **settings['environment']}})
+            environment = {**service.get('environment', {}), **settings.get('environment', {})}
+            service.update(settings, environment=environment)
     if monitoring:
         services['prometheus'] = {'ports': ['127.0.0.1::9090'], 'networks': ['supportflow-internal', 'smoke-edge']}
     if (monitoring or worker_recovery or model_failure or api_model_failure or security_isolation or cost_governance

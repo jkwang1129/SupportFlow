@@ -8,7 +8,6 @@ import io.supportflow.customer.dto.channel.AppInboundResultVO;
 import io.supportflow.customer.dto.channel.MailInbound;
 import io.supportflow.customer.dto.channel.MailInboundResultVO;
 import io.supportflow.customer.dto.channel.MailIntent;
-import io.supportflow.customer.dto.channel.MailSmtpSettings;
 import io.supportflow.customer.dto.channel.PhoneEvent;
 import io.supportflow.customer.dto.channel.PhoneEventResultVO;
 import io.supportflow.customer.dto.session.OpenCommand;
@@ -63,9 +62,7 @@ public class ChannelNativeInboundService {
     private final CustomerMapper customerMapper;
     private final SessionService sessionService;
     private final TicketService ticketService;
-    private final NativeOutboundClient outboundClient;
-    /** 方案 A 的 SMTP 直发（按渠道解析发信参数）：受理回执 / 坐席回复 / 结单回访都走它 */
-    private final MailOutboundSender mailSender;
+    private final MailReceiptDelivery mailReceipts;
     private final SnowflakeIdGenerator idGenerator;
     /** 400 通话记录：呼入/按键/接听/录音/挂机叠成一条可查的呼叫记录 */
     private final PhoneCallService phoneCallService;
@@ -80,8 +77,7 @@ public class ChannelNativeInboundService {
                                        CustomerMapper customerMapper,
                                        SessionService sessionService,
                                        TicketService ticketService,
-                                       NativeOutboundClient outboundClient,
-                                       MailOutboundSender mailSender,
+                                       MailReceiptDelivery mailReceipts,
                                        SnowflakeIdGenerator idGenerator,
                                        PhoneCallService phoneCallService,
                                        RoutingService routingService,
@@ -92,8 +88,7 @@ public class ChannelNativeInboundService {
         this.customerMapper = customerMapper;
         this.sessionService = sessionService;
         this.ticketService = ticketService;
-        this.outboundClient = outboundClient;
-        this.mailSender = mailSender;
+        this.mailReceipts = mailReceipts;
         this.idGenerator = idGenerator;
         this.phoneCallService = phoneCallService;
         this.routingService = routingService;
@@ -133,12 +128,21 @@ public class ChannelNativeInboundService {
     /** 邮件进线：自动受理回执 + 解析诉求 + 建工单 */
     @Transactional
     public MailInboundResultVO mailInbound(Channel channel, MailInbound mail) {
+        return mailInbound(channel, mail, false);
+    }
+
+    @Transactional
+    public MailInboundResultVO simulateMailInbound(Channel channel, MailInbound mail) {
+        return mailInbound(channel, mail, true);
+    }
+
+    private MailInboundResultVO mailInbound(Channel channel, MailInbound mail, boolean simulate) {
         if (mail.from() == null || mail.from().isBlank()) {
             throw new BizException(40001, "缺少发件人");
         }
         String dedupeKey = mailDedupeKey(mail);
         if (!markProcessed(channel, dedupeKey, ChannelIdentityService.TYPE_MAIL, "mail_inbound")) {
-            return new MailInboundResultVO(true, null, null, null, null, null, null, null, null,
+            return new MailInboundResultVO(true, null, null, null, null, null, null, null, null, null,
                     "这封邮件已经处理过（Message-ID 幂等）");
         }
         Map<String, Object> config = configService.raw(channel.getTenantCode(), channel.getId());
@@ -161,28 +165,14 @@ public class ChannelNativeInboundService {
                 "您好，您的邮件已受理，工单号 {ticketNo}，我们会在 1 个工作日内处理并回复。")
                 .replace("{ticketNo}", ticket.ticketNo())
                 .replace("{intent}", intent.label());
-        // 回执用渠道配置里的 SMTP 直发（和坐席回复、结单回访同一条路）：
-        // 每个租户用自己的客服邮箱发信。没配 SMTP 时才退回历史遗留的网关推送。
-        MailSmtpSettings smtp = mailSender.resolve(config);
-        boolean receiptSent;
-        if (smtp != null) {
-            receiptSent = mailSender.sendText(smtp, mail.from(),
-                    "回执：您的邮件已受理（" + ticket.ticketNo() + "）", receipt, mail.messageId());
-        } else {
-            receiptSent = outboundClient.sendMail(str(config.get("outboundWebhook")), str(config.get("outboundSecret")),
-                    mail.from(), "回执：您的邮件已受理（" + ticket.ticketNo() + "）", receipt, mail.messageId());
-        }
-        if (!receiptSent) {
-            log.warn("受理回执未发出（渠道既没配 SMTP 也没配发信网关）tenant={} ticketNo={}",
-                    channel.getTenantCode(), ticket.ticketNo());
-        }
+        boolean queued = !simulate && mailReceipts.enqueue(channel, config, mail, ticket.ticketNo(), receipt);
         log.info("邮件进线 tenant={} channel={} from={} ticketNo={} 意图={} 优先级={}",
                 channel.getTenantCode(), channel.getName(), Texts.maskEmail(mail.from()), ticket.ticketNo(),
                 intent.label(), priority);
         // SLA 截止时间一并回给调用方（网关页面上直接能看到"这单最晚什么时候必须响应/解决"）
         return new MailInboundResultVO(null, target.sessionNo(), target.customerNo(),
                 ticket.ticketNo(), intent.label(), priority, ticket.firstResponseDue(),
-                ticket.resolveDue(), receiptSent, null);
+                ticket.resolveDue(), false, queued ? "PENDING" : simulate ? "SIMULATED" : "NOT_CONFIGURED", null);
     }
 
     static String mailDedupeKey(MailInbound mail) {

@@ -103,7 +103,7 @@ public class ChannelNativeAdminService {
             case 6 -> {
                 String subject = body != null && body.subject() != null && !body.subject().isBlank()
                         ? body.subject().trim() : "发票抬头修改为：杭州SupportFlow";
-                steps.add(step("邮件网关推送新邮件", inboundService.mailInbound(channel,
+                steps.add(step("邮件网关推送新邮件", inboundService.simulateMailInbound(channel,
                         new MailInbound("sim_" + stamp + "@example.com", "模拟客户",
                                 subject, content, "sim-mail-" + stamp))));
             }

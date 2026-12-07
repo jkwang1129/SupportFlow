@@ -93,7 +93,7 @@ public class NativeOutboundClient {
                     Texts.maskEmail(to), subject == null ? 0 : subject.length(), response == null ? 0 : response.length());
             return true;
         } catch (Exception e) {
-            log.warn("邮件发送失败 to={} error={}", Texts.maskEmail(to), e.getMessage());
+            log.warn("邮件发送失败 to={} errorType={}", Texts.maskEmail(to), e.getClass().getSimpleName());
             return false;
         }
     }
@@ -124,12 +124,20 @@ public class NativeOutboundClient {
         @Override
         public String post(String url, Map<String, String> headers, String jsonBody) {
             HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
+                    .timeout(Duration.ofSeconds(10))
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8));
             headers.forEach(builder::header);
             try {
-                return client.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8)).body();
-            } catch (Exception e) {
-                throw new BizException(50002, "调用外部服务失败：" + e.getMessage());
+                HttpResponse<String> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+                if (response.statusCode() < 200 || response.statusCode() >= 300) {
+                    throw new BizException(50002, "外部服务未确认接收");
+                }
+                return response.body();
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                throw new BizException(50002, "外部服务调用已中断");
+            } catch (java.io.IOException failure) {
+                throw new BizException(50002, "调用外部服务失败");
             }
         }
     }
