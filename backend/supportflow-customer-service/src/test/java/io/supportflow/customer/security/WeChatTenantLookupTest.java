@@ -5,6 +5,8 @@ import io.supportflow.customer.entity.WeChatChannelConfig;
 import io.supportflow.customer.mapper.WeChatChannelConfigMapper;
 import io.supportflow.customer.wechat.WeChatConfigService;
 import org.junit.jupiter.api.Test;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -22,18 +24,23 @@ class WeChatTenantLookupTest {
         });
         when(configs.byAppId("fixture-app")).thenReturn(WeChatChannelConfig.builder()
                 .tenantCode("TENANT_A").appId("fixture-app").build());
-        when(logs.insert(any(io.supportflow.customer.entity.WeChatInboundLog.class))).thenAnswer(call -> {
+        when(logs.insertIfAbsent(any(io.supportflow.customer.entity.WeChatInboundLog.class))).thenAnswer(call -> {
             assertEquals("TENANT_A", TenantContext.get());
             var row = call.getArgument(0, io.supportflow.customer.entity.WeChatInboundLog.class);
             assertEquals("TENANT_A", row.getTenantCode());
             return 1;
         });
+        var transaction = mock(PlatformTransactionManager.class);
+        when(transaction.getTransaction(any())).thenAnswer(call -> {
+            assertEquals("TENANT_A", TenantContext.get());
+            return new SimpleTransactionStatus();
+        });
         var service = new io.supportflow.customer.wechat.WeChatInboundService(configs, logs,
-                bindings, null, null, null, new io.supportflow.common.id.SnowflakeIdGenerator(1), null, null);
+                bindings, null, null, null, new io.supportflow.common.id.SnowflakeIdGenerator(1), null, null, transaction);
         String body = "<xml><FromUserName>visitor</FromUserName><MsgType>event</MsgType>"
                 + "<Event>unsubscribe</Event><CreateTime>100</CreateTime></xml>";
         assertEquals("success", service.handle("fixture-app", body, false));
-        verify(logs).insert(any(io.supportflow.customer.entity.WeChatInboundLog.class));
+        verify(logs).insertIfAbsent(any(io.supportflow.customer.entity.WeChatInboundLog.class));
         assertNull(TenantContext.get());
     }
 

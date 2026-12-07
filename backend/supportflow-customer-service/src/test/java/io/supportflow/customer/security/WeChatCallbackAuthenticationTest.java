@@ -28,8 +28,10 @@ class WeChatCallbackAuthenticationTest {
         verifyNoInteractions(inbound);
         when(inbound.handleJson("fixture-app", body, false)).thenReturn("success");
         String signed = signature("fixture-token", "100", "nonce");
-        assertEquals("success", controller.receive("fixture-app", signed, null, "100", "nonce", body));
+        assertEquals("success", controller.receive("fixture-app", signed, null, "100", "nonce", body).getBody());
         verify(inbound).handleJson("fixture-app", body, false);
+        when(inbound.handleJson("fixture-app", body, false)).thenThrow(new IllegalStateException("test fixture unavailable"));
+        assertEquals(503, controller.receive("fixture-app", signed, null, "100", "nonce", body).getStatusCode().value());
     }
 
     private static String signature(String... parts) {
@@ -51,8 +53,10 @@ class WeChatCallbackAuthenticationTest {
         verifyNoInteractions(inbound);
         String signed = signature("fixture-token", "100", "nonce");
         when(inbound.handle("fixture-app", body, false)).thenReturn("success");
-        assertEquals("success", controller.receive("fixture-app", signed, null, "100", "nonce", body));
+        assertEquals("success", controller.receive("fixture-app", signed, null, "100", "nonce", body).getBody());
         verify(inbound).handle("fixture-app", body, false);
+        when(inbound.handle("fixture-app", body, false)).thenThrow(new IllegalStateException("test fixture unavailable"));
+        assertEquals(503, controller.receive("fixture-app", signed, null, "100", "nonce", body).getStatusCode().value());
     }
 
     @Test

@@ -22,9 +22,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
@@ -59,6 +59,7 @@ public class WeChatInboundService {
     private final SnowflakeIdGenerator idGenerator;
     private final WeChatAccessTokenService tokenService;
     private final WeChatApiClient apiClient;
+    private final TransactionTemplate incoming;
 
     public WeChatInboundService(WeChatConfigService configService,
                                 WeChatInboundLogMapper inboundLogMapper,
@@ -68,7 +69,8 @@ public class WeChatInboundService {
                                 SessionService sessionService,
                                 SnowflakeIdGenerator idGenerator,
                                 WeChatAccessTokenService tokenService,
-                                WeChatApiClient apiClient) {
+                                WeChatApiClient apiClient,
+                                PlatformTransactionManager transactionManager) {
         this.configService = configService;
         this.inboundLogMapper = inboundLogMapper;
         this.bindMapper = bindMapper;
@@ -78,6 +80,7 @@ public class WeChatInboundService {
         this.idGenerator = idGenerator;
         this.tokenService = tokenService;
         this.apiClient = apiClient;
+        this.incoming = new TransactionTemplate(transactionManager);
     }
 
     /** 处理一条明文 XML 消息（公众号；控制器负责验签与解密），返回给微信的响应体 */
@@ -92,17 +95,16 @@ public class WeChatInboundService {
      * 所以这里只把 JSON 折成同一张 Map，交给同一个 {@link #dispatch}。</p>
      */
     public String handleJson(String appId, String json, boolean simulated) {
+        Map<String, String> message = new LinkedHashMap<>();
         try {
-            JsonNode node =
-                    new ObjectMapper().readTree(json);
-            Map<String, String> message = new LinkedHashMap<>();
+            JsonNode node = new ObjectMapper().readTree(json);
             node.fields().forEachRemaining(entry ->
                     message.put(entry.getKey(), entry.getValue().asText()));
-            return dispatch(appId, message, simulated);
         } catch (Exception e) {
-            log.warn("小程序客服消息解析失败 appId={} error={}", appId, e.getMessage());
+            log.warn("小程序客服消息解析失败 appId={} error={}", appId, e.getClass().getSimpleName());
             return "success";
         }
+        return dispatch(appId, message, simulated);
     }
 
     private String dispatch(String appId, Map<String, String> message, boolean simulated) {
@@ -111,7 +113,13 @@ public class WeChatInboundService {
             log.warn("收到未配置的公众号消息，已忽略 appId={}", appId);
             return "success";
         }
-        return TenantContext.bind(config.getTenantCode(), () -> dispatchInTenant(config, message, simulated));
+        return TenantContext.bind(config.getTenantCode(), () -> {
+            String reply = incoming.execute(status -> dispatchInTenant(config, message, simulated));
+            if (reply != null) {
+                push(config, message.get("FromUserName"), reply, simulated);
+            }
+            return "success";
+        });
     }
 
     private String dispatchInTenant(WeChatChannelConfig config, Map<String, String> message, boolean simulated) {
@@ -121,14 +129,16 @@ public class WeChatInboundService {
         String dedupeKey = dedupeKey(message, msgType, event);
         if (!simulated && !markProcessed(config, dedupeKey, openid, msgType, event)) {
             log.info("微信消息重复推送，已跳过 appId={} msgId={}", config.getAppId(), dedupeKey);
-            return "success";
+            return null;
         }
-        switch (msgType) {
-            case "text" -> handleText(config, openid, value(message.get("Content")), simulated);
+        return switch (msgType) {
+            case "text" -> {
+                handleText(config, openid, value(message.get("Content")), simulated);
+                yield null;
+            }
             case "event" -> handleEvent(config, openid, value(event), simulated);
-            default -> push(config, openid, "目前支持文字咨询，图片和语音请稍后再试～", simulated);
-        }
-        return "success";
+            default -> "目前支持文字咨询，图片和语音请稍后再试～";
+        };
     }
 
     private void handleText(WeChatChannelConfig config, String openid, String content, boolean simulated) {
@@ -143,16 +153,16 @@ public class WeChatInboundService {
                 config.getTenantCode(), config.getAppId(), LogSanitizer.maskId(openid), content.length());
     }
 
-    private void handleEvent(WeChatChannelConfig config, String openid, String event, boolean simulated) {
-        switch (event) {
+    private String handleEvent(WeChatChannelConfig config, String openid, String event, boolean simulated) {
+        return switch (event) {
             // subscribe：公众号关注；user_enter_tempsession：小程序客户进入客服会话——两者都该发欢迎语
             case "subscribe", "user_enter_tempsession" -> {
                 WeChatCustomerBind bind = bindOrCreate(config, openid, simulated);
-                push(config, openid, config.getWelcomeText() == null || config.getWelcomeText().isBlank()
-                        ? "您好，欢迎关注！有什么可以帮您？直接在这里发消息就行。"
-                        : config.getWelcomeText(), simulated);
                 log.info("公众号新关注 tenant={} openid={} customerNo={}",
                         config.getTenantCode(), LogSanitizer.maskId(openid), bind.getCustomerNo());
+                yield config.getWelcomeText() == null || config.getWelcomeText().isBlank()
+                        ? "您好，欢迎关注！有什么可以帮您？直接在这里发消息就行。"
+                        : config.getWelcomeText();
             }
             case "unsubscribe" -> {
                 WeChatCustomerBind bind = bindMapper.selectOne(Wrappers.<WeChatCustomerBind>lambdaQuery()
@@ -166,9 +176,10 @@ public class WeChatInboundService {
                     bindMapper.updateById(bind);
                 }
                 log.info("公众号取消关注 appId={} openid={}", config.getAppId(), LogSanitizer.maskId(openid));
+                yield null;
             }
-            default -> log.debug("忽略公众号事件 appId={} event={}", config.getAppId(), event);
-        }
+            default -> null;
+        };
     }
 
     /** openid → 客户档案：没有就建（复用开会话链路，客户编号/访客令牌都由核心服务签发） */
@@ -232,26 +243,18 @@ public class WeChatInboundService {
         return key.getAppKey();
     }
 
-    /** 幂等：写一条去重日志，撞唯一索引说明重复推送 */
-    @Transactional
-    public boolean markProcessed(WeChatChannelConfig config, String dedupeKey, String openid,
-                                 String msgType, String event) {
-        try {
-            inboundLogMapper.insert(WeChatInboundLog.builder()
-                    .id(idGenerator.nextId())
-                    .tenantCode(config.getTenantCode())
-                    .appId(config.getAppId())
-                    .msgId(dedupeKey)
-                    .openid(openid)
-                    .msgType(msgType)
-                    .eventType(event)
-                    .createTime(LocalDateTime.now())
-                    .deleted(false)
-                    .build());
-            return true;
-        } catch (DuplicateKeyException e) {
-            return false;
-        }
+    /** 去重回执与会话业务写入一起提交。 */
+    private boolean markProcessed(WeChatChannelConfig config, String dedupeKey, String openid,
+                                  String msgType, String event) {
+        return inboundLogMapper.insertIfAbsent(WeChatInboundLog.builder()
+                .id(idGenerator.nextId())
+                .tenantCode(config.getTenantCode())
+                .appId(config.getAppId())
+                .msgId(dedupeKey)
+                .openid(openid)
+                .msgType(msgType)
+                .eventType(event)
+                .build()) == 1;
     }
 
     /** 主动推一条客服消息（关注欢迎语、非文本提示等） */
@@ -265,7 +268,7 @@ public class WeChatInboundService {
             apiClient.sendCustomText(tokenService.token(config), openid, content);
         } catch (Exception e) {
             log.warn("微信客服消息推送失败 appId={} openid={} error={}",
-                    config.getAppId(), LogSanitizer.maskId(openid), e.getMessage());
+                    config.getAppId(), LogSanitizer.maskId(openid), e.getClass().getSimpleName());
         }
     }
 

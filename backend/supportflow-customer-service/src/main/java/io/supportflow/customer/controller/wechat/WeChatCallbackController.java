@@ -8,6 +8,8 @@ import io.supportflow.customer.wechat.WeChatInboundService;
 import io.supportflow.customer.wechat.WeChatXml;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -66,7 +68,7 @@ public class WeChatCallbackController {
      * 真正的回复走客服消息接口异步推。</p>
      */
     @PostMapping("/callback")
-    public String receive(@PathVariable String appId,
+    public ResponseEntity<String> receive(@PathVariable String appId,
                           @RequestParam(required = false) String signature,
                           @RequestParam(required = false) String msg_signature,
                           @RequestParam(required = false) String timestamp,
@@ -75,15 +77,20 @@ public class WeChatCallbackController {
         WeChatChannelConfig config = configService.byAppId(appId);
         if (config == null) {
             log.warn("公众号回调：AppID 未配置 appId={}", appId);
-            return "success";
+            return ResponseEntity.ok("success");
+        }
+        String plain;
+        try {
+            plain = plainBody(config, body, msg_signature, signature, timestamp, nonce);
+        } catch (Exception e) {
+            log.warn("公众号通知校验失败 appId={} error={}", appId, e.getClass().getSimpleName());
+            return ResponseEntity.ok("success");
         }
         try {
-            String plain = plainBody(config, body, msg_signature, signature, timestamp, nonce);
-            return inboundService.handle(appId, plain, false);
-        } catch (Exception e) {
-            // 回调里出任何异常都返回 success：避免微信重试风暴，具体原因看日志
-            log.warn("公众号消息处理失败 appId={} error={}", appId, e.getMessage());
-            return "success";
+            return ResponseEntity.ok(inboundService.handle(appId, plain, false));
+        } catch (RuntimeException e) {
+            log.warn("公众号消息写入失败 appId={} error={}", appId, e.getClass().getSimpleName());
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body("retry");
         }
     }
 
@@ -91,7 +98,7 @@ public class WeChatCallbackController {
     private String plainBody(WeChatChannelConfig config, String body, String msgSignature,
                              String signature, String timestamp, String nonce) {
         if (body == null || body.isBlank()) {
-            return "";
+            throw new BizException(40001, "微信消息不能为空");
         }
         if (!body.contains("<Encrypt>")) {
             if (!WeChatCrypt.checkSignature(config.getToken(), signature, timestamp, nonce)) {

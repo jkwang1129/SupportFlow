@@ -47,13 +47,14 @@ public class MiniAppCallbackService {
     public String receive(String appId, String body, String signature, String msgSignature,
                           String timestamp, String nonce) {
         WeChatChannelConfig config = requireMiniApp(appId);
+        String plain;
         try {
-            String plain = plainBody(config, body, signature, msgSignature, timestamp, nonce);
-            return inboundService.handleJson(appId, plain, false);
+            plain = plainBody(config, body, signature, msgSignature, timestamp, nonce);
         } catch (Exception e) {
-            log.warn("小程序客服消息处理失败 appId={} error={}", appId, e.getMessage());
+            log.warn("小程序客服通知校验失败 appId={} error={}", appId, e.getClass().getSimpleName());
             return "success";
         }
+        return inboundService.handleJson(appId, plain, false);
     }
 
     private WeChatChannelConfig requireMiniApp(String appId) {
@@ -72,7 +73,7 @@ public class MiniAppCallbackService {
     private String plainBody(WeChatChannelConfig config, String body, String signature, String msgSignature,
                              String timestamp, String nonce) {
         if (body == null || body.isBlank()) {
-            return "{}";
+            throw new BizException(40001, "微信消息不能为空");
         }
         JsonNode node;
         try {
