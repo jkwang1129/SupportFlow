@@ -100,6 +100,17 @@ class BillingPaymentBoundaryTest {
         verify(orders).updateById(order);
     }
 
+    @Test
+    void reservedAlipayOrderCanOnlyBeSettledByItsProvider() {
+        BillingOrder order = existingOrder(new BigDecimal("49.00"), 1);
+        order.setPayMethod(1);
+        when(settings.simulatedPaymentsEnabled()).thenReturn(true);
+
+        assertEquals(40901, assertThrows(BizException.class, () -> confirm(1, false)).getCode());
+        assertEquals(40901, assertThrows(BizException.class, () -> confirm(3, true)).getCode());
+        verifyNoSettlement();
+    }
+
     private void confirm(int method, boolean platform) {
         billing.payOrder("TENANT_A", "ORDER_1", 7L, 2, method, null, "Operator", platform);
     }

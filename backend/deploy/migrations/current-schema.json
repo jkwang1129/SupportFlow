@@ -3001,6 +3001,126 @@
       "format": 1,
       "functions": {},
       "tables": {
+        "alipay_sandbox_order": {
+          "columns": {
+            "activation_payload": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "jsonb"
+            },
+            "app_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(32)"
+            },
+            "billing_order_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
+            "created_at": {
+              "default": "CURRENT_TIMESTAMP",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "timestamp with time zone"
+            },
+            "delivery_attempts": {
+              "default": "0",
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "bigint"
+            },
+            "delivery_outcome": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(16)"
+            },
+            "merchant_order_no": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(64)"
+            },
+            "next_delivery_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "timestamp with time zone"
+            },
+            "paid_at": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "timestamp with time zone"
+            },
+            "provider_trade_no": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "character varying(64)"
+            },
+            "qr_code": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": false,
+              "type": "text"
+            },
+            "seller_id": {
+              "default": null,
+              "generated": "",
+              "identity": "",
+              "not_null": true,
+              "type": "character varying(32)"
+            }
+          },
+          "constraints": {
+            "alipay_sandbox_order_billing_order_id_fkey": "FOREIGN KEY (billing_order_id) REFERENCES billing_order(id)",
+            "alipay_sandbox_order_check": "CHECK ((((provider_trade_no IS NULL) AND (paid_at IS NULL) AND (activation_payload IS NULL) AND (next_delivery_at IS NULL) AND (delivery_outcome IS NULL) AND (delivery_attempts = 0)) OR ((provider_trade_no IS NOT NULL) AND (paid_at IS NOT NULL) AND (activation_payload IS NOT NULL) AND (jsonb_typeof(activation_payload) = 'object'::text) AND (((next_delivery_at IS NOT NULL) AND (delivery_outcome IS NULL)) OR ((next_delivery_at IS NULL) AND (delivery_outcome IS NOT NULL))))))",
+            "alipay_sandbox_order_delivery_attempts_check": "CHECK ((delivery_attempts >= 0))",
+            "alipay_sandbox_order_delivery_outcome_check": "CHECK (((delivery_outcome)::text = ANY ((ARRAY['APPLIED'::character varying, 'SUPERSEDED'::character varying])::text[])))",
+            "alipay_sandbox_order_merchant_order_no_key": "UNIQUE (merchant_order_no)",
+            "alipay_sandbox_order_pkey": "PRIMARY KEY (billing_order_id)",
+            "alipay_sandbox_order_provider_trade_no_key": "UNIQUE (provider_trade_no)"
+          },
+          "indexes": {
+            "alipay_sandbox_delivery_due_idx": {
+              "definition": "CREATE INDEX alipay_sandbox_delivery_due_idx ON public.alipay_sandbox_order USING btree (next_delivery_at, billing_order_id) WHERE (next_delivery_at IS NOT NULL)",
+              "valid": true
+            },
+            "alipay_sandbox_order_merchant_order_no_key": {
+              "definition": "CREATE UNIQUE INDEX alipay_sandbox_order_merchant_order_no_key ON public.alipay_sandbox_order USING btree (merchant_order_no)",
+              "valid": true
+            },
+            "alipay_sandbox_order_pkey": {
+              "definition": "CREATE UNIQUE INDEX alipay_sandbox_order_pkey ON public.alipay_sandbox_order USING btree (billing_order_id)",
+              "valid": true
+            },
+            "alipay_sandbox_order_provider_trade_no_key": {
+              "definition": "CREATE UNIQUE INDEX alipay_sandbox_order_provider_trade_no_key ON public.alipay_sandbox_order USING btree (provider_trade_no)",
+              "valid": true
+            }
+          },
+          "rls": {
+            "enabled": false,
+            "forced": false,
+            "policies": {}
+          }
+        },
         "billing_order": {
           "columns": {
             "amount": {
@@ -3853,7 +3973,7 @@
               "valid": true
             },
             "uk_payment_record_biz": {
-              "definition": "CREATE UNIQUE INDEX uk_payment_record_biz ON public.payment_record USING btree (biz_type, biz_no) WHERE (biz_no IS NOT NULL)",
+              "definition": "CREATE UNIQUE INDEX uk_payment_record_biz ON public.payment_record USING btree (tenant_code, biz_type, biz_no) WHERE (biz_no IS NOT NULL)",
               "valid": true
             }
           },
@@ -16010,6 +16130,10 @@
       {
         "checksum": "4ed6b9c6bf980f860aa30ce0c957ea18a5e1a2a0c76630de43a447234aa49573",
         "version": "002"
+      },
+      {
+        "checksum": "3396bd200b5215f466fbb217d6a3be8982a6eb5eadffef23e7986c09652546dd",
+        "version": "003"
       }
     ],
     "customer_db": [

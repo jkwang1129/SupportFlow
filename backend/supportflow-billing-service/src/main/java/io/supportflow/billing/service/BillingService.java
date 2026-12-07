@@ -179,6 +179,9 @@ public class BillingService {
         if (!Integer.valueOf(1).equals(order.getStatus())) {
             throw new BizException(40901, "仅待支付订单可以确认收款");
         }
+        if (Integer.valueOf(PAY_METHOD_ALIPAY).equals(order.getPayMethod())) {
+            throw new BizException(40901, "该订单已选择支付宝，须由支付渠道确认");
+        }
         if (!Long.valueOf(planId).equals(order.getPlanId()) || !Integer.valueOf(cycle).equals(order.getCycle())) {
             throw new BizException(40901, "套餐或周期与已创建订单不一致");
         }

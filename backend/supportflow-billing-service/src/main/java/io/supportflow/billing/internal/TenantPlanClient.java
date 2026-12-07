@@ -14,10 +14,13 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.MediaType;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
+import java.net.http.HttpClient;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.List;
@@ -38,6 +41,7 @@ public class TenantPlanClient {
     private static final Logger log = LoggerFactory.getLogger(TenantPlanClient.class);
 
     private final RestClient restClient;
+    private final RestClient paidPlanClient;
 
     public TenantPlanClient(String baseUrl) {
         this(baseUrl, "");
@@ -63,6 +67,10 @@ public class TenantPlanClient {
             }));
         }
         this.restClient = builder.build();
+        var deliveryFactory = new JdkClientHttpRequestFactory(HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(2)).build());
+        deliveryFactory.setReadTimeout(Duration.ofSeconds(5));
+        this.paidPlanClient = builder.requestFactory(deliveryFactory).build();
     }
 
     /**
@@ -143,7 +151,7 @@ public class TenantPlanClient {
 
     public Optional<PaidPlanReceipt> applyPaidPlan(String tenantCode, PaidPlanActivation activation) {
         try {
-            ApiResponse<PaidPlanReceipt> response = restClient.post()
+            ApiResponse<PaidPlanReceipt> response = paidPlanClient.post()
                     .uri("/api/tenant/internal/tenants/{tenantCode}/paid-plan", tenantCode)
                     .header(TenantContext.HEADER_TENANT_CODE, tenantCode)
                     .contentType(MediaType.APPLICATION_JSON)
