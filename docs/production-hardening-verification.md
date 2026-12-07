@@ -5,6 +5,8 @@
 | 门禁 | 命令 | 实测与原始报告 |
 | --- | --- | --- |
 | Java 双副本登录状态 | `python scripts/verify/test-production-compose-smoke.py --coordination` | 两副本跨节点签发、消费和冷却，二次验证码并发时仅一次成功。见 `acceptance-otp-coordination.json`。 |
+| 付费订单确认边界 | `mvn -B -f backend/pom.xml -pl supportflow-billing-service -am test`、`npm run build` | 五项专项覆盖企业用户三种付费方式、平台对公核款、免费开通、订单套餐与周期校验及显式模拟配置。前端生产构建通过。见 `acceptance-payment-boundary-java.log` 与 `acceptance-payment-boundary-frontend.log`。 |
+| 套餐生效回执 | `python scripts/verify/test-paid-plan-receipt.py`、`python scripts/verify/test-schema-drift.py` | 三项 PG17 专项通过。六条并发请求及再次投递共享一条回执。较早订单交付不修改较晚订单的配额，事务回滚同时撤销套餐、配额和回执。租户运行角色仅能读取和插入回执。签名入口测试和计费模块回归通过。六库共 122 张表，拒绝 16 类 SQL 漂移与 3 类元数据漂移。见 `acceptance-paid-plan-pg.log`、`acceptance-paid-plan-schema.log` 和 `acceptance-paid-plan-java.log`。 |
 | 前版回滚 SQL 与当前 Schema | `python scripts/verify/test-migration-rollback-compat.py`、`python scripts/verify/test-schema-drift.py` | 验证 `ai_db_020`、`customer_db_023`、`ops_db_004`、`user_db_003` 的升级和前版 SQL。使用两个租户的同一坐席 ID 验证租约 RLS，并检查客服运行角色的分派通知权限。六库共 121 张表，拒绝 16 类 SQL 漂移与 3 类元数据漂移。 |
 | PostgreSQL WAL 归档与 RustFS 共同恢复点 | `python scripts/verify/test-postgres-pitr.py --scale 1` | 提升到时间线 2，恢复预定 LSN。已确认的恢复点前两条记录均保留，恢复点后记录排除。六库、4 条活跃对象引用、205 个对象及 HNSW 检索校验通过，存储层耗时 16.328 秒。见 `acceptance-postgres-pitr-scale.json`。 |
 | Runtime Java/Python 工单与结果交付 | `python scripts/verify/test-agent-runtime.py --with-java-delivery` | 493 项 PG 用例通过。5 条真实进程审批、3 条旧版工单 API、10 条旧版副作用工具、10 条跨服务轨迹，以及回复丢确认后核销通过。见 `acceptance-ticket-gate-rerun.log`。 |
