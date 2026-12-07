@@ -129,12 +129,20 @@ def _circuit_breaker_enabled() -> bool:
         return True
 
 
-def _resolve_circuit_breaker(chosen: dict, base_url: str, explicit: CircuitBreaker | None) -> CircuitBreaker | None:
+def _resolve_circuit_breaker(
+    chosen: dict,
+    base_url: str,
+    explicit: CircuitBreaker | None,
+    *,
+    endpoint: str = 'chat/completions',
+) -> CircuitBreaker | None:
     if explicit is not None:
         return explicit
     if _circuit_breaker_enabled():
         provider = chosen.get('provider')
         key = provider if isinstance(provider, str) and provider.strip() else (urlsplit(base_url).hostname or 'default')
+        if endpoint == 'embeddings':
+            key = f'{key}:embedding'
         return default_circuit_breaker_registry.get(key)
     return None
 
@@ -151,7 +159,7 @@ async def _send_model_json(chosen, payload, timeout, *, endpoint, transport=None
     except (ValueError, TypeError, UnicodeError, RecursionError):
         raise ModelCallFailure('MODEL_REQUEST_INVALID', attempted=False) from None
 
-    active_breaker = _resolve_circuit_breaker(chosen, base, circuit_breaker)
+    active_breaker = _resolve_circuit_breaker(chosen, base, circuit_breaker, endpoint=endpoint)
     if active_breaker is not None:
         active_breaker.before_call()
 

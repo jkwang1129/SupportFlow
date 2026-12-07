@@ -368,18 +368,20 @@ class ModelGateway:
         tenant_code: str | None = None,
         allow_retry: bool = False,
         circuit_breaker: CircuitBreaker | None = None,
+        breaker_scope: str | None = None,
         sender_kwargs: Mapping[str, Any] | None = None,
         on_attempt: Callable[[dict[str, Any] | None, float], None] | None = None,
     ) -> dict[str, Any]:
         if type(timeout) not in (int, float) or not .05 <= timeout <= 300:
             raise ModelCallFailure("MODEL_CONFIGURATION_INVALID", attempted=False)
         provider_key = self._provider_key(chosen)
+        breaker_key = f"{provider_key}:{breaker_scope}" if breaker_scope else provider_key
         max_attempts, backoff_base = self._retry_policy(allow_retry)
         est_tokens = self._estimate_payload_tokens(payload)
         extra = dict(sender_kwargs or {})
 
         for attempt in range(max_attempts):
-            breaker = self._resolve_breaker(provider_key, explicit=circuit_breaker)
+            breaker = self._resolve_breaker(breaker_key, explicit=circuit_breaker)
             started = time.perf_counter()
             permit: GovernancePermit = self.governance.acquire(
                 tenant_code, estimated_tokens=est_tokens, lease_seconds=int(timeout) + 30,
@@ -501,6 +503,7 @@ class ModelGateway:
             tenant_code=tenant_code or None,
             allow_retry=allow_retry,
             circuit_breaker=circuit_breaker,
+            breaker_scope="embedding",
             sender_kwargs={
                 "client": client,
                 "transport": transport if transport is not None else self._transport,

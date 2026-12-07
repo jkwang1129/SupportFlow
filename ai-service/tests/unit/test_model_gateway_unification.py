@@ -321,3 +321,82 @@ def test_model_governance_enforces_concurrency_rpm_tpm_and_settles():
     clock.advance(61.0)
     p3 = gov.acquire("TENANT_A", estimated_tokens=90)
     p3.settle(90)
+
+
+def test_embedding_success_does_not_reset_chat_circuit_breaker(monkeypatch):
+    gw = llm_gateway.ModelGateway(
+        circuit_breakers=CircuitBreakerRegistry(failure_threshold=5),
+    )
+    monkeypatch.setattr(
+        llm_gateway,
+        "get_settings",
+        lambda: SimpleNamespace(
+            ai_circuit_breaker_enabled=True,
+            ai_retry_max_attempts=1,
+            ai_retry_backoff_base_seconds=0.0,
+            ai_tenant_rpm_limit=0,
+            ai_tenant_tpm_limit=0,
+            ai_tenant_max_concurrency=0,
+        ),
+    )
+
+    chat_calls = 0
+    embed_calls = 0
+    emb_vec = [0.01] * embedding.EMBEDDING_DIM
+
+    def chat_fail(_request: httpx.Request) -> httpx.Response:
+        nonlocal chat_calls
+        chat_calls += 1
+        return response(b"{}", status=503)
+
+    def embed_ok(_request: httpx.Request) -> httpx.Response:
+        nonlocal embed_calls
+        embed_calls += 1
+        return response({"data": [{"index": 0, "embedding": emb_vec}]})
+
+    chat_chosen = {
+        "provider": "qwen",
+        "base_url": "http://qwen.test/v1",
+        "api_key": "sk-qwen-key",
+        "model": "qwen-plus",
+    }
+    emb_chosen = {
+        "provider": "qwen",
+        "base_url": "http://qwen.test/v1",
+        "api_key": "sk-qwen-key",
+        "model": "text-embedding-v3",
+    }
+    emb_payload = {"model": "text-embedding-v3", "input": ["hello"], "dimensions": embedding.EMBEDDING_DIM}
+    chat_payload = {**PAYLOAD, "model": "qwen-plus"}
+    chat_transport_mock = httpx.MockTransport(chat_fail)
+    emb_transport_mock = httpx.MockTransport(embed_ok)
+
+    for _ in range(5):
+        emb_out = asyncio.run(
+            gw.call_embedding(emb_chosen, emb_payload, 2.0, tenant_code="TENANT_A", allow_retry=False, transport=emb_transport_mock)
+        )
+        assert len(emb_out["data"]) == 1
+        with pytest.raises(ModelCallFailure, match="MODEL_UNAVAILABLE"):
+            asyncio.run(
+                gw.call_chat(chat_chosen, chat_payload, 2.0, tenant_code="TENANT_A", allow_retry=False, transport=chat_transport_mock)
+            )
+
+    assert embed_calls == 5
+    assert chat_calls == 5
+
+    # 6th call: embedding still succeeds and chat fails fast with MODEL_CIRCUIT_OPEN without touching transport
+    emb_out6 = asyncio.run(
+        gw.call_embedding(emb_chosen, emb_payload, 2.0, tenant_code="TENANT_A", allow_retry=False, transport=emb_transport_mock)
+    )
+    assert len(emb_out6["data"]) == 1
+    with pytest.raises(ModelCallFailure, match="MODEL_CIRCUIT_OPEN") as exc_info:
+        asyncio.run(
+            gw.call_chat(chat_chosen, chat_payload, 2.0, tenant_code="TENANT_A", allow_retry=False, transport=chat_transport_mock)
+        )
+    assert exc_info.value.attempted is False
+    assert embed_calls == 6
+    assert chat_calls == 5
+
+    breakers = gw.metrics_snapshot()["circuit_breakers"]
+    assert breakers["qwen"]["state"] == CircuitState.OPEN.value
+    assert breakers["qwen:embedding"]["state"] == CircuitState.CLOSED.value
