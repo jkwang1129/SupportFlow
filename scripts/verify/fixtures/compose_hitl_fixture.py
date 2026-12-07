@@ -189,6 +189,7 @@ def verify_hitl(docker, client, dsn, owner, foreign, tenant, channel, observed_t
     docker('stop', 'ai-approval-worker', profile='approval')
     docker(*worker_up, 'ai-worker', profile='runtime')
     return {'run_id': run_id, 'source_event_id': event_id, 'proposal_from_real_profile': True,
+            'decision_run_ids': {decision: facts[1] for decision, facts in checks.items()},
             'run_state': finished['state'], 'approval_status': finished['status'],
             'separate_worker_new_fence': True, 'ticket_count': len(tickets), 'receipt_count': len(receipts),
             'live_websocket_notice': True, 'reconnect_notice_count': 1, 'duplicate_approval_idempotent': True,

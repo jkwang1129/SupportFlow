@@ -42,7 +42,7 @@ def checkpoints(db, tenant, run_id):
         """, (tenant, run_id)).fetchall()
 
 
-def verify_worker_recovery(docker, model_port, client, dsn, owner, tenant, channel, observed_tokens):
+def verify_worker_recovery(docker, model_port, client, dsn, owner, tenant, channel, observed_tokens, *, verify_trace=False):
     up = ('up', '-d', '--no-deps', '--no-build', '--wait', '--wait-timeout', '40')
     docker(*up, '--scale', 'ai-worker=2', 'ai-worker', profile='runtime')
     ids = docker('ps', '--quiet', 'ai-worker', profile='runtime', capture_output=True).stdout.split()
@@ -84,6 +84,10 @@ def verify_worker_recovery(docker, model_port, client, dsn, owner, tenant, chann
             await_state(lambda: calls()['report'] == 1, 12, 'The first Worker did not reach the provider gate')
             initial = run_state()
             assert initial['state'] == 'RUNNING' and initial['attempt'] == 1 and initial['active']
+            if verify_trace:
+                from fixtures.compose_run_trace_fixture import completed_step_before_crash
+                await_state(lambda: completed_step_before_crash(model, initial['run_id']), 4,
+                            'The Collector had no complete first-attempt parent chain before hard stop')
         finally:
             container('unpause', survivor)
 

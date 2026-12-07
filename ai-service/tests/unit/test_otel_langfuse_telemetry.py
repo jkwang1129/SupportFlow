@@ -112,6 +112,28 @@ def test_sdk_preserves_unsampled_remote_trace_in_propagation(native_spans) -> No
     assert not native_spans.get_finished_spans()
 
 
+def test_emitted_parent_and_late_link_are_present_in_native_export(native_spans) -> None:
+    recorder = SpanRecorder()
+    with start_span("agent.run", recorder=recorder) as attempt:
+        pass
+    exported, = native_spans.get_finished_spans()
+    assert f"{exported.context.span_id:016x}" == attempt.span_id
+    target = SpanLink.from_traceparent(
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        attributes={"link.type": "approval"},
+    )
+    with telemetry.bind_span_parent(attempt):
+        with start_span("agent.step", recorder=recorder) as child:
+            child.links.append(target)
+    _, published = native_spans.get_finished_spans()
+    assert published.parent.span_id == exported.context.span_id
+    assert child.parent_span_id == attempt.span_id
+    link, = published.links
+    assert f"{link.context.trace_id:032x}" == target.trace_id
+    assert f"{link.context.span_id:016x}" == target.span_id
+    assert link.attributes["link.type"] == "approval"
+
+
 def test_pii_and_secret_redaction_preserves_numeric_token_counts() -> None:
     raw_attrs = {
         "api_key": "sk-live-secret99999999",

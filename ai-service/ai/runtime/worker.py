@@ -1,12 +1,13 @@
 """Single-slot durable worker. Business handlers are explicitly registered trusted code."""
 from collections.abc import Callable, Mapping
 from threading import Event, Lock, Thread
+from time import monotonic
 from types import MappingProxyType
 from uuid import UUID
 
 import psycopg
 
-from ..core.telemetry import SpanLink, start_span
+from ..core.telemetry import SpanLink, bind_span_parent, start_span
 from ..core.trace import bind_trace_id
 from .store import RuntimeStore
 from .types import (ActionDenied, Lease, LostLease, BudgetExceeded, ModelCapacityBusy, ModelTokenQuotaExceeded,
@@ -237,55 +238,7 @@ class RuntimeWorker:
             heartbeat = Thread(target=renew, name='agent-lease-heartbeat', daemon=True)
             heartbeat.start()
             context = ExecutionContext(self.store, run, lost, self.lease_seconds)
-            handler = self.handlers.get(run['runtime_version'])
-            try:
-                if handler is None:
-                    raise PermanentFailure('UNSUPPORTED_RUNTIME_VERSION')
-                context.check_active()
-                with bind_trace_id(identifier(run['trace_id'])):
-                    parent_tp = run.get('traceparent')
-                    links = [SpanLink.from_traceparent(parent_tp, attributes={'link.type': 'outbox_enqueue'})] if parent_tp else None
-                    with start_span(
-                        'agent.run',
-                        kind='CONSUMER',
-                        parent_traceparent=parent_tp,
-                        links=links,
-                        attributes={
-                            'agent.run_id': str(run['run_id']),
-                            'agent.tenant_code': tenant,
-                            'agent.runtime_version': run['runtime_version'],
-                            'agent.attempt': run['attempt'],
-                        },
-                    ):
-                        result = reference(handler(context))
-                context.check_active()
-                return self.store.finish(lease, result)
-            except (LostLease, BudgetExceeded, ApprovalPending):
-                # A budget failure has already committed its terminal state;
-                # lost leases belong to another worker/cancellation/deadline.
-                return self.store.get(tenant, run['run_id'])
-            except ModelCapacityBusy:
-                return self._transition(context, 'defer_model_capacity', 'MODEL_CAPACITY_BUSY')
-            except ModelTokenQuotaExceeded:
-                return self._transition(context, 'fail', 'MODEL_TOKEN_QUOTA_EXCEEDED')
-            except ModelCostRejected as failure:
-                return self._transition(context, 'fail', failure.code)
-            except (psycopg.OperationalError, psycopg.InterfaceError):
-                # No DB/provider detail enters persistence. retry() retains all
-                # counters, reuses committed steps, and holds uncertain WRITE.
-                # If the DB is still unavailable, propagate rather than invent
-                # a successful transition; lease takeover remains authoritative.
-                return self._transition(context, 'retry', 'RUNTIME_PERSISTENCE_UNAVAILABLE', delay_seconds=0)
-            except TransientFailure as failure:
-                return self._transition(context, 'retry', failure.code, delay_seconds=failure.delay_seconds)
-            except PermanentFailure as failure:
-                return self._transition(context, 'fail', failure.code)
-            except ActionDenied:
-                return self._transition(context, 'fail', 'ACTION_DENIED')
-            except Exception:
-                # Unexpected programming/validation errors are permanent, not an
-                # unbounded automatic retry. Never persist exception text.
-                return self._transition(context, 'fail', 'EXECUTION_ERROR')
+            return self._observe_attempt(context)
         finally:
             stopped.set()
             if heartbeat is not None:
@@ -293,6 +246,67 @@ class RuntimeWorker:
                 # do not leak a fresh daemon thread on each connection failure.
                 heartbeat.join()
             self._slot.release()
+
+    def _observe_attempt(self, context):
+        run, lease = context.run, context.lease
+        parent = run.get('traceparent')
+        links = [SpanLink.from_traceparent(parent, attributes={'link.type': 'outbox_enqueue'})] if parent else None
+        attributes = {
+            'agent.run_id': str(lease.run_id),
+            'agent.tenant_code': lease.tenant,
+            'agent.runtime_version': run['runtime_version'],
+            'agent.attempt': run['attempt'],
+            'agent.fence': lease.fence,
+        }
+        started = monotonic()
+        with bind_trace_id(identifier(run['trace_id'])):
+            # Queue the attempt parent before any steps can be exported. A killed
+            # worker cannot close a live parent after its steps reach the collector.
+            with start_span('agent.run', kind='CONSUMER', parent_traceparent=parent, links=links,
+                            attributes=attributes) as attempt:
+                pass
+            with bind_span_parent(attempt):
+                result = self._execute_attempt(context)
+                if result is not None:
+                    with start_span('agent.run.result', attributes={
+                        **attributes, 'agent.state': result['state'],
+                        'agent.execution_ms': round((monotonic() - started) * 1000, 3),
+                    }) as outcome:
+                        if result['state'] == 'FAILED':
+                            outcome.set_status('ERROR')
+                return result
+
+    def _execute_attempt(self, context):
+        run, lease = context.run, context.lease
+        try:
+            handler = self.handlers.get(run['runtime_version'])
+            if handler is None:
+                raise PermanentFailure('UNSUPPORTED_RUNTIME_VERSION')
+            context.check_active()
+            result = reference(handler(context))
+            context.check_active()
+            return self.store.finish(lease, result)
+        except (LostLease, BudgetExceeded, ApprovalPending):
+            # Budget failure is already terminal. A lost lease belongs to its
+            # new owner, a cancellation, or a deadline.
+            return self.store.get(lease.tenant, lease.run_id)
+        except ModelCapacityBusy:
+            return self._transition(context, 'defer_model_capacity', 'MODEL_CAPACITY_BUSY')
+        except ModelTokenQuotaExceeded:
+            return self._transition(context, 'fail', 'MODEL_TOKEN_QUOTA_EXCEEDED')
+        except ModelCostRejected as failure:
+            return self._transition(context, 'fail', failure.code)
+        except (psycopg.OperationalError, psycopg.InterfaceError):
+            # retry() preserves counters, checkpoints and uncertain writes.
+            return self._transition(context, 'retry', 'RUNTIME_PERSISTENCE_UNAVAILABLE', delay_seconds=0)
+        except TransientFailure as failure:
+            return self._transition(context, 'retry', failure.code, delay_seconds=failure.delay_seconds)
+        except PermanentFailure as failure:
+            return self._transition(context, 'fail', failure.code)
+        except ActionDenied:
+            return self._transition(context, 'fail', 'ACTION_DENIED')
+        except Exception:
+            return self._transition(context, 'fail', 'EXECUTION_ERROR')
 
     def _transition(self, context, operation, code, **kwargs):
         try:

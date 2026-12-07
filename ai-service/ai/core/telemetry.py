@@ -784,6 +784,24 @@ def _build_otel_links(links: Sequence[SpanLink]) -> list[OTelLink]:
 
 
 @contextmanager
+def bind_span_parent(span: RecordedSpan):
+    """Keep parenting to an emitted span while a longer operation runs."""
+    identity = OTelSpanContext(
+        trace_id=int(span.trace_id, 16),
+        span_id=int(span.span_id, 16),
+        is_remote=False,
+        trace_flags=OTelTraceFlags(0x01 if span.sampled else 0x00),
+    )
+    token = _current_span.set(span)
+    try:
+        with otel_trace.use_span(NonRecordingSpan(identity), end_on_exit=False,
+                                 record_exception=False, set_status_on_exception=False):
+            yield
+    finally:
+        _current_span.reset(token)
+
+
+@contextmanager
 def start_span(
     name: str,
     *,
@@ -815,6 +833,7 @@ def start_span(
         sampled = True
 
     normalized_links = _normalize_links(links)
+    initial_link_count = len(normalized_links)
     redacted_attrs = redact_attributes(attributes)
     req_id = get_trace_id()
     if req_id and "request.id" not in redacted_attrs:
@@ -876,6 +895,8 @@ def start_span(
             finally:
                 _current_span.reset(token)
                 if otel_span.is_recording():
+                    for link in _build_otel_links(recorded.links[initial_link_count:]):
+                        otel_span.add_link(link.context, attributes=link.attributes)
                     for k, v in recorded.attributes.items():
                         if isinstance(v, (str, bool, int, float)):
                             otel_span.set_attribute(k, v)

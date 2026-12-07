@@ -34,7 +34,9 @@ def followup_plan(messages):
     wants_recovery = 'recoveryacceptance' in source['text']
     provider_probe = 'provideracceptance' in source['text']
     cost_probe = 'costacceptance' in source['text']
-    if not (wants_approval or wants_recovery or provider_probe or cost_probe or 'followupacceptance' in source['text']):
+    cancel_probe = 'cancelacceptance' in source['text']
+    if not (wants_approval or wants_recovery or provider_probe or cost_probe or cancel_probe
+            or 'followupacceptance' in source['text']):
         return None
     observations = {}
     for message in messages[3::2]:
@@ -57,7 +59,7 @@ def followup_plan(messages):
     if wants_recovery:
         return {'action': 'report', 'summary': f"恢复后已核对会员等级 {profile['level']}。",
                 'evidence': [profile_result['slot']]}
-    if provider_probe or cost_probe:
+    if provider_probe or cost_probe or cancel_probe:
         return {'action': 'report', 'summary': f"已核对会员等级 {profile['level']}。",
                 'evidence': [profile_result['slot']]}
     if 'get_session_history' not in observations:
@@ -100,6 +102,8 @@ def synthetic_model() -> None:
     cost_dispatches = []
     cost_lock = Lock()
     release_cost_response = Event()
+    cancellation_request_in_flight = Event()
+    release_cancellation_response = Event()
     ingestion_auth = os.getenv('SUPPORTFLOW_SMOKE_INGESTION_AUTH')
     exported_batches = []
     otlp_observations = []
@@ -130,6 +134,9 @@ def synthetic_model() -> None:
             if self.path == '/test-cost-provider':
                 with cost_lock:
                     self.respond(cost_dispatches)
+                return
+            if self.path == '/test-cancel-provider':
+                self.respond({'request_in_flight': cancellation_request_in_flight.is_set()})
                 return
             if self.path == '/test-provider-failure':
                 with provider_lock:
@@ -176,6 +183,9 @@ def synthetic_model() -> None:
                 self.respond({})
             elif self.path == '/test-cost-provider':
                 release_cost_response.set()
+                self.respond({})
+            elif self.path == '/test-cancel-provider':
+                release_cancellation_response.set()
                 self.respond({})
             elif self.path == '/test-alert-webhook':
                 with alerts_lock:
@@ -248,6 +258,11 @@ def synthetic_model() -> None:
                     answer = 'Synthetic knowledge answer [1]'
                 try:
                     input_tokens, output_tokens = (17, 7) if fallback else (12, 6)
+                    if plan is not None and 'cancelacceptance' in messages[1]['content']:
+                        cancellation_request_in_flight.set()
+                        if not release_cancellation_response.wait(timeout=9):
+                            self.send_error(504)
+                            return
                     if plan is not None and 'costacceptance' in messages[1]['content']:
                         source = messages[1]['content']
                         case = next(label for label in ('warmup', 'accepted', 'rejected') if label in source)
@@ -309,7 +324,20 @@ def synthetic_model() -> None:
                     for scope in resource.scope_spans:
                         otlp_observations.extend(
                             {'trace_id': span.trace_id.hex(), 'span_id': span.span_id.hex(),
-                             'parent_id': span.parent_span_id.hex() or None, 'name': span.name, 'service': service}
+                             'parent_id': span.parent_span_id.hex() or None, 'name': span.name, 'service': service,
+                             'attributes': {
+                                 attr.key: (attr.value.int_value if attr.value.HasField('int_value')
+                                            else attr.value.string_value)
+                                 for attr in span.attributes if attr.key in (
+                                     'agent.run_id', 'agent.attempt', 'agent.fence', 'agent.state',
+                                     'hitl.phase', 'hitl.decision', 'http.route')
+                             },
+                             'links': [
+                                 {'trace_id': link.trace_id.hex(), 'span_id': link.span_id.hex(),
+                                  'type': next((attr.value.string_value for attr in link.attributes
+                                                if attr.key == 'link.type'), '')}
+                                 for link in span.links
+                             ]}
                             for span in scope.spans
                         )
             # ExportTraceServiceResponse has no required fields on success.
@@ -658,7 +686,8 @@ def run(project: str, directory: Path, image_project: str | None,
             if worker_recovery:
                 from fixtures.compose_worker_recovery_fixture import verify_worker_recovery
                 recovery_evidence = verify_worker_recovery(docker, port('synthetic-model', 9088), client, dsn,
-                                                           tenant, tenant_code, tenant_channel, visitor_tokens)
+                                                           tenant, tenant_code, tenant_channel, visitor_tokens,
+                                                           verify_trace=cost_governance)
             if side_effect_recovery:
                 from fixtures.compose_side_effect_fixture import verify_side_effect_recovery
                 side_effect_evidence = verify_side_effect_recovery(docker, port('runtime-fault-proxy', 9097),
@@ -673,6 +702,11 @@ def run(project: str, directory: Path, image_project: str | None,
                 cost_evidence = verify_cost_governance(docker, port('synthetic-model', 9088), client, environment,
                                                        dsn, tenant, tenant_code, tenant_channel,
                                                        visitor_tokens)
+                from fixtures.compose_run_trace_fixture import verify_run_branches
+                branch_evidence = verify_run_branches(
+                    port('synthetic-model', 9088), client, dsn, tenant, tenant_code, tenant_channel, visitor_tokens,
+                    hitl_evidence if hitl else None, recovery_evidence if worker_recovery else None,
+                )
             if security_isolation:
                 from fixtures.compose_security_isolation_fixture import verify_security_isolation
                 security_evidence = verify_security_isolation(
@@ -806,6 +840,7 @@ def run(project: str, directory: Path, image_project: str | None,
             result['security_isolation'] = security_evidence
         if cost_governance:
             result['cost_governance'] = cost_evidence
+            result['run_branch_traces'] = branch_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:

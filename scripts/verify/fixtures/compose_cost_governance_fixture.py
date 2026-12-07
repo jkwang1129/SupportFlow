@@ -54,7 +54,7 @@ def read_model_rows(db, tenant, run):
 
 
 def assert_trace(model, run, steps, *, rejected=False):
-    required = {'http.request', 'agent.run', 'agent.step'}
+    required = {'http.request', 'agent.run', 'agent.run.result', 'agent.step'}
     if not rejected:
         required.update(('model.invoke', 'tool.execute'))
 

@@ -9,6 +9,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from ..core.db import connect
+from ..core.telemetry import SpanLink, start_span
 from .types import (RunInput, Limits, Lease, tenant_code, identifier, fingerprint, reference,
                     RuntimeConflict, LostLease, BudgetExceeded, ModelCapacityBusy, ModelTokenQuotaExceeded,
                     ModelCostRejected, QueueFull, ActionDenied)
@@ -755,12 +756,19 @@ class RuntimeStore:
 
     def _cancel_locked(self, connection, row, actor):
         tenant, run_id = row['tenant_code'], row['run_id']
-        if row['result_ref'].get('outcome') == 'waiting-approval':
-            connection.execute("""UPDATE agent_approval SET status='CANCELLED',closed_by=%s,closed_at=clock_timestamp()
-                WHERE tenant_code=%s AND run_id=%s AND status IN ('PENDING','APPROVED')""", (actor, tenant, run_id))
-        connection.execute(
-            'UPDATE agent_run SET cancel_requested=true WHERE tenant_code=%s AND run_id=%s', (tenant, run_id))
-        self._unknown(connection, row)
-        unknown = self._unknown_write(connection, row)
-        return self._terminal(connection, row, 'FAILED' if unknown else 'CANCELLED',
-                              'SIDE_EFFECT_UNKNOWN' if unknown else 'CANCELLED_BY_USER')
+        parent = row.get('traceparent')
+        links = [SpanLink.from_traceparent(parent, attributes={'link.type': 'run_cancel'})] if parent else None
+        with start_span('agent.run.cancel', links=links, attributes={
+            'agent.run_id': str(run_id), 'agent.tenant_code': tenant,
+        }) as span:
+            if row['result_ref'].get('outcome') == 'waiting-approval':
+                connection.execute("""UPDATE agent_approval SET status='CANCELLED',closed_by=%s,closed_at=clock_timestamp()
+                    WHERE tenant_code=%s AND run_id=%s AND status IN ('PENDING','APPROVED')""", (actor, tenant, run_id))
+            connection.execute(
+                'UPDATE agent_run SET cancel_requested=true WHERE tenant_code=%s AND run_id=%s', (tenant, run_id))
+            self._unknown(connection, row)
+            unknown = self._unknown_write(connection, row)
+            result = self._terminal(connection, row, 'FAILED' if unknown else 'CANCELLED',
+                                    'SIDE_EFFECT_UNKNOWN' if unknown else 'CANCELLED_BY_USER')
+            span.set_attribute('agent.state', result['state'])
+            return result
