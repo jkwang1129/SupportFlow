@@ -53,17 +53,20 @@ public class CustomerMaintenanceSchedule {
         gate.tryRun(QUEUE_DISPATCH, routing::dispatchQueue);
     }
 
-    @Scheduled(fixedDelay = 25_000L, initialDelay = 30_000L)
+    @Scheduled(fixedDelayString = "${supportflow.customer.qa-scan.interval-ms:25000}",
+            initialDelayString = "${supportflow.customer.qa-scan.initial-delay-ms:30000}")
     public void scanQaTimeouts() {
         gate.tryRun(QA_TIMEOUT, quality::scheduledTimeoutScan);
     }
 
-    @Scheduled(initialDelay = 120_000, fixedDelay = 600_000)
+    @Scheduled(fixedDelayString = "${supportflow.customer.tag-scan.interval-ms:600000}",
+            initialDelayString = "${supportflow.customer.tag-scan.initial-delay-ms:120000}")
     public void updateTags() {
         gate.tryRun(TAG_RECONCILE, tags::scheduledScan);
     }
 
-    @Scheduled(initialDelay = 60_000, fixedDelay = 300_000)
+    @Scheduled(fixedDelayString = "${supportflow.customer.metrics-rebuild.interval-ms:300000}",
+            initialDelayString = "${supportflow.customer.metrics-rebuild.initial-delay-ms:60000}")
     public void rebuildMetrics() {
         gate.tryRun(METRICS_REBUILD, metrics::scheduledRebuild);
     }

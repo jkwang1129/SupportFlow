@@ -420,7 +420,8 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
                    ops_schedule: bool, agent_routing: bool, session_state: bool, worker_recovery: bool,
                    side_effect_recovery: bool, model_failure: bool, api_model_failure: bool,
                    security_isolation: bool, cost_governance: bool, runtime_lifecycle: bool,
-                   wechat_channel: bool = False, mail_channel: bool = False, phone_channel: bool = False) -> None:
+                   wechat_channel: bool = False, mail_channel: bool = False, phone_channel: bool = False,
+                   customer_schedule: bool = False) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -477,6 +478,11 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
         }
         services.setdefault('customer-service', {}).setdefault('environment', {})[
             'SUPPORTFLOW_AI_SPEECH_URL'] = f'http://{HOST}:{PORT}'
+    if customer_schedule:
+        overrides = services.setdefault('customer-service', {}).setdefault('environment', {})
+        for job in ('QA_SCAN', 'TAG_SCAN', 'METRICS_REBUILD'):
+            overrides[f'SUPPORTFLOW_CUSTOMER_{job}_INITIAL_DELAY_MS'] = '3000'
+            overrides[f'SUPPORTFLOW_CUSTOMER_{job}_INTERVAL_MS'] = '4000'
     if monitoring:
         services['prometheus'] = {'ports': ['127.0.0.1::9090'], 'networks': ['supportflow-internal', 'smoke-edge']}
     if (monitoring or worker_recovery or model_failure or api_model_failure or security_isolation or cost_governance
@@ -565,7 +571,7 @@ def run(project: str, directory: Path, image_project: str | None,
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
                    realtime_feed, ops_schedule, agent_routing, session_state, worker_recovery, side_effect_recovery,
                    model_failure, api_model_failure, security_isolation, cost_governance, runtime_lifecycle,
-                   wechat_channel, mail_channel, phone_channel)
+                   wechat_channel, mail_channel, phone_channel, customer_schedule)
     environment = test_environment()
     if wechat_channel:
         environment['SUPPORTFLOW_SMOKE_WECHAT_APP_SECRET'] = secrets.token_hex(24)
