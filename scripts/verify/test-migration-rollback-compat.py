@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def main() -> int:
     plans = load_plan()
-    upgrading = {"customer_db", "ai_db", "ops_db", "user_db"}
+    upgrading = {"customer_db", "ai_db", "ops_db", "user_db", "billing_db", "tenant_db"}
     verified_upgrades = []
     with disposable_postgres() as (connect, environment):
         # 1. Apply the predecessor for each database changed by this release.
@@ -84,6 +84,17 @@ def main() -> int:
                        (881014, 881010, 'Delivered legacy alert', 4, 2, 'ROLLBACK_B', CURRENT_DATE, true),
                        (881015, 881010, 'Platform legacy alert', 4, 2, NULL, CURRENT_DATE, false),
                        (881016, 0, 'Legacy budget alert', 3, 2, 'ROLLBACK_A', CURRENT_DATE, false)
+                """)
+
+        with connect("billing_db") as conn:
+            conn.execute("""
+                INSERT INTO billing_order (id, tenant_code, order_no, plan_id, cycle, amount)
+                VALUES (881101, 'ROLLBACK_BILL_01', 'SO_ROLLBACK_1', 940000000000000001, 2, 598.00)
+                """)
+        with connect("tenant_db") as conn:
+            conn.execute("""
+                INSERT INTO tenant (id, tenant_code, enterprise_id, plan_id)
+                VALUES (881101, 'ROLLBACK_BILL_01', 881101, 940000000000000000)
                 """)
 
         # 3. Upgrade each of the changed databases to its current schema.
@@ -214,6 +225,27 @@ def main() -> int:
                 "VALUES('ROLLBACK_A',%s,%s,'RB_S1',2,881003,'visitor-session:881001','tr-rb-2','runtime-v1',repeat('c',64),12,4,8,2,clock_timestamp()+interval '2 minutes')",
                 (post_run_id, post_event_id),
             )
+
+        with psycopg.connect(host="127.0.0.1", port=environment["SUPPORTFLOW_DB_PORT"], dbname="billing_db",
+                             user="supportflow_billing", password=passwords["BILLING"]) as billing:
+            assert billing.execute("SELECT status FROM billing_order WHERE id=881101").fetchone() == (1,)
+            billing.execute("UPDATE billing_order SET status=2, pay_method=3, pay_time=CURRENT_TIMESTAMP WHERE id=881101")
+            for payment in (881102, 881103):
+                billing.execute("""
+                    INSERT INTO payment_record (id, tenant_code, order_id, biz_type, biz_no, pay_no, pay_method,
+                                                pay_method_code, amount, status)
+                    VALUES (%s, 'ROLLBACK_BILL_01', 881101, 1, 'SO_ROLLBACK_1', %s, 'CORP', 3, 598.00, 2)
+                    ON CONFLICT DO NOTHING
+                    """, (payment, f"LEGACY-{payment}"))
+            assert billing.execute("SELECT id FROM payment_record WHERE order_id=881101").fetchall() == [(881102,)]
+            assert billing.execute("SELECT count(*) FROM alipay_sandbox_order").fetchone() == (0,)
+
+        with psycopg.connect(host="127.0.0.1", port=environment["SUPPORTFLOW_DB_PORT"], dbname="tenant_db",
+                             user="supportflow_tenant", password=passwords["TENANT"]) as tenant:
+            assert tenant.execute("SELECT plan_id FROM tenant WHERE id=881101").fetchone() == (940000000000000000,)
+            tenant.execute("UPDATE tenant SET plan_id=940000000000000001, expire_time=now() + interval '1 month' WHERE id=881101")
+            assert tenant.execute("SELECT plan_id FROM tenant WHERE id=881101").fetchone() == (940000000000000001,)
+            assert tenant.execute("SELECT count(*) FROM paid_plan_receipt").fetchone() == (0,)
 
     print(json.dumps({"rollback_compatibility": "ok", "verified_upgrades": verified_upgrades}))
     return 0
