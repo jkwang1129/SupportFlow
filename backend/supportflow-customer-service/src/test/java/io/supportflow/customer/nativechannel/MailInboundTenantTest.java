@@ -1,6 +1,7 @@
 package io.supportflow.customer.nativechannel;
 
 import io.supportflow.common.context.TenantContext;
+import io.supportflow.customer.dto.channel.MailInbound;
 import io.supportflow.customer.entity.Channel;
 import io.supportflow.customer.internal.TenantListClient;
 import io.supportflow.customer.mapper.ChannelMapper;
@@ -14,6 +15,24 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class MailInboundTenantTest {
+    @Test
+    void messageKeysPreserveExistingIdsAndFitStorageForLongHeaders() {
+        String shortId = "<short@example.test>";
+        assertEquals("mail:" + shortId, ChannelNativeInboundService.mailDedupeKey(
+                new MailInbound("reader@example.test", null, "Ticket", "Question", shortId)));
+        assertEquals("mail:reader@example.test:Empty:0", ChannelNativeInboundService.mailDedupeKey(
+                new MailInbound("reader@example.test", null, "Empty", null, null)));
+
+        String longId = "<" + "segment".repeat(35) + "@example.test>";
+        String key = ChannelNativeInboundService.mailDedupeKey(
+                new MailInbound("reader@example.test", null, "Ticket", "Question", longId));
+        assertTrue(key.matches("mail-hash:[a-f0-9]{64}"));
+        assertEquals(key, ChannelNativeInboundService.mailDedupeKey(
+                new MailInbound("reader@example.test", null, "Ticket", "Question", longId)));
+        assertNotEquals(key, ChannelNativeInboundService.mailDedupeKey(
+                new MailInbound("reader@example.test", null, "Ticket", "Question", longId + "2")));
+    }
+
     @Test
     void channelLookupAndConfigurationStayInsideTenantScopeWithoutConnectingToMailbox() {
         var channels = mock(ChannelMapper.class);

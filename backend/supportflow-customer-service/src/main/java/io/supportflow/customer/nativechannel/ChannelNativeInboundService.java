@@ -1,7 +1,9 @@
 package io.supportflow.customer.nativechannel;
 
+import io.supportflow.common.auth.InternalServiceAuth;
 import io.supportflow.common.exception.BizException;
 import io.supportflow.common.id.SnowflakeIdGenerator;
+import io.supportflow.common.util.Texts;
 import io.supportflow.customer.dto.channel.AppInboundResultVO;
 import io.supportflow.customer.dto.channel.MailInbound;
 import io.supportflow.customer.dto.channel.MailInboundResultVO;
@@ -27,11 +29,10 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDateTime;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -135,9 +136,7 @@ public class ChannelNativeInboundService {
         if (mail.from() == null || mail.from().isBlank()) {
             throw new BizException(40001, "缺少发件人");
         }
-        String dedupeKey = "mail:" + (mail.messageId() == null || mail.messageId().isBlank()
-                ? mail.from() + ":" + (mail.subject() == null ? "" : mail.subject()) + ":" + mail.text().hashCode()
-                : mail.messageId());
+        String dedupeKey = mailDedupeKey(mail);
         if (!markProcessed(channel, dedupeKey, ChannelIdentityService.TYPE_MAIL, "mail_inbound")) {
             return new MailInboundResultVO(true, null, null, null, null, null, null, null, null,
                     "这封邮件已经处理过（Message-ID 幂等）");
@@ -178,12 +177,26 @@ public class ChannelNativeInboundService {
                     channel.getTenantCode(), ticket.ticketNo());
         }
         log.info("邮件进线 tenant={} channel={} from={} ticketNo={} 意图={} 优先级={}",
-                channel.getTenantCode(), channel.getName(), mail.from(), ticket.ticketNo(),
+                channel.getTenantCode(), channel.getName(), Texts.maskEmail(mail.from()), ticket.ticketNo(),
                 intent.label(), priority);
         // SLA 截止时间一并回给调用方（网关页面上直接能看到"这单最晚什么时候必须响应/解决"）
         return new MailInboundResultVO(null, target.sessionNo(), target.customerNo(),
                 ticket.ticketNo(), intent.label(), priority, ticket.firstResponseDue(),
                 ticket.resolveDue(), receiptSent, null);
+    }
+
+    static String mailDedupeKey(MailInbound mail) {
+        String identity = mail.messageId();
+        if (identity == null || identity.isBlank()) {
+            String body = mail.text() == null ? "" : mail.text();
+            identity = mail.from() + ":" + str(mail.subject()) + ":" + body.hashCode();
+        }
+        String key = "mail:" + identity;
+        if (key.codePointCount(0, key.length()) <= 160) {
+            return key;
+        }
+        // Existing keys stay stable. Inputs previously too long for channel_inbound_log use a separate prefix.
+        return "mail-hash:" + InternalServiceAuth.sha256Hex(identity.getBytes(StandardCharsets.UTF_8));
     }
 
     // ─────────────────────────────────────────────────────────── 400 热线
@@ -334,23 +347,16 @@ public class ChannelNativeInboundService {
                 customer == null ? null : customer.getId(), opened.customerName());
     }
 
-    /** 幂等：写一条去重日志，撞唯一索引说明重复推送 */
+    /** 已提交的重复回执不应使当前事务进入失败状态。 */
     public boolean markProcessed(Channel channel, String dedupeKey, String identityType, String eventType) {
-        try {
-            inboundLogMapper.insert(ChannelInboundLog.builder()
-                    .id(idGenerator.nextId())
-                    .tenantCode(channel.getTenantCode())
-                    .channelId(channel.getId())
-                    .identityType(identityType)
-                    .dedupeKey(dedupeKey)
-                    .eventType(eventType)
-                    .createTime(LocalDateTime.now())
-                    .deleted(false)
-                    .build());
-            return true;
-        } catch (DuplicateKeyException e) {
-            return false;
-        }
+        return inboundLogMapper.insertIfAbsent(ChannelInboundLog.builder()
+                .id(idGenerator.nextId())
+                .tenantCode(channel.getTenantCode())
+                .channelId(channel.getId())
+                .identityType(identityType)
+                .dedupeKey(dedupeKey)
+                .eventType(eventType)
+                .build()) == 1;
     }
 
     /**
