@@ -5,6 +5,7 @@ import argparse
 from base64 import b64encode
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -99,6 +100,10 @@ def synthetic_model() -> None:
     primary_mode = 'fault'
     api_provider_calls = {'qwen': [], 'deepseek': []}
     api_primary_mode = 'fault'
+    admission_proxy_enabled = os.getenv('SUPPORTFLOW_SMOKE_ADMISSION_PROXY') == 'true'
+    admission_fault = Event()
+    refused_admissions = []
+    admission_lock = Lock()
     cost_dispatches = []
     cost_lock = Lock()
     release_cost_response = Event()
@@ -131,6 +136,13 @@ def synthetic_model() -> None:
                 with provider_lock:
                     self.respond(api_provider_calls)
                 return
+            if admission_proxy_enabled and self.path == '/test-admission-fault':
+                with admission_lock:
+                    self.respond(refused_admissions)
+                return
+            if admission_proxy_enabled and self.path.startswith('/api/ai/'):
+                self.forward_ai(b'')
+                return
             if self.path == '/test-cost-provider':
                 with cost_lock:
                     self.respond(cost_dispatches)
@@ -162,6 +174,15 @@ def synthetic_model() -> None:
             if self.path == '/v1/traces' and ingestion_auth:
                 self.receive_otlp(raw)
                 return
+            if admission_proxy_enabled and self.path.startswith('/api/ai/'):
+                if admission_fault.is_set() and self.path == '/api/ai/v1/runtime/runs':
+                    event_id = json.loads(raw)['source_event_id']
+                    with admission_lock:
+                        refused_admissions.append(event_id)
+                    self.send_error(422)
+                else:
+                    self.forward_ai(raw)
+                return
             body = json.loads(raw)
             if self.path == '/api/public/ingestion' and ingestion_auth:
                 if self.headers.get('Authorization') != ingestion_auth:
@@ -183,6 +204,12 @@ def synthetic_model() -> None:
                 self.respond({})
             elif self.path == '/test-cost-provider':
                 release_cost_response.set()
+                self.respond({})
+            elif admission_proxy_enabled and self.path == '/test-admission-fault':
+                if body['enabled']:
+                    admission_fault.set()
+                else:
+                    admission_fault.clear()
                 self.respond({})
             elif self.path == '/test-cancel-provider':
                 release_cancellation_response.set()
@@ -304,6 +331,23 @@ def synthetic_model() -> None:
             else:
                 self.send_error(404)
 
+        def forward_ai(self, body):
+            upstream = HTTPConnection('ai-service', 9100, timeout=10)
+            headers = {name: value for name, value in self.headers.items()
+                       if name.lower() not in ('host', 'connection', 'content-length')}
+            try:
+                upstream.request(self.command, self.path, body=body, headers=headers)
+                response = upstream.getresponse()
+                status, content_type, payload = response.status, response.getheader('Content-Type'), response.read()
+            finally:
+                upstream.close()
+            self.send_response(status)
+            if content_type:
+                self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
         def receive_otlp(self, body):
             from google.protobuf.message import DecodeError
             from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
@@ -375,7 +419,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
                    billing_schedule: bool, rollback_project: str | None, realtime_feed: bool,
                    ops_schedule: bool, agent_routing: bool, session_state: bool, worker_recovery: bool,
                    side_effect_recovery: bool, model_failure: bool, api_model_failure: bool,
-                   security_isolation: bool, cost_governance: bool) -> None:
+                   security_isolation: bool, cost_governance: bool, runtime_lifecycle: bool) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -398,7 +442,8 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
             services.setdefault(name, {})['image'] = f'{image_project}-{image_service}'
     if monitoring:
         services['prometheus'] = {'ports': ['127.0.0.1::9090'], 'networks': ['supportflow-internal', 'smoke-edge']}
-    if monitoring or worker_recovery or model_failure or api_model_failure or security_isolation or cost_governance:
+    if (monitoring or worker_recovery or model_failure or api_model_failure or security_isolation or cost_governance
+            or runtime_lifecycle):
         services['synthetic-model']['ports'] = ['127.0.0.1::9088']
         services['synthetic-model']['networks'].append('smoke-edge')
     if coordination:
@@ -407,6 +452,11 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
         services['user-service']['environment'].update(
             SUPPORTFLOW_RESET_CODE_DEBUG='true', SUPPORTFLOW_TWO_FACTOR_CODE_DEBUG='true',
         )
+    if runtime_lifecycle:
+        services.setdefault('customer-service', {}).setdefault('environment', {})[
+            'SUPPORTFLOW_AI_BOT_URL'
+        ] = '${SUPPORTFLOW_ACCEPTANCE_ADMISSION_URL:-http://ai-service:9100}'
+        services['synthetic-model'].setdefault('environment', {})['SUPPORTFLOW_SMOKE_ADMISSION_PROXY'] = 'true'
     if billing_schedule:
         services.setdefault('billing-service', {})['environment'] = {
             'SUPPORTFLOW_STATEMENT_CRON': '${SUPPORTFLOW_ACCEPTANCE_STATEMENT_CRON:--}',
@@ -417,9 +467,9 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
             variable = image_variable(service)
             services[service]['image'] = '${' + variable + ':-' + services[service]['image'] + '}'
     if security_isolation or cost_governance:
-        services['synthetic-model']['environment'] = {
-            'SUPPORTFLOW_SMOKE_INGESTION_AUTH': '${SUPPORTFLOW_SMOKE_INGESTION_AUTH:?Set the fixture ingestion auth}',
-        }
+        services['synthetic-model'].setdefault('environment', {})[
+            'SUPPORTFLOW_SMOKE_INGESTION_AUTH'
+        ] = '${SUPPORTFLOW_SMOKE_INGESTION_AUTH:?Set the fixture ingestion auth}'
     if realtime_feed or agent_routing or session_state or security_isolation:
         services.setdefault('realtime-service', {}).update({
             'ports': ['127.0.0.1::9096'], 'networks': ['supportflow-internal', 'smoke-edge'],
@@ -469,14 +519,14 @@ def run(project: str, directory: Path, image_project: str | None,
         rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool,
         agent_routing: bool, session_state: bool, knowledge_release: bool, agent_loop: bool,
         hitl: bool, worker_recovery: bool, side_effect_recovery: bool, model_failure: bool,
-        api_model_failure: bool, security_isolation: bool, cost_governance: bool) -> dict:
+        api_model_failure: bool, security_isolation: bool, cost_governance: bool, runtime_lifecycle: bool) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
                    realtime_feed, ops_schedule, agent_routing, session_state, worker_recovery, side_effect_recovery,
-                   model_failure, api_model_failure, security_isolation, cost_governance)
+                   model_failure, api_model_failure, security_isolation, cost_governance, runtime_lifecycle)
     environment = test_environment()
     if security_isolation or cost_governance:
         environment.update(LANGFUSE_BASE_URL='http://synthetic-model:9088',
@@ -713,6 +763,12 @@ def run(project: str, directory: Path, image_project: str | None,
                     docker, port, client, environment, dsn,
                     (tenant_code, control_code), (tenant_channel, control_channel), (tenant, control), visitor_tokens,
                 )
+            if runtime_lifecycle:
+                from fixtures.compose_runtime_lifecycle_fixture import verify_runtime_lifecycle
+                lifecycle_evidence = verify_runtime_lifecycle(
+                    docker, port('synthetic-model', 9088), client, environment, dsn,
+                    tenant, tenant_code, tenant_channel, visitor_tokens,
+                )
             if rotation:
                 from fixtures.compose_rotation_fixture import rotate_jwt, rotate_runtime_signing
                 previous_runtime_key = rotate_runtime_signing(docker, environment)
@@ -841,6 +897,8 @@ def run(project: str, directory: Path, image_project: str | None,
         if cost_governance:
             result['cost_governance'] = cost_evidence
             result['run_branch_traces'] = branch_evidence
+        if runtime_lifecycle:
+            result['runtime_lifecycle'] = lifecycle_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -891,6 +949,7 @@ def main():
     parser.add_argument('--api-model-failure', action='store_true', help='Verify explicitly scoped business API fallback')
     parser.add_argument('--security-isolation', action='store_true', help='Correlate tenant isolation across live services')
     parser.add_argument('--cost-governance', action='store_true', help='Reconcile live model reservations, costs and trace')
+    parser.add_argument('--runtime-lifecycle', action='store_true', help='Verify runtime deadlines and operator dead-letter recovery')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -905,7 +964,7 @@ def main():
                      options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release,
                      options.agent_loop, options.hitl, options.worker_recovery, options.side_effect_recovery,
                      options.model_failure, options.api_model_failure, options.security_isolation,
-                     options.cost_governance)
+                     options.cost_governance, options.runtime_lifecycle)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)
