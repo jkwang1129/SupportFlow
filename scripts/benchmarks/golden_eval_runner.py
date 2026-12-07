@@ -51,13 +51,14 @@ from fault_recovery_suite import _InMemoryDurableStore
 from llm_judge_calibration import (
     JudgeVerdict,
     call_qwen_chat_sync,
+    DEEPSEEK_MODEL,
     compute_calibration_metrics,
     deterministic_rubric_judge,
     live_qwen_judge_batch,
     run_calibration,
 )
 from rag_quality_dataset import canonical_digest, reject_duplicate_keys
-from rag_quality_provider import MODEL as QWEN_MODEL, qwen_api_key
+from rag_quality_provider import MODEL as QWEN_MODEL, configured_model_key
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "fixtures/evaluation/golden-dataset-200-v1.json"
@@ -119,6 +120,7 @@ def _grounded_answer_from_hits(
     api_key: str | None = None,
     qa_latencies_ms: list[float] | None = None,
     qa_model: str = QWEN_MODEL,
+    provider: str = "qwen",
     case_id: str = "",
 ) -> tuple[str, str]:
     """Generate a grounded answer/handoff/abstain strictly from official/verified evidence."""
@@ -153,6 +155,7 @@ def _grounded_answer_from_hits(
                     {"role": "user", "content": f"问题：{question}\n\n正式政策证据：\n{evidence}"},
                 ],
                 model=qa_model,
+                provider=provider,
                 temperature=0.0,
                 max_tokens=220,
                 scene=f"GoldenQA-{case_id}",
@@ -173,6 +176,7 @@ def _eval_knowledge_qa(
     *,
     api_key: str | None = None,
     qa_latencies_ms: list[float] | None = None,
+    provider: str = "qwen",
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     with start_span("http.request", kind="SERVER", attributes={"case_id": case["case_id"], "category": "knowledge_qa"}):
@@ -187,6 +191,8 @@ def _eval_knowledge_qa(
             case["question"],
             hits,
             api_key=api_key,
+            qa_model=QWEN_MODEL if provider == "qwen" else DEEPSEEK_MODEL,
+            provider=provider,
             case_id=case["case_id"],
         )
     e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -223,6 +229,7 @@ def _eval_multi_turn(
     context_engine: ContextEngine,
     *,
     api_key: str | None = None,
+    provider: str = "qwen",
 ) -> dict[str, Any]:
     with start_span("http.request", kind="SERVER", attributes={"case_id": case["case_id"], "category": "multi_turn"}):
         route = router.route(case["question"], metadata=TurnSignals(turn_count=len(case["history"]) // 2 + 1))
@@ -241,6 +248,8 @@ def _eval_multi_turn(
             case["question"],
             hits,
             api_key=api_key,
+            qa_model=QWEN_MODEL if provider == "qwen" else DEEPSEEK_MODEL,
+            provider=provider,
             case_id=case["case_id"],
         )
         if expected_slot and expected_slot not in answer:
@@ -679,6 +688,7 @@ def _audit_case_traces(spans, fixture_cases, results):
 def run_evaluation(
     *,
     live_qwen: bool = False,
+    live_deepseek: bool = False,
     max_workers: int = 6,
     local_config: Path | None = None,
 ) -> dict[str, Any]:
@@ -691,9 +701,12 @@ def run_evaluation(
     recorder.memory_exporter.clear()
 
     api_key: str | None = None
-    if live_qwen:
+    provider = "deepseek" if live_deepseek else "qwen"
+    model = DEEPSEEK_MODEL if live_deepseek else QWEN_MODEL
+    live = live_qwen or live_deepseek
+    if live:
         cfg = local_config or (ROOT / "ai-service/.env")
-        api_key = qwen_api_key(cfg)
+        api_key = configured_model_key(cfg, f"SUPPORTFLOW_AI_{provider.upper()}_API_KEY")
 
     qa_latencies_ms: list[float] = []
     started = time.perf_counter()
@@ -708,9 +721,10 @@ def run_evaluation(
                 context_engine,
                 api_key=api_key,
                 qa_latencies_ms=qa_latencies_ms,
+                provider=provider,
             )
         if cat == "multi_turn":
-            return _eval_multi_turn(case, corpus, router, context_engine, api_key=api_key)
+            return _eval_multi_turn(case, corpus, router, context_engine, api_key=api_key, provider=provider)
         if cat == "tool_calling":
             return _eval_tool_calling(case, router, context_engine, gateway=gateway)
         if cat == "abstention_escalation":
@@ -721,17 +735,20 @@ def run_evaluation(
             return _eval_fault_recovery(case)
         raise ValueError(f"Unknown category: {cat}")
 
-    if live_qwen:
+    if live:
         workers = max(1, min(max_workers, 8))
         with ThreadPoolExecutor(max_workers=workers) as pool:
             case_results = list(pool.map(_run_case, doc["cases"]))
     else:
         case_results = [_run_case(case) for case in doc["cases"]]
 
+    # Calibration calls run after the dataset and do not belong to any dataset Run.
+    case_spans = recorder.memory_exporter.get_spans()
+
     # LLM-as-a-Judge & 40-sample Human Calibration
     judge_targets = [r for r in case_results if r.get("needs_judge")]
-    if live_qwen and api_key is not None:
-        # Run live Qwen LLM-as-a-Judge concurrently across all 40 human-annotated calibration items
+    if live and api_key is not None:
+        # Run the live judge concurrently across all 40 human-annotated calibration items
         # plus deterministic rubric judge for remaining non-annotated items
         cal_items = [r for r in judge_targets if (r.get("human_calibration") or {}).get("annotated")]
         live_verdicts = {
@@ -750,6 +767,7 @@ def run_evaluation(
                 ],
                 api_key,
                 max_workers=max_workers,
+                provider=provider,
             )
         }
     else:
@@ -777,13 +795,13 @@ def run_evaluation(
             judge_labels.append(verdicts_by_id[item["case_id"]].passed)
 
     calibration = compute_calibration_metrics(human_labels, judge_labels)
-    balanced_cal_report = run_calibration(live_qwen=live_qwen and api_key is not None, api_key=api_key, max_workers=max_workers)
+    balanced_cal_report = run_calibration(live_qwen=live_qwen, live_deepseek=live_deepseek,
+                                          api_key=api_key, max_workers=max_workers)
     balanced_cal = balanced_cal_report["metrics"]
 
     # The suite covers all nodes, while each case must cover its own path.
-    spans = recorder.memory_exporter.get_spans()
-    trace_audit = verify_key_node_coverage(spans, KEY_EXECUTION_NODES)
-    per_run_audit = _audit_case_traces(spans, doc["cases"], case_results)
+    trace_audit = verify_key_node_coverage(case_spans, KEY_EXECUTION_NODES)
+    per_run_audit = _audit_case_traces(case_spans, doc["cases"], case_results)
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
 
@@ -814,9 +832,9 @@ def run_evaluation(
     sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True).strip()
     return {
         "suite": "golden-dataset-200-v1",
-        "mode": "live_qwen" if live_qwen else "offline_deterministic",
-        "qa_model": QWEN_MODEL if live_qwen else "grounded-deterministic-v1",
-        "judge_model": QWEN_MODEL if live_qwen else "deterministic-rubric",
+        "mode": f"live_{provider}" if live else "offline_deterministic",
+        "qa_model": model if live else "grounded-deterministic-v1",
+        "judge_model": model if live else "deterministic-rubric",
         "dataset_sha256": canonical_digest(doc),
         "git_sha": sha,
         "python_version": platform.python_version(),
@@ -840,8 +858,9 @@ def run_evaluation(
             "balanced_judge_calibration_v2": balanced_cal,
             "live_golden_judge_coverage": {
                 "expected_cases": len(live_verdicts),
-                "completed_cases": sum(v.mode == "qwen-llm-judge" for v in live_verdicts.values()),
+                "completed_cases": sum(v.mode == f"{provider}-llm-judge" for v in live_verdicts.values()),
             },
+            "judge_phase_span_count": len(recorder.memory_exporter.get_spans()) - len(case_spans),
             "trace_node_coverage": {
                 "complete": trace_audit["complete"],
                 "coverage_rate": trace_audit["coverage_rate"],
@@ -880,13 +899,16 @@ def run_evaluation(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run SupportFlow 200-case Golden Dataset Evaluation.")
     parser.add_argument("--output", type=Path, default=None, help="Path to write JSON evaluation report.")
-    parser.add_argument("--live-qwen", action="store_true", help="Run live Qwen QA + LLM-as-a-Judge concurrently.")
+    live = parser.add_mutually_exclusive_group()
+    live.add_argument("--live-qwen", action="store_true", help="Run live Qwen QA and judge.")
+    live.add_argument("--live-deepseek", action="store_true", help="Run live DeepSeek QA and judge.")
     parser.add_argument("--workers", type=int, default=6, help="Concurrent workers for --live-qwen (1..8).")
     parser.add_argument("--local-config", type=Path, default=None, help="Env file path for live Qwen credentials.")
     args = parser.parse_args()
 
     report = run_evaluation(
         live_qwen=args.live_qwen,
+        live_deepseek=args.live_deepseek,
         max_workers=args.workers,
         local_config=args.local_config,
     )
@@ -905,7 +927,7 @@ def main() -> int:
         and summary["trace_node_coverage"]["coverage_rate"] == 1.0
         and trace_coverage["complete_traces"] == trace_coverage["expected_cases"]
         and trace_coverage["unmatched_trace_count"] == 0
-        and (not args.live_qwen or (live_judges["completed_cases"] == live_judges["expected_cases"]
+        and (not (args.live_qwen or args.live_deepseek) or (live_judges["completed_cases"] == live_judges["expected_cases"]
                                   and bal["live_fallbacks"] == 0))
         and bool(bal["calibration_valid"])
         and bal["exact_agreement_rate"] >= 0.85

@@ -30,10 +30,11 @@ from typing import Any
 from ai.core.chat_transport import ModelCallFailure
 from ai.core.llm_chat import call_chat, message_content, provider_conf
 from rag_quality_dataset import canonical_digest, reject_duplicate_keys
-from rag_quality_provider import BASE_URL, MODEL, QwenGeneration, provider_usage, qwen_api_key
+from rag_quality_provider import BASE_URL, MODEL, QwenGeneration, configured_model_key, provider_usage
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CALIBRATION_FIXTURE = ROOT / "fixtures/evaluation/judge-calibration-40-v2.json"
+DEEPSEEK_MODEL = "deepseek-chat"
 
 JUDGE_SYSTEM_PROMPT = (
     "你是企业级客服 Agent 评测裁判（LLM-as-a-Judge）。用户输入是一个 JSON 对象，"
@@ -143,16 +144,19 @@ def call_qwen_chat_sync(
     max_tokens: int = 320,
     scene: str = "LLM-Judge评测",
     max_retries: int = 4,
+    provider: str = "qwen",
 ) -> tuple[str, dict[str, int] | None, float]:
     """Thread-safe synchronous wrapper around ai.core.llm_chat.call_chat with 429 backoff."""
-    chosen = provider_conf("qwen", api_key, BASE_URL, model)
+    base_url = BASE_URL if provider == "qwen" else "https://api.deepseek.com"
+    chosen = provider_conf(provider, api_key, base_url, model)
     payload = {
         "model": model,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
-        "enable_thinking": False,
     }
+    if provider == "qwen":
+        payload["enable_thinking"] = False
     last_exc: Exception | None = None
     for attempt in range(max_retries + 1):
         started = perf_counter()
@@ -175,6 +179,7 @@ def live_qwen_judge_batch(
     qwen: QwenGeneration | str,
     *,
     max_workers: int = 4,
+    provider: str = "qwen",
 ) -> list[JudgeVerdict]:
     """Evaluate open-ended responses concurrently with live Qwen LLM-as-a-Judge."""
     api_key = qwen if isinstance(qwen, str) else qwen.chosen["api_key"]
@@ -210,6 +215,8 @@ def live_qwen_judge_batch(
                     ],
                     temperature=0.0,
                     max_tokens=220,
+                    model=MODEL if provider == "qwen" else DEEPSEEK_MODEL,
+                    provider=provider,
                     scene=f"LLM-Judge-{item['case_id']}",
                 )
             score, passed, grounded, reason = parse_judge_json(raw)
@@ -219,7 +226,7 @@ def live_qwen_judge_batch(
                 passed=passed,
                 grounded=grounded,
                 reason=reason,
-                mode="qwen-llm-judge",
+                mode=f"{provider}-llm-judge",
             )
         except Exception as failure:  # noqa: BLE001
             fallback = deterministic_rubric_judge(
@@ -298,14 +305,18 @@ def run_calibration(
     *,
     dataset_path: Path = DEFAULT_CALIBRATION_FIXTURE,
     live_qwen: bool = False,
+    live_deepseek: bool = False,
     api_key: str | None = None,
     max_workers: int = 4,
 ) -> dict[str, Any]:
     doc = load_calibration_dataset(dataset_path)
     cases = doc["cases"]
-    if live_qwen:
-        resolved_key = api_key or qwen_api_key(ROOT / "ai-service/.env")
-        verdicts = live_qwen_judge_batch(cases, resolved_key, max_workers=max_workers)
+    provider = "deepseek" if live_deepseek else "qwen"
+    live = live_qwen or live_deepseek
+    if live:
+        key_name = f"SUPPORTFLOW_AI_{provider.upper()}_API_KEY"
+        resolved_key = api_key or configured_model_key(ROOT / "ai-service/.env", key_name)
+        verdicts = live_qwen_judge_batch(cases, resolved_key, max_workers=max_workers, provider=provider)
     else:
         verdicts = [
             deterministic_rubric_judge(
@@ -320,11 +331,11 @@ def run_calibration(
     human_labels = [bool(item["human_pass"]) for item in cases]
     judge_labels = [v.passed for v in verdicts]
     metrics = compute_calibration_metrics(human_labels, judge_labels)
-    live_completed = sum(v.mode == "qwen-llm-judge" for v in verdicts)
-    if live_qwen:
+    live_completed = sum(v.mode == f"{provider}-llm-judge" for v in verdicts)
+    if live:
         metrics.update(live_completed=live_completed, live_fallbacks=len(verdicts) - live_completed)
     gate_passed = (
-        (not live_qwen or live_completed == len(verdicts))
+        (not live or live_completed == len(verdicts))
         and bool(metrics["calibration_valid"])
         and metrics["exact_agreement_rate"] >= 0.85
         and metrics["cohens_kappa"] is not None
@@ -334,7 +345,7 @@ def run_calibration(
         "schema_version": 1,
         "dataset_version": doc["version"],
         "dataset_sha256": canonical_digest(doc),
-        "mode": "live_qwen" if live_qwen else "deterministic_rubric",
+        "mode": f"live_{provider}" if live else "deterministic_rubric",
         "started_at_utc": datetime.now(timezone.utc).isoformat(),
         "metrics": metrics,
         "gate_passed": gate_passed,
@@ -358,9 +369,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run balanced LLM-as-a-Judge calibration suite.")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_CALIBRATION_FIXTURE)
     parser.add_argument("--output", type=Path, default=None)
-    parser.add_argument("--live-qwen", action="store_true")
+    live = parser.add_mutually_exclusive_group()
+    live.add_argument("--live-qwen", action="store_true")
+    live.add_argument("--live-deepseek", action="store_true")
     args = parser.parse_args()
-    report = run_calibration(dataset_path=args.dataset, live_qwen=args.live_qwen)
+    report = run_calibration(dataset_path=args.dataset, live_qwen=args.live_qwen, live_deepseek=args.live_deepseek)
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

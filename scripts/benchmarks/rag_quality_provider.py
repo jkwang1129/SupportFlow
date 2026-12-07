@@ -29,7 +29,10 @@ MAX_EMBEDDING_REQUEST_BYTES = 8_000
 
 
 def qwen_api_key(path):
-    key_name = 'SUPPORTFLOW_AI_QWEN_API_KEY'
+    return configured_model_key(path, 'SUPPORTFLOW_AI_QWEN_API_KEY')
+
+
+def configured_model_key(path, key_name):
     api_key = os.environ.get(key_name) or (dotenv_values(
         path, interpolate=False).get(key_name) if path.is_file() else None)
     if not api_key or api_key.startswith('${') or not api_key.isascii() or any(char.isspace() for char in api_key):
