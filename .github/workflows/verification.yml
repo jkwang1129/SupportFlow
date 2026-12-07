@@ -130,18 +130,29 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - name: Install Compose acceptance client dependencies
         run: python -m pip install -r scripts/security/requirements.txt
-      - name: Build images and verify visitor replies, handoff, coordination and monitoring
+      - name: Build the production Compose candidate images
+        run: docker compose --env-file .env.example -f compose.production.yaml -p supportflow-ci --profile runtime --profile approval build
+      - name: Verify visitor replies, handoff, coordination and monitoring
         run: >-
-          python scripts/verify/test-production-compose-smoke.py
+          python scripts/verify/test-production-compose-smoke.py --image-project supportflow-ci
           --monitoring --coordination --billing-schedule --customer-schedule --realtime-feed --ops-schedule --agent-routing --session-state
           --knowledge-release --agent-loop --hitl --worker-recovery --side-effect-recovery --model-failure --api-model-failure
           --security-isolation --cost-governance --runtime-lifecycle
           --output .local/verification/production-compose-smoke.json
+      - name: Verify signed sandbox payments and reconciled plan activation
+        run: >-
+          python scripts/verify/test-alipay-sandbox-compose.py
+          --image-project supportflow-ci --baseline-image-project supportflow-ci
+          --output .local/verification/production-compose-alipay-sandbox.json
       - name: Verify PostgreSQL failover and acknowledged writes
         run: python scripts/verify/test-postgres-ha-failover.py --output .local/verification/production-compose-postgres-ha.json
       - name: Verify PostgreSQL WAL recovery with a paired RustFS snapshot
@@ -171,7 +182,7 @@ jobs:
       - name: Install Chromium for workspace verification
         run: npx playwright install --with-deps --only-shell chromium
         working-directory: frontend
-      - name: Verify workspace approval and visitor reconnect in the browser
+      - name: Verify workspace approval, visitor reconnect and sandbox checkout in the browser
         run: npm run test:browser -- --reporter=list,junit
         working-directory: frontend
         env:
