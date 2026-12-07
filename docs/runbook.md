@@ -98,3 +98,10 @@ Runtime Trace 中的 `agent.run` 记录每次领取的父节点以及 Run、atte
   2. 在隔离目标集群初始化六库与角色权限，按序恢复数据库与对象存储，运行 `python scripts/db-migrate.py verify`；
   3. 启动客服与 AI 服务，确认 `/actuator/health/readiness`、`/actuator/attachmentreadiness` 与 `/api/ai/health/ready` 全部返回 `200` 后再切换网关流量（本地演练脚本：`python scripts/verify/test-database-restore.py --with-attachments --with-services`）。
 - **时间点恢复**：在隔离恢复目标验证基础备份和 WAL 连续性。选择含 PostgreSQL 时间线、LSN、时间、对象键或版本以及 SHA-256 的共同恢复点。禁用目标上的应用副作用，按指定时间线和恢复点恢复，验证数据库中全部活跃对象引用及字节校验值，再运行核心业务探针。记录从故障到探针通过的时间，并用故障时最后确认的写入对照恢复水位。可用 `python scripts/verify/test-postgres-pitr.py --scale 1` 复跑合成数据的存储层演练。[PostgreSQL 17 时间点恢复](https://www.postgresql.org/docs/17/continuous-archiving.html)
+
+### 3.5 企业邮件受理回执核销
+
+- 工单与待发受理回执一同落库。只读状态入口为 `GET /api/customer/channels/{channelId}/native/mail-receipts/{ticketNo}`，允许本租户管理员或主管访问。投递完成后队列表清除邮件地址、主题和正文，保留状态、工单关联和投递标识。
+- `PENDING` 等待调度和已知未投递后的重试。SMTP 会话建立前的失败最多尝试四次。`ACCEPTED` 表示发信服务器已确认接收，最终收件成功可再核对邮箱或投递回执。`FAILED` 表示失败且调度已停止重试，应先核对渠道状态和 SMTP 配置。
+- `UNKNOWN` 表示开始发送后失去确认，或进程丢失了已领取任务。查邮件服务器或收件箱中 `<supportflow-receipt-{id}@supportflow.invalid>` 对应的 SMTP Message-ID。旧版邮件网关请用工单号、收信时间和网关记录核对。
+- 核销使用同一路径加 `/resolve` 的 `POST`，提交 `decision` 和 `note`。确认服务器已接收时选 `ACCEPTED`。确认停止处理且原进程已结束或已隔离时，可登记 `DISMISSED`。在 `note` 中填写脱敏证据编号，最多 256 字。核销保存操作者和时间，同一决定可以重复提交。核销动作不会发送邮件。
