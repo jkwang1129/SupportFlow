@@ -36,7 +36,7 @@
 
 ## 迁移与回滚
 
-新建 Compose 数据库自动安装查询函数、v31 严格 RLS 和八个分离账号。已有数据库先备份，停止应用后执行 `python scripts/upgrade-runtime-security.py`，不能删除数据卷代替升级。步骤、未知上传人处理、独立 schema 边界与回退限制见 [本地运行指南](local-development.md)。不能以恢复超级用户、BYPASSRLS 或空租户放行作为回滚手段。
+新建 Compose 数据库自动安装查询函数、v31 严格 RLS 和八个分离账号。已有数据库先备份，停止应用后执行 `python scripts/upgrade-runtime-security.py`，不能删除数据卷代替升级。步骤、未知上传人处理、独立 schema 边界与回退限制见 [本地运行指南](../local-development.md)。不能以恢复超级用户、BYPASSRLS 或空租户放行作为回滚手段。
 
 ## P0-1 关闭批次：证照、升级、默认身份与实际服务
 
@@ -58,7 +58,7 @@
 - 修改 `frontend/src/components/SecureChatImage.vue`、访客页面、工作台和图片上传 API。使用请求头传身份、浏览器临时地址展示图片，保持缩略图和同页预览；不会把登录令牌拼进图片链接。通过 TypeScript 检查和生产构建，尚未做浏览器交互回归。
 - 修改 `BotAvatarService.java`、`BotAvatarController.java`，新增 `backend/deploy/db-init/public-bot-avatar.sql`。头像作为公开品牌资产通过限定函数读取；不向业务账号开放文件表全量读取，也不允许通过该函数读取私有聊天图片、营业执照或已删除头像。
 - 增加 `ChatAttachmentAccessTest`、`BotAvatarUploadAccessTest`，扩展 `SessionVisionTenantTest` 和 `TenantRlsPostgresTest`，覆盖匿名拒绝、访客令牌类型、会话不匹配、文件业务类型、历史目录归属、头像公开投影与底层文件表隔离。
-- 部署需同步更新前后端，并先安装渠道查询 SQL 与公开头像 SQL。旧的匿名图片链接将不再直接返回私有图片；现有前端会从旧消息中的文件编号或本地旧链接提取编号，以已授权请求重新加载。外部自定义客户端需按 [运行指南](local-development.md) 补充身份头和会话参数。
+- 部署需同步更新前后端，并先安装渠道查询 SQL 与公开头像 SQL。旧的匿名图片链接将不再直接返回私有图片；现有前端会从旧消息中的文件编号或本地旧链接提取编号，以已授权请求重新加载。外部自定义客户端需按 [运行指南](../local-development.md) 补充身份头和会话参数。
 
 ## 提交范围
 

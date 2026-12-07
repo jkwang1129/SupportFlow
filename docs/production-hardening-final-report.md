@@ -32,7 +32,7 @@
 | 告警 | 本地七个 Java 指标采集目标和 AI 签名代理均可采集。停服故障触发了 Alertmanager 的 Webhook，恢复后收到 resolved。 |
 | Ops 告警接管 | 两个 Ops 容器共用定时与人工评估锁。静默规则保留告警事件并跳过企业通知。客服已经提交的两条通知在回执丢失和发送节点强制退出后由另一节点确认，通知总数保持为两条。 |
 
-本机原始运行证据保存在仓库下的 `.local/verification/`。对应入口见 [部署指南](deployment.md) 和 [验证记录](production-hardening-verification.md)。
+本机原始运行证据保存在仓库下的 `.local/verification/`。对应入口见 [部署指南](deployment.md) 和 [验证记录](archive/production-hardening-verification.md)。
 
 ## 34 项验收对照
 

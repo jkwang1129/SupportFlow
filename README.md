@@ -1,5 +1,11 @@
 # SupportFlow - Multi-tenant Customer Service Agent Platform
 
+[![Verification](https://github.com/jkwang1129/SupportFlow/actions/workflows/verification.yml/badge.svg?branch=main)](https://github.com/jkwang1129/SupportFlow/actions/workflows/verification.yml)
+![Java 25](https://img.shields.io/badge/Java-25%20%7C%20Spring%20Boot%204-007396?logo=openjdk&logoColor=white)
+![Python 3.12](https://img.shields.io/badge/Python-3.12%20%7C%20FastAPI%20%7C%20LangGraph-3776AB?logo=python&logoColor=white)
+![Vue 3](https://img.shields.io/badge/Frontend-Vue%203%20%7C%20TypeScript-4FC08D?logo=vue.js&logoColor=white)
+![PostgreSQL 17](https://img.shields.io/badge/Database-PostgreSQL%2017%20%2B%20pgvector-4169E1?logo=postgresql&logoColor=white)
+
 SupportFlow 是一个面向企业智能客服场景构建的多租户 AI Agent 工程平台。系统在保留确定性多渠道客服接待、工单 SLA 与计费运营闭环的基础上，围绕生产级 Agent 工程能力构建了集**多轮对话、受控工具调用、人工审批（HITL）、知识检索、全链路追踪与成本治理**于一体的可追踪、可恢复服务闭环。
 
 ---
@@ -128,4 +134,6 @@ python scripts/benchmarks/brain_context_benchmark.py --output .local/verificatio
 - [架构决策记录索引（ADR 0001–0086）](docs/decisions/README.md) — 按六大工程主题归类的设计取舍与回滚规范
 - [量化评测与可复现证据汇总](docs/evaluation-summary.md) — 200 条 Golden Dataset、50 安全红队、50 故障恢复、RAG 2.0 召回与上下文成本实测
 - [生产运维手册与故障处置 Runbook](docs/runbook.md) — SLI/SLO、健康探针、熔断降级、未知副作用核销与六库灾备恢复 SOP
+- [生产部署与 Compose 拓扑指南](docs/deployment.md) — 生产容器镜像、环境变量模板、监控告警与回滚拓扑
+- [生产加固与全量验收终稿](docs/production-hardening-final-report.md) — 34 项验收对照、十条端到端场景实测与上线前外部门禁清单
 - [可靠性与评测实测验收记录](docs/reliability-verification.md) — 各阶段复现命令、分母口径与报告摘要

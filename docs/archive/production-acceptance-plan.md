@@ -6,7 +6,7 @@
 
 在**同构预生产环境**复跑原计划 **10 条业务场景**，并用原 **34 项清单**登记验收状态。支付验收采用**支付宝沙箱**。真实规模灾备沿用 **RTO ≤ 30 分钟、RPO ≤ 5 分钟**。
 
-实施以本地 `4addbc7` 为起点，沿用 Java、Python、Vue、PostgreSQL 17、RustFS 和 Docker Compose。分布式协调继续使用 PostgreSQL，Prometheus、Alertmanager 和 OTel Collector 独立编排。已有 `10/10` 脚本纳入组件回归，原编号十条业务验收逐项执行并生成独立证据。[组件回归入口](../scripts/verify/test-acceptance-scenarios.py) · [验收台账](production-hardening-verification.md)
+实施以本地 `4addbc7` 为起点，沿用 Java、Python、Vue、PostgreSQL 17、RustFS 和 Docker Compose。分布式协调继续使用 PostgreSQL，Prometheus、Alertmanager 和 OTel Collector 独立编排。已有 `10/10` 脚本纳入组件回归，原编号十条业务验收逐项执行并生成独立证据。[组件回归入口](../../scripts/verify/test-acceptance-scenarios.py) · [验收台账](production-hardening-verification.md)
 
 ### 1.1 预生产核心签收和全量验收
 
@@ -99,13 +99,13 @@
 
 - 修复 Compose 的 Worker 启动参数。回复 Worker 显式绑定租户、供应商和回复发布模式。审批 Worker 单独消费已批准任务。配置同时覆盖 Java 入队、Python 接收、审批开关及通知链路。
 - 为 Worker 配置独立就绪检查，核对数据库角色、迁移版本和实际领任务能力。构建 **7 个 Java 服务、AI 和前端共 9 个镜像**，在空库完成迁移、登录、WebSocket 连接和访客回复。用前端配置的公开入口验证 WebSocket。
-- 常规 CI 先用模型替身跑通一条真实服务链路。退出条件是**实际 Worker 领取已持久化的访客任务，生成一条回复并由访客收到**。[当前生产编排](../compose.production.yaml) · [Worker 入口](../ai-service/ai/runtime/ticket_worker.py)
+- 常规 CI 先用模型替身跑通一条真实服务链路。退出条件是**实际 Worker 领取已持久化的访客任务，生成一条回复并由访客收到**。[当前生产编排](../../compose.production.yaml) · [Worker 入口](../../ai-service/ai/runtime/ticket_worker.py)
 
 ### 阶段二　关上安全与多实例缺口
 
 - 复用现有 Gateway 拦截、HMAC 和 RLS。用真实 Gateway、两个接收端副本及受限数据库角色核对内部接口权限、签名和请求完整性。签名 nonce 及认证状态使用写 WAL 的 PostgreSQL 表，限定访问权限和清理期限。演练切换后继续满足防重放和租户隔离约束。[PostgreSQL 17 表持久性](https://www.postgresql.org/docs/17/sql-createtable.html)
 - **JWT 与 HMAC 双密钥轮换。** JWT 覆盖 Gateway、六个 Java 服务以及坐席和访客 Token。使用 `SUPPORTFLOW_JWT_SECRET`、`SUPPORTFLOW_JWT_SECONDARY_SECRET` 执行验签方先行、签发方切换、旧密钥撤销。按实际 Token 有效期和时钟偏差设置宽限期。HMAC 按调用方和签验协议逐组演练。复用已有本地双密钥和撤旧证据，在预生产补验在途请求、现有 WebSocket 连接及断线重连，并记录轮换时间线和验签命中计数。
-- **登录状态。** `CaptchaStore`、`LoginGuard`、`PasswordResetStore`、`RegisterCodeStore` 和 `TwoFactorStore` 已接入 PostgreSQL。复用本地双副本的异节点消费、并发单次消费、共享冷却和锁定证据。预生产复验这些路径，并核对过期、次数上限及切换后保留的状态。[本地验收报告](production-hardening-final-report.md)
+- **登录状态。** `CaptchaStore`、`LoginGuard`、`PasswordResetStore`、`RegisterCodeStore` 和 `TwoFactorStore` 已接入 PostgreSQL。复用本地双副本的异节点消费、并发单次消费、共享冷却和锁定证据。预生产复验这些路径，并核对过期、次数上限及切换后保留的状态。[本地验收报告](../production-hardening-final-report.md)
 - **Snowflake。** 在 PostgreSQL 原子分配并续租 Worker ID。每次发号检查安全租期和持久化时间上界。编号回收后新实例从旧持有者已保留的时间窗口之后发号。验收覆盖重复配置、失租、进程挂起后恢复、主备切换、编号复用和回拨。
 - **定时任务。** 逐项登记基线的 12 个 `@Scheduled`，以及连接租约续期、坐席在线列表刷新和付费套餐投递，当前共 15 个。本机连接清理和 Gateway 本机计数由各实例运行。队列用 `FOR UPDATE SKIP LOCKED` 领取，付费套餐投递按领取次数限制回执更新。关闭离线会话前按租户和会话确认全节点无有效连接，并由业务写入侧在同一协调边界复核。全局互斥使用有明确作用域的 Advisory Lock，同周期最多一次另用持久化周期或业务幂等键。逐项验证 SLA、质检、邮件、用量、对账、标签和指标聚合的接管和副作用幂等。[PostgreSQL 17 队列行锁](https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE)
 - **WebSocket。** 在业务事务中保存可恢复的通知事件引用，`LISTEN/NOTIFY` 唤醒各节点。通知投递前核对租户与可见性，按事件标识去重、按会话序号补齐。双节点验证同号会话、不同主体、内部备注、节点掉线和 `SYNC` 恢复。在线状态按节点连接设置过期时间。日志和实际导出的 Trace 用合成敏感值做脱敏验证。[PostgreSQL 17 通知语义](https://www.postgresql.org/docs/17/sql-notify.html)
@@ -145,7 +145,7 @@
 - 在 **AI API 和 Worker 的真实 Gateway 装配**中启用 PG 治理，统一租户 RPM、TPM、并发租约和日月预算。模型按租户授权、能力及数据域选择。模拟超时、429、5xx 和熔断打开，验证所有允许的重试和 Fallback 共用请求预算。至少用两个独立进程同时压同一租户。
 - 每次实际模型尝试落用量回执，关联租户、请求、Run、Step、供应商和价格版本。成功步骤复用回执，可能已计费的未知尝试保留待核销。SaaS 套餐用量独立核算。用授权账号的供应商账单核对实际支出，记录差异原因。
 
-**退出条件**是索引换版可回退、错误证据触发拒答、业务调用实际受配额限制、授权降级生效，并且模型用量可追到供应商对账结果。[当前 Gateway 装配](../ai-service/ai/core/llm_gateway.py)
+**退出条件**是索引换版可回退、错误证据触发拒答、业务调用实际受配额限制、授权降级生效，并且模型用量可追到供应商对账结果。[当前 Gateway 装配](../../ai-service/ai/core/llm_gateway.py)
 
 ### 阶段五　把评测和 Trace 变成签收证据
 
@@ -153,7 +153,7 @@
 - 将 Java、Python、Worker 和 Collector 接通到预生产接收端。按问答、多工具、HITL、失败和取消分别定义必需 Span。逐 Run 校验父子关系、异步关联和最终业务结果。验证缺 Span、错误父链能使门禁失败。
 - 对异步导出注入故障，观察业务继续读写、导出队列有界且丢弃和失败有指标。故障回放通过脱敏记录核查历史写入和回执。保留 PG17 故障回归与真实进程恢复两层证据。
 
-**退出条件**是真实工具有可审计结果，Judge 校准达到门槛，每个验收 Run 有对应分支的完整追踪，观测后端故障的影响可量化。[现有评测门禁](../scripts/benchmarks/golden_eval_runner.py)
+**退出条件**是真实工具有可审计结果，Judge 校准达到门槛，每个验收 Run 有对应分支的完整追踪，观测后端故障的影响可量化。[现有评测门禁](../../scripts/benchmarks/golden_eval_runner.py)
 
 ### 阶段六　验证发布、灾备、告警和第三方渠道
 
