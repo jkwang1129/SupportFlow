@@ -1,5 +1,6 @@
 """Cross the real Runtime deadline and exercise its operator recovery endpoint."""
 import secrets
+import time
 
 import httpx
 import psycopg
@@ -72,12 +73,20 @@ def wait_for_real_deadline(docker, client, runtime, customer, tenant, channel, t
         with client.socket(visitor['visitorToken']) as ws:
             client.recv(ws, 'CONNECTED')
             message = client.message(ws, session, '你好', secrets.token_hex(12))
-        run_id, deadline = await_value(lambda: runtime.execute("""
-            SELECT run_id,deadline_at FROM agent_run WHERE tenant_code=%s AND session_no=%s AND state='PENDING'
-        """, (tenant, session)).fetchone(), 'Runtime did not admit the normal visitor request', seconds=12)
-        await_value(lambda: runtime.execute('SELECT clock_timestamp()>=%s', (deadline,)).fetchone()[0],
-                    'The normal persisted runtime deadline did not elapse', seconds=132)
-        assert runtime.execute('SELECT state,attempt FROM agent_run WHERE run_id=%s', (run_id,)).fetchone() == ('PENDING', 0)
+            run_id, deadline = await_value(lambda: runtime.execute("""
+                SELECT run_id,deadline_at FROM agent_run WHERE tenant_code=%s AND session_no=%s AND state='PENDING'
+            """, (tenant, session)).fetchone(), 'Runtime did not admit the normal visitor request', seconds=12)
+            # Keep visitor WS alive across the 120s deadline so realtime-service offline sweep does not cancel it.
+            wait_limit = time.monotonic() + 132
+            next_ping = time.monotonic() + 15
+            while not runtime.execute('SELECT clock_timestamp()>=%s', (deadline,)).fetchone()[0]:
+                if time.monotonic() >= wait_limit:
+                    raise AssertionError('The normal persisted runtime deadline did not elapse')
+                if time.monotonic() >= next_ping:
+                    client.send(ws, 'PING', session)
+                    next_ping = time.monotonic() + 15
+                time.sleep(1)
+            assert runtime.execute('SELECT state,attempt FROM agent_run WHERE run_id=%s', (run_id,)).fetchone() == ('PENDING', 0)
     finally:
         docker(*up, 'ai-worker', profile='runtime')
     state, attempt, step_count, elapsed, lateness = await_value(lambda: runtime.execute("""
