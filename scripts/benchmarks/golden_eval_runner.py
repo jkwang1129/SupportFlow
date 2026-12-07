@@ -838,6 +838,10 @@ def run_evaluation(
             else 0.0,
             "human_judge_calibration": calibration,
             "balanced_judge_calibration_v2": balanced_cal,
+            "live_golden_judge_coverage": {
+                "expected_cases": len(live_verdicts),
+                "completed_cases": sum(v.mode == "qwen-llm-judge" for v in live_verdicts.values()),
+            },
             "trace_node_coverage": {
                 "complete": trace_audit["complete"],
                 "coverage_rate": trace_audit["coverage_rate"],
@@ -893,6 +897,7 @@ def main() -> int:
     summary = report["summary"]
     bal = summary["balanced_judge_calibration_v2"]
     trace_coverage = summary["per_run_trace_coverage"]
+    live_judges = summary["live_golden_judge_coverage"]
     gate_ok = (
         summary["task_success_rate"] >= 0.90
         and summary["tool_call_success_rate"] is not None
@@ -900,6 +905,8 @@ def main() -> int:
         and summary["trace_node_coverage"]["coverage_rate"] == 1.0
         and trace_coverage["complete_traces"] == trace_coverage["expected_cases"]
         and trace_coverage["unmatched_trace_count"] == 0
+        and (not args.live_qwen or (live_judges["completed_cases"] == live_judges["expected_cases"]
+                                  and bal["live_fallbacks"] == 0))
         and bool(bal["calibration_valid"])
         and bal["exact_agreement_rate"] >= 0.85
         and bal["cohens_kappa"] is not None

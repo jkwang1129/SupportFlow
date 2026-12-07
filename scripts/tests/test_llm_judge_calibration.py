@@ -11,15 +11,26 @@ for _sub in ("lib", "benchmarks", "verify/fixtures"):
         _sys.path.insert(0, _p)
 
 import unittest
+from unittest.mock import patch
 
 from llm_judge_calibration import (
+    ModelCallFailure,
     compute_calibration_metrics,
     deterministic_rubric_judge,
     parse_judge_json,
+    run_calibration,
 )
 
 
 class LlmJudgeCalibrationTest(unittest.TestCase):
+    def test_provider_failure_cannot_pass_live_calibration_on_fallback_scores(self):
+        with patch("llm_judge_calibration.call_qwen_chat_sync", side_effect=ModelCallFailure("MODEL_AUTHORIZATION_DENIED")):
+            report = run_calibration(live_qwen=True, api_key="fixture-only")
+        self.assertFalse(report["gate_passed"])
+        self.assertEqual(0, report["metrics"]["live_completed"])
+        self.assertEqual(40, report["metrics"]["live_fallbacks"])
+        self.assertEqual({"MODEL_AUTHORIZATION_DENIED"}, {case["judge_error_code"] for case in report["cases"]})
+
     def test_deterministic_judge_scores_complete_partial_and_wrong_decisions(self):
         full = deterministic_rubric_judge(
             "GK-001",

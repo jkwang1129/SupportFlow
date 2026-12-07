@@ -19,7 +19,7 @@ for _sub in ("lib", "benchmarks", "verify/fixtures", "../ai-service"):
 import argparse
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -27,6 +27,7 @@ import re
 from time import perf_counter
 from typing import Any
 
+from ai.core.chat_transport import ModelCallFailure
 from ai.core.llm_chat import call_chat, message_content, provider_conf
 from rag_quality_dataset import canonical_digest, reject_duplicate_keys
 from rag_quality_provider import BASE_URL, MODEL, QwenGeneration, provider_usage, qwen_api_key
@@ -54,6 +55,7 @@ class JudgeVerdict:
     grounded: bool
     reason: str
     mode: str
+    error_code: str | None = None
 
 
 def deterministic_rubric_judge(
@@ -219,14 +221,16 @@ def live_qwen_judge_batch(
                 reason=reason,
                 mode="qwen-llm-judge",
             )
-        except Exception:  # noqa: BLE001
-            return deterministic_rubric_judge(
+        except Exception as failure:  # noqa: BLE001
+            fallback = deterministic_rubric_judge(
                 item["case_id"],
                 required_facts=item.get("required_facts", []),
                 expected_decision=item["expected_decision"],
                 candidate_answer=item["candidate_answer"],
                 candidate_decision=item["candidate_decision"],
             )
+            error_code = failure.code if isinstance(failure, ModelCallFailure) else "JUDGE_RESPONSE_INVALID"
+            return replace(fallback, error_code=error_code)
 
     workers = max(1, min(max_workers, 8))
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -316,8 +320,12 @@ def run_calibration(
     human_labels = [bool(item["human_pass"]) for item in cases]
     judge_labels = [v.passed for v in verdicts]
     metrics = compute_calibration_metrics(human_labels, judge_labels)
+    live_completed = sum(v.mode == "qwen-llm-judge" for v in verdicts)
+    if live_qwen:
+        metrics.update(live_completed=live_completed, live_fallbacks=len(verdicts) - live_completed)
     gate_passed = (
-        bool(metrics["calibration_valid"])
+        (not live_qwen or live_completed == len(verdicts))
+        and bool(metrics["calibration_valid"])
         and metrics["exact_agreement_rate"] >= 0.85
         and metrics["cohens_kappa"] is not None
         and metrics["cohens_kappa"] >= 0.70
@@ -336,6 +344,8 @@ def run_calibration(
                 "human_pass": bool(item["human_pass"]),
                 "judge_pass": verdict.passed,
                 "judge_score": verdict.score,
+                "judge_mode": verdict.mode,
+                "judge_error_code": verdict.error_code,
                 "failure_mode": item.get("failure_mode"),
                 "reason": verdict.reason,
             }
