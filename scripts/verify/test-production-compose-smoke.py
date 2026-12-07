@@ -420,7 +420,7 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
                    ops_schedule: bool, agent_routing: bool, session_state: bool, worker_recovery: bool,
                    side_effect_recovery: bool, model_failure: bool, api_model_failure: bool,
                    security_isolation: bool, cost_governance: bool, runtime_lifecycle: bool,
-                   wechat_channel: bool = False, mail_channel: bool = False) -> None:
+                   wechat_channel: bool = False, mail_channel: bool = False, phone_channel: bool = False) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -463,6 +463,20 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
             service = services.setdefault(name, {})
             environment = {**service.get('environment', {}), **settings.get('environment', {})}
             service.update(settings, environment=environment)
+    if phone_channel:
+        from fixtures.compose_phone_fixture import HOST, PORT
+        script = '/tmp/compose_phone_fixture.py'
+        services[HOST] = {
+            'image': f'{image_project or project}-ai-service',
+            'healthcheck': {'disable': True},
+            'command': ['python', script],
+            'environment': {'SUPPORTFLOW_AI_CUSTOMER_SECRET': '${SUPPORTFLOW_AI_CUSTOMER_SECRET:?}'},
+            'volumes': [{'type': 'bind', 'source': str(Path(__file__).resolve().parent / 'fixtures/compose_phone_fixture.py'),
+                         'target': script, 'read_only': True}],
+            'networks': ['supportflow-internal'],
+        }
+        services.setdefault('customer-service', {}).setdefault('environment', {})[
+            'SUPPORTFLOW_AI_SPEECH_URL'] = f'http://{HOST}:{PORT}'
     if monitoring:
         services['prometheus'] = {'ports': ['127.0.0.1::9090'], 'networks': ['supportflow-internal', 'smoke-edge']}
     if (monitoring or worker_recovery or model_failure or api_model_failure or security_isolation or cost_governance
@@ -543,7 +557,7 @@ def run(project: str, directory: Path, image_project: str | None,
         agent_routing: bool, session_state: bool, knowledge_release: bool, agent_loop: bool,
         hitl: bool, worker_recovery: bool, side_effect_recovery: bool, model_failure: bool,
         api_model_failure: bool, security_isolation: bool, cost_governance: bool, runtime_lifecycle: bool,
-        wechat_channel: bool = False, mail_channel: bool = False) -> dict:
+        wechat_channel: bool = False, mail_channel: bool = False, phone_channel: bool = False) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
@@ -551,7 +565,7 @@ def run(project: str, directory: Path, image_project: str | None,
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
                    realtime_feed, ops_schedule, agent_routing, session_state, worker_recovery, side_effect_recovery,
                    model_failure, api_model_failure, security_isolation, cost_governance, runtime_lifecycle,
-                   wechat_channel, mail_channel)
+                   wechat_channel, mail_channel, phone_channel)
     environment = test_environment()
     if wechat_channel:
         environment['SUPPORTFLOW_SMOKE_WECHAT_APP_SECRET'] = secrets.token_hex(24)
@@ -722,6 +736,9 @@ def run(project: str, directory: Path, image_project: str | None,
                 from fixtures.compose_mail_fixture import verify_mail_channels
                 mail_evidence = verify_mail_channels(client, docker, port, directory, passwords, dsn,
                                                      ((tenant, tenant_code), (control, control_code)))
+            if phone_channel:
+                from fixtures.compose_phone_fixture import verify_phone_channels
+                phone_evidence = verify_phone_channels(client, dsn, ((tenant, tenant_code), (control, control_code)))
             with psycopg.connect(dbname='customer_db', **dsn) as customer:
                 rows = customer.execute(
                     'SELECT session_no, run_id FROM agent_event_outbox WHERE tenant_code=%s AND session_no IN (%s, %s)',
@@ -947,6 +964,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['wechat_channels'] = wechat_evidence
         if mail_channel:
             result['mail_channels'] = mail_evidence
+        if phone_channel:
+            result['phone_channels'] = phone_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -1003,6 +1022,7 @@ def main():
     parser.add_argument('--runtime-lifecycle', action='store_true', help='Verify runtime deadlines and operator dead-letter recovery')
     parser.add_argument('--wechat-channel', action='store_true', help='Verify callback-to-reply through a local WeChat protocol fixture')
     parser.add_argument('--mail-channel', action='store_true', help='Verify IMAPS and SMTPS through a local TLS mailbox fixture')
+    parser.add_argument('--phone-channel', action='store_true', help='Verify hotline callbacks and signed speech protocol calls')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -1017,7 +1037,8 @@ def main():
                      options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release,
                      options.agent_loop, options.hitl, options.worker_recovery, options.side_effect_recovery,
                      options.model_failure, options.api_model_failure, options.security_isolation,
-                     options.cost_governance, options.runtime_lifecycle, options.wechat_channel, options.mail_channel)
+                     options.cost_governance, options.runtime_lifecycle, options.wechat_channel, options.mail_channel,
+                     options.phone_channel)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)

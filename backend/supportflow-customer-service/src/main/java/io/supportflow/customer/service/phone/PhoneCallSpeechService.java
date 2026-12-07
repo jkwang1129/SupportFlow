@@ -77,11 +77,6 @@ public class PhoneCallSpeechService {
 
     /** 提交一个转写任务（不阻塞 webhook）；入队失败也要留痕，不能静默丢 */
     public void transcribeLater(Channel channel, String callId, String recordingUrl) {
-        if (recordingUrl == null || recordingUrl.isBlank()) {
-            TenantContext.run(channel.getTenantCode(), () ->
-                    phoneCallService.markAsr(channel, callId, false, "", "话务侧没有回传录音地址"));
-            return;
-        }
         try {
             executor.execute(() -> transcribe(channel, callId, recordingUrl));
         } catch (RejectedExecutionException e) {
@@ -116,6 +111,10 @@ public class PhoneCallSpeechService {
     /** 真的下载 + 识别 + 回填（租户已由调用方绑进作用域） */
     private void transcribeInTenant(Channel channel, String callId, String recordingUrl,
                                     String tenantCode) {
+        if (recordingUrl == null || recordingUrl.isBlank()) {
+            phoneCallService.markAsr(channel, callId, false, "", "话务侧没有回传录音地址");
+            return;
+        }
         byte[] audio;
         try {
             audio = download(recordingUrl);

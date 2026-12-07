@@ -152,10 +152,10 @@ jobs:
         run: >-
           python scripts/verify/test-production-compose-smoke.py --image-project supportflow-ci --wechat-channel
           --output .local/verification/production-compose-wechat.json
-      - name: Verify IMAPS, SMTPS, durable receipt recovery and tenant isolation
+      - name: Verify mail recovery, hotline callbacks and signed speech protocols
         run: >-
-          python scripts/verify/test-production-compose-smoke.py --image-project supportflow-ci --mail-channel
-          --output .local/verification/production-compose-mail.json
+          python scripts/verify/test-production-compose-smoke.py --image-project supportflow-ci --mail-channel --phone-channel
+          --output .local/verification/production-compose-native-channels.json
       - name: Verify signed sandbox payments and reconciled plan activation
         run: >-
           python scripts/verify/test-alipay-sandbox-compose.py

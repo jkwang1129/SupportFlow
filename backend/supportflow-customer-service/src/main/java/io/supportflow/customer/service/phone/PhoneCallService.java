@@ -12,6 +12,7 @@ import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -42,10 +43,24 @@ public class PhoneCallService {
 
     private final ChannelCallRecordMapper callMapper;
     private final SnowflakeIdGenerator idGenerator;
+    private final JdbcTemplate jdbc;
 
-    public PhoneCallService(ChannelCallRecordMapper callMapper, SnowflakeIdGenerator idGenerator) {
+    public PhoneCallService(ChannelCallRecordMapper callMapper, SnowflakeIdGenerator idGenerator, JdbcTemplate jdbc) {
         this.callMapper = callMapper;
         this.idGenerator = idGenerator;
+        this.jdbc = jdbc;
+    }
+
+    /** Serialize call updates using the same tenant/call key as the unique constraint. */
+    public void lockCall(Channel channel, String callId) {
+        jdbc.query("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", row -> {},
+                "customer-phone:" + channel.getTenantCode() + ":" + callId);
+        ChannelCallRecord current = callMapper.selectOne(Wrappers.<ChannelCallRecord>lambdaQuery()
+                .eq(ChannelCallRecord::getTenantCode, channel.getTenantCode())
+                .eq(ChannelCallRecord::getCallId, callId));
+        if (current != null && !channel.getId().equals(current.getChannelId())) {
+            throw new BizException(40901, "呼叫编号已被使用");
+        }
     }
 
     /** 呼入：没有记录就建一条（状态=呼入中），已有就补上会话与客户信息 */
@@ -73,7 +88,7 @@ public class PhoneCallService {
                     .deleted(false)
                     .build();
             callMapper.insert(row);
-            log.info("400 通话记录已建 tenant={} callId={} caller={}", channel.getTenantCode(), callId, caller);
+            log.info("400 通话记录已建 tenant={} channelId={}", channel.getTenantCode(), channel.getId());
             return row;
         }
         update(channel, callId, wrapper -> wrapper
@@ -277,20 +292,14 @@ public class PhoneCallService {
     }
 
     /** 按呼叫号查记录（可能为 null）：挂机事件用它判断"这条通话是不是已经建过单" */
-    public ChannelCallRecord detailOf(String tenantCode, String callId) {
-        if (tenantCode == null || callId == null || callId.isBlank()) {
-            return null;
-        }
-        return callMapper.selectOne(Wrappers.<ChannelCallRecord>lambdaQuery()
-                .eq(ChannelCallRecord::getTenantCode, tenantCode)
-                .eq(ChannelCallRecord::getCallId, callId)
-                .eq(ChannelCallRecord::getDeleted, false)
-                .last("LIMIT 1"));
+    public ChannelCallRecord detailOf(Channel channel, String callId) {
+        return find(channel, callId);
     }
 
     private ChannelCallRecord find(Channel channel, String callId) {
         return callMapper.selectOne(Wrappers.<ChannelCallRecord>lambdaQuery()
                 .eq(ChannelCallRecord::getTenantCode, channel.getTenantCode())
+                .eq(ChannelCallRecord::getChannelId, channel.getId())
                 .eq(ChannelCallRecord::getCallId, callId)
                 .eq(ChannelCallRecord::getDeleted, false)
                 .last("LIMIT 1"));
@@ -300,6 +309,7 @@ public class PhoneCallService {
                         Consumer<LambdaUpdateWrapper<ChannelCallRecord>> customizer) {
         LambdaUpdateWrapper<ChannelCallRecord> wrapper = Wrappers.lambdaUpdate(ChannelCallRecord.class)
                 .eq(ChannelCallRecord::getTenantCode, channel.getTenantCode())
+                .eq(ChannelCallRecord::getChannelId, channel.getId())
                 .eq(ChannelCallRecord::getCallId, callId)
                 .set(ChannelCallRecord::getUpdateTime, LocalDateTime.now());
         customizer.accept(wrapper);

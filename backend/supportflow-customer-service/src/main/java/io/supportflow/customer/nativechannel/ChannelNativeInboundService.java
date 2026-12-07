@@ -30,10 +30,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import io.supportflow.customer.service.phone.PhoneCallService;
 import io.supportflow.customer.service.phone.PhoneCallSpeechService;
@@ -192,11 +195,13 @@ public class ChannelNativeInboundService {
     // ─────────────────────────────────────────────────────────── 400 热线
 
     /** 呼叫事件：incoming 呼入 / dtmf 按键 / hangup 挂机 */
+    @Transactional
     public PhoneEventResultVO phoneEvent(Channel channel, PhoneEvent event) {
         if (event.callId() == null || event.callId().isBlank()) {
             throw new BizException(40001, "缺少 callId");
         }
-        String type = event.event() == null ? "" : event.event().trim().toLowerCase();
+        String type = event.event() == null ? "" : event.event().trim().toLowerCase(Locale.ROOT);
+        phoneCallService.lockCall(channel, event.callId());
         if (!markProcessed(channel, "phone:" + event.callId() + ":" + type + ":" + str(event.digits()),
                 ChannelIdentityService.TYPE_PHONE, "phone_" + type)) {
             return PhoneEventResultVO.duplicated("这个呼叫事件已经处理过（callId + 事件 幂等）");
@@ -265,7 +270,12 @@ public class ChannelNativeInboundService {
                 phoneCallService.start(channel, event.callId(), caller, null, null, null);
                 phoneCallService.markRecording(channel, event.callId(), event.recordingUrl());
                 // 转写异步做（下载 + 识别可能十几秒），webhook 立刻返回，别让话务侧等超时重推
-                phoneCallSpeechService.transcribeLater(channel, event.callId(), event.recordingUrl());
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCommit() {
+                        phoneCallSpeechService.transcribeLater(channel, event.callId(), event.recordingUrl());
+                    }
+                });
                 yield PhoneEventResultVO.recording(event.recordingUrl());
             }
             // 未接通：未接 / 客户放弃 / 线路异常——只留记录，不建单（否则工单里全是空电话）
@@ -292,7 +302,7 @@ public class ChannelNativeInboundService {
                         SessionService.SENDER_SYSTEM, null, SessionService.MSG_TYPE_TEXT,
                         summary, SessionService.VISIBLE_ALL, "phone-summary-" + event.callId());
                 // 一条通话只建一张工单：重试/重复的挂机事件（callId+hangup 幂等之外的情况）不会再建
-                ChannelCallRecord existing = phoneCallService.detailOf(channel.getTenantCode(), event.callId());
+                ChannelCallRecord existing = phoneCallService.detailOf(channel, event.callId());
                 TicketVO ticket = existing != null && existing.getTicketNo() != null
                         ? null
                         : ticketService.createFromChannel(channel.getTenantCode(), channel.getName(),
