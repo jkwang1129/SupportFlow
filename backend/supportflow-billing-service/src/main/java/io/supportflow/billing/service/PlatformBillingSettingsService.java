@@ -42,6 +42,9 @@ public class PlatformBillingSettingsService {
     @Value("${SUPPORTFLOW_BILLING_ALLOW_SIMULATED_PAYMENTS:false}")
     private boolean simulatedPayments;
 
+    @Value("${supportflow.billing.alipay.sandbox.enabled:false}")
+    private boolean alipaySandboxEnabled;
+
     public boolean simulatedPaymentsEnabled() {
         return simulatedPayments;
     }
@@ -293,7 +296,7 @@ public class PlatformBillingSettingsService {
                 mask(wechat == null ? null : wechat.getMerchantId()),
                 corpAccount.accountName(), corpAccount.accountNo(), corpAccount.bankName(),
                 corpAccount.accountNo() != null && !corpAccount.accountNo().isBlank(),
-                alipay != null || wechat != null || corp != null, simulatedPayments);
+                alipay != null || wechat != null || corp != null, simulatedPayments, alipaySandboxEnabled);
     }
 
     /**

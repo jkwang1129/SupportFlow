@@ -10,5 +10,6 @@ public record ConsolePaymentConfigVO(Boolean alipayEnabled, Boolean wechatEnable
                                      Boolean onlinePayEnabled, String alipayMerchantId,
                                      String wechatMerchantId, String corpAccountName,
                                      String corpAccountNo, String corpBankName,
-                                     Boolean corpEnabled, Boolean configured, boolean simulatedPaymentsEnabled) {
+                                     Boolean corpEnabled, Boolean configured, boolean simulatedPaymentsEnabled,
+                                     boolean alipaySandboxEnabled) {
 }

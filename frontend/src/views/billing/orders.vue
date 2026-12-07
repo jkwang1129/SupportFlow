@@ -226,6 +226,7 @@ function continuePay(row: BillingOrderItem) {
       planId: row.planId,
       cycle: String(row.cycle),
       amount: String(row.amount ?? ''),
+      payMethod: row.payMethod == null ? undefined : String(row.payMethod),
     },
   })
 }

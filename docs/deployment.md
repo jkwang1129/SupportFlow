@@ -81,7 +81,21 @@ AI API 的文本备用路由按租户和业务场景配置。将 `SUPPORTFLOW_AI
 
 提升备用节点前，先隔离旧主库的写路径，确认旧主无法接收写入。记录最近确认的业务事务和复制位置。提升后重新检查 Java 和 Python 的读写、队列与计费状态。重建旧节点为备用库并验证新时间线的复制；若要在无同步备库时恢复写入，先确认当时采用的可用性和数据恢复目标。[PostgreSQL 17 流复制](https://www.postgresql.org/docs/17/warm-standby.html) · [pgJDBC 多主机连接](https://jdbc.postgresql.org/documentation/use/)
 
-## 7. 本地验证入口
+## 7. 支付宝沙箱联调
+
+基础生产编排默认关闭支付宝沙箱。沙箱使用测试应用、测试卖家账号和买家测试客户端。应用私钥采用 RSA2 PKCS#8 格式，使用支付宝沙箱公钥验签。网关从沙箱应用控制台获取。 [支付宝沙箱接入指南](https://open.alipay.com/paymentServicer/paymentProvider.htm)
+
+1. 在预生产配置中设置 `SUPPORTFLOW_ALIPAY_SANDBOX_APP_ID`、`SUPPORTFLOW_ALIPAY_SANDBOX_SELLER_ID`、`SUPPORTFLOW_ALIPAY_SANDBOX_GATEWAY` 和 `SUPPORTFLOW_ALIPAY_SANDBOX_NOTIFY_URL`。回调 URL 使用公网 HTTPS，路径为 `/api/billing/public/alipay-sandbox/notify`。只将该公开回调通过代理交给 Gateway，并确认供应商请求可以直接抵达该地址。
+2. 将私钥和支付宝公钥分别配置为 `SUPPORTFLOW_ALIPAY_SANDBOX_APP_PRIVATE_KEY_PATH` 和 `SUPPORTFLOW_ALIPAY_SANDBOX_PLATFORM_PUBLIC_KEY_PATH` 指向的文件。部署环境限制宿主机文件权限，并检查容器内 UID `10001` 能读取挂载文件。
+3. 在执行常规迁移并完成服务就绪检查后，叠加沙箱编排，在平台支付设置中启用支付宝。企业管理员创建付费订单并通过沙箱买家客户端扫码。保存沙箱订单号、支付宝交易号、订单金额、到账流水及套餐生效回执。
+
+```bash
+docker compose --env-file .env.preproduction -f compose.production.yaml -f compose.alipay-sandbox.yaml up -d billing-service
+```
+
+回调未到时，平台管理员可向 `POST /api/billing/orders/{orderNo}/alipay-sandbox/reconcile?tenantCode=<租户>` 发起一次主动查询。查证到账后仍按同一结算流程处理。通过平台支付开关停止新沙箱收款期间，保留适配器和原密钥以接收已有订单的回调和核销。回滚到首个支持沙箱的镜像之前，先关闭新收款，核对已有沙箱订单与待生效任务均已收敛，并保留新旧版本共用的迁移记录。 [支付宝异步通知说明](https://aipay.alipay.com/article/2814)
+
+## 8. 本地验证入口
 
 客服服务、AI API、回复 Worker 和审批 Worker 使用 `SUPPORTFLOW_OTEL_TRACES_ENDPOINT` 指定完整的 OTLP/HTTP 接收地址。变量缺省为空。采用随仓库提供的 Collector 时，将该地址设为 `http://otel-collector:4318/v1/traces`，并为 Collector 配置 `SUPPORTFLOW_OTEL_EXPORTER_TRACES_ENDPOINT`，填写追踪后端的完整 OTLP/HTTP 地址。叠加 `compose.telemetry.yaml` 后启用 `telemetry` Profile。Collector 仅在 Compose 网络监听，Java 与 Python 服务分别使用有界批处理队列。启用 Langfuse 时，Python 同一 Span 在两条导出链路上使用相同的 W3C Trace ID、Span ID 与父节点 ID。
 

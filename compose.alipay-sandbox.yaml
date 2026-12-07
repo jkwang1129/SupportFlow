@@ -1,0 +1,19 @@
+services:
+  billing-service:
+    environment:
+      SUPPORTFLOW_BILLING_ALIPAY_SANDBOX_ENABLED: "true"
+      SUPPORTFLOW_ALIPAY_SANDBOX_APP_ID: ${SUPPORTFLOW_ALIPAY_SANDBOX_APP_ID:?Set the sandbox app ID}
+      SUPPORTFLOW_ALIPAY_SANDBOX_SELLER_ID: ${SUPPORTFLOW_ALIPAY_SANDBOX_SELLER_ID:?Set the sandbox seller ID}
+      SUPPORTFLOW_ALIPAY_SANDBOX_GATEWAY: ${SUPPORTFLOW_ALIPAY_SANDBOX_GATEWAY:-https://openapi-sandbox.dl.alipaydev.com/gateway.do}
+      SUPPORTFLOW_ALIPAY_SANDBOX_NOTIFY_URL: ${SUPPORTFLOW_ALIPAY_SANDBOX_NOTIFY_URL:?Set the public sandbox callback URL}
+      SUPPORTFLOW_ALIPAY_SANDBOX_PRIVATE_KEY_FILE: /run/secrets/alipay_sandbox_app_private_key
+      SUPPORTFLOW_ALIPAY_SANDBOX_PUBLIC_KEY_FILE: /run/secrets/alipay_sandbox_platform_public_key
+    secrets:
+      - alipay_sandbox_app_private_key
+      - alipay_sandbox_platform_public_key
+
+secrets:
+  alipay_sandbox_app_private_key:
+    file: ${SUPPORTFLOW_ALIPAY_SANDBOX_APP_PRIVATE_KEY_PATH:?Set the mounted sandbox private key path}
+  alipay_sandbox_platform_public_key:
+    file: ${SUPPORTFLOW_ALIPAY_SANDBOX_PLATFORM_PUBLIC_KEY_PATH:?Set the mounted sandbox public key path}

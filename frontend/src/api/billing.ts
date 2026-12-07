@@ -188,6 +188,7 @@ export function createOrder(body: { planId: string; cycle: number; tenantCode?: 
  */
 export interface ConsolePaymentConfig {
   simulatedPaymentsEnabled?: boolean
+  alipaySandboxEnabled?: boolean
   onlinePayEnabled: boolean
   alipayEnabled: boolean
   wechatEnabled: boolean
@@ -202,6 +203,22 @@ export interface ConsolePaymentConfig {
 
 export function fetchConsolePaymentConfig(): Promise<ConsolePaymentConfig> {
   return request<ConsolePaymentConfig>({ url: '/billing/payment-config', method: 'get' })
+}
+
+export interface AlipaySandboxCheckout {
+  orderNo: string
+  amount: number
+  orderStatus: number
+  qrCode: string | null
+  activationStatus: 'PENDING' | 'APPLIED' | 'SUPERSEDED' | null
+}
+
+export function startAlipaySandbox(orderNo: string): Promise<AlipaySandboxCheckout> {
+  return request({ url: `/billing/orders/${encodeURIComponent(orderNo)}/alipay-sandbox`, method: 'post' })
+}
+
+export function fetchAlipaySandbox(orderNo: string, silent = false): Promise<AlipaySandboxCheckout> {
+  return request({ url: `/billing/orders/${encodeURIComponent(orderNo)}/alipay-sandbox`, method: 'get', silent })
 }
 
 /** 确认收款 / 支付成功：套餐立即生效并同步限流配额 */

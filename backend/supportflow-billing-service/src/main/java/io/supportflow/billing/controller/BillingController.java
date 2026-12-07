@@ -290,7 +290,7 @@ public class BillingController {
     }
 
     /** 企业侧只能看自己的；平台账号必须显式给 tenantCode */
-    private static String resolveTenant(LoginUser user, String tenantCode) {
+    static String resolveTenant(LoginUser user, String tenantCode) {
         if (user.userType() == 1) {
             if (tenantCode == null || tenantCode.isBlank()) {
                 throw new BizException(40001, "平台账号查看租户数据时必须指定 tenantCode");
@@ -304,7 +304,7 @@ public class BillingController {
         return user.tenantCode();
     }
 
-    private static void requirePlatform(LoginUser user) {
+    static void requirePlatform(LoginUser user) {
         if (user == null || user.userType() != 1) {
             throw new BizException(40302, "只有平台管理员能看平台计费数据");
         }

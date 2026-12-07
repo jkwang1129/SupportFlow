@@ -124,7 +124,7 @@
 
           <div class="actions">
             <el-button @click="step = 0">上一步</el-button>
-            <el-button type="primary" size="large" @click="step = 2">去支付 {{ amountText(payableAmount) }}</el-button>
+            <el-button type="primary" size="large" :loading="submitting" @click="beginPayment">去支付 {{ amountText(payableAmount) }}</el-button>
           </div>
         </el-card>
 
@@ -132,7 +132,7 @@
         <el-card v-else-if="step === 2" shadow="never">
           <template #header>
             <div class="card-head">
-              <span class="card-title">{{ payMethod === 3 ? '对公转账' : '模拟支付' }}</span>
+              <span class="card-title">{{ sandboxPayment ? '支付宝沙箱' : payMethod === 3 ? '对公转账' : '模拟支付' }}</span>
               <span class="muted">应付 {{ amountText(payableAmount) }}</span>
             </div>
           </template>
@@ -145,6 +145,22 @@
             :closable="false"
             title="免费套餐无需支付，点下方按钮直接开通"
           />
+
+          <div v-else-if="sandboxPayment" class="qr-wrap">
+            <div v-if="sandboxQrImage" class="qr-box">
+              <img :src="sandboxQrImage" width="192" height="192" alt="支付宝沙箱付款二维码" />
+            </div>
+            <div class="qr-side">
+              <div class="qr-title" aria-live="polite">
+                {{ sandboxStatus === 'PENDING' ? '付款已确认，套餐生效中' : '请用支付宝沙箱 App 扫码' }}
+              </div>
+              <div class="qr-amount">{{ amountText(payableAmount) }}</div>
+              <el-button v-if="!sandboxQrImage && sandboxStatus === null && payConfig?.alipayEnabled"
+                         type="primary" :loading="submitting" @click="startSandbox">生成二维码</el-button>
+              <el-button :loading="checkingSandbox" @click="refreshSandbox()">查询支付状态</el-button>
+              <el-button text @click="router.push('/modules/orders')">返回我的订单</el-button>
+            </div>
+          </div>
 
           <div v-else-if="payMethod !== 3 && simulatedPayments" class="qr-wrap">
             <div class="qr-box">
@@ -203,19 +219,16 @@
             <el-icon :size="56" class="result-icon">
               <component :is="paidOk ? CircleCheckFilled : CircleCloseFilled" />
             </el-icon>
-            <div class="result-title">{{ paidOk ? '支付成功，套餐已生效' : '支付未完成' }}</div>
-            <div class="result-sub" v-if="paidOk">
+            <div class="result-title">{{ sandboxStatus === 'SUPERSEDED' ? '付款已确认，当前套餐保持有效' : paidOk ? '支付成功，套餐已生效' : '支付未完成' }}</div>
+            <div class="result-sub" v-if="paidOk && sandboxStatus !== 'SUPERSEDED'">
               {{ plan.planName }} · {{ cycle === 1 ? '年付' : '月付' }} · 到期 {{ dateText(resultExpire) }}
             </div>
-            <div class="result-sub" v-else>{{ errorMessage || '支付未完成，订单仍在「我的订单」里，可继续支付' }}</div>
+            <div class="result-sub" v-else-if="!paidOk">{{ errorMessage || '支付未完成，订单仍在「我的订单」里，可继续支付' }}</div>
 
             <el-descriptions :column="2" border class="result-detail">
               <el-descriptions-item label="订单号">{{ orderNo }}</el-descriptions-item>
               <el-descriptions-item label="支付金额">{{ amountText(payableAmount) }}</el-descriptions-item>
               <el-descriptions-item label="支付方式">{{ currentMethod.name }}</el-descriptions-item>
-              <el-descriptions-item label="限流配额">
-                {{ paidOk ? `${plan.quotaRobotSessions * 10} QPS` : '未生效' }}
-              </el-descriptions-item>
             </el-descriptions>
 
             <div class="actions center">
@@ -255,7 +268,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { toDataURL } from 'qrcode'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { errorMessage as showErrorMessage } from '../../utils/message'
@@ -270,11 +284,14 @@ import {
 } from '@element-plus/icons-vue'
 import {
   createOrder,
+  fetchAlipaySandbox,
   fetchConsolePaymentConfig,
   fetchPlans,
   fetchUsage,
   money,
   payOrder,
+  startAlipaySandbox,
+  type AlipaySandboxCheckout,
   type ConsolePaymentConfig,
   type PlanItem,
   type UsageView,
@@ -299,6 +316,14 @@ const orderAmount = ref(0)
 const paidOk = ref(false)
 const errorMessage = ref('')
 const resultExpire = ref<string | null>(null)
+const sandboxPayment = computed(() => payMethod.value === 1 && payConfig.value?.alipaySandboxEnabled === true)
+const sandboxStatus = ref<AlipaySandboxCheckout['activationStatus']>(null)
+const sandboxQrImage = ref('')
+const checkingSandbox = ref(false)
+let sandboxCode: string | null = null
+let pollTimer: number | undefined
+let pollsRemaining = 40
+let disposed = false
 
 /**
  * 支付方式。
@@ -309,11 +334,12 @@ const resultExpire = ref<string | null>(null)
 const payMethods = computed(() => [
   {
     id: 1,
-    name: '支付宝',
-    desc: simulatedPayments.value && payConfig.value?.alipayEnabled ? '本地模拟支付' : '当前不可用',
+    name: payConfig.value?.alipaySandboxEnabled ? '支付宝沙箱' : '支付宝',
+    desc: payConfig.value?.alipaySandboxEnabled && payConfig.value?.alipayEnabled
+      ? '沙箱扫码支付' : simulatedPayments.value && payConfig.value?.alipayEnabled ? '本地模拟支付' : '当前不可用',
     icon: Wallet,
     iconClass: 'pm-blue',
-    enabled: simulatedPayments.value && payConfig.value?.alipayEnabled === true,
+    enabled: (payConfig.value?.alipaySandboxEnabled === true || simulatedPayments.value) && payConfig.value?.alipayEnabled === true,
   },
   {
     id: 2,
@@ -436,6 +462,71 @@ async function submitOrder() {
   }
 }
 
+async function beginPayment() {
+  if (payableAmount.value <= 0) {
+    await confirmPaid()
+    return
+  }
+  step.value = 2
+  if (sandboxPayment.value) await startSandbox()
+}
+
+async function applySandboxCheckout(checkout: AlipaySandboxCheckout) {
+  if (disposed || orderNo.value !== checkout.orderNo) return
+  orderAmount.value = Number(checkout.amount)
+  sandboxStatus.value = checkout.activationStatus
+  if (checkout.qrCode !== sandboxCode) {
+    sandboxCode = checkout.qrCode
+    sandboxQrImage.value = sandboxCode ? await toDataURL(sandboxCode, { width: 192, margin: 2 }) : ''
+  }
+  if (checkout.activationStatus === 'APPLIED' || checkout.activationStatus === 'SUPERSEDED') {
+    window.clearTimeout(pollTimer)
+    paidOk.value = true
+    step.value = 3
+    if (checkout.activationStatus === 'APPLIED') {
+      try {
+        resultExpire.value = (await fetchUsage()).planExpireTime ?? null
+      } catch {
+        resultExpire.value = null
+      }
+    }
+  }
+}
+
+function scheduleSandboxRefresh() {
+  window.clearTimeout(pollTimer)
+  if (disposed || step.value !== 2 || !sandboxPayment.value || pollsRemaining <= 0) return
+  pollTimer = window.setTimeout(async () => {
+    pollsRemaining--
+    await refreshSandbox(true)
+    scheduleSandboxRefresh()
+  }, 3000)
+}
+
+async function startSandbox() {
+  submitting.value = true
+  try {
+    await applySandboxCheckout(await startAlipaySandbox(orderNo.value))
+    scheduleSandboxRefresh()
+  } catch (error) {
+    showErrorMessage(error, '支付宝沙箱下单暂不可用')
+  } finally {
+    submitting.value = false
+  }
+}
+
+async function refreshSandbox(silent = false) {
+  if (checkingSandbox.value) return
+  checkingSandbox.value = true
+  try {
+    await applySandboxCheckout(await fetchAlipaySandbox(orderNo.value, silent))
+  } catch (error) {
+    if (!silent) showErrorMessage(error, '暂时无法查询支付状态')
+  } finally {
+    checkingSandbox.value = false
+  }
+}
+
 /** ③ → 确认已付款：调用支付接口让套餐生效 */
 async function confirmPaid() {
   if (!plan.value || !orderNo.value) return
@@ -488,10 +579,20 @@ async function load() {
   if (orderNo.value) {
     orderAmount.value = orderAmount.value || amount.value
     step.value = 1
+    if (String(query.payMethod ?? '') === '1' && payConfig.value?.alipaySandboxEnabled) {
+      payMethod.value = 1
+      step.value = 2
+      await refreshSandbox(true)
+      scheduleSandboxRefresh()
+    }
   }
 }
 
 onMounted(load)
+onBeforeUnmount(() => {
+  disposed = true
+  window.clearTimeout(pollTimer)
+})
 </script>
 
 <style scoped>
