@@ -152,6 +152,10 @@ jobs:
         run: >-
           python scripts/verify/test-production-compose-smoke.py --image-project supportflow-ci --wechat-channel
           --output .local/verification/production-compose-wechat.json
+      - name: Verify authenticated IMAPS, SMTPS and per-tenant mail deduplication
+        run: >-
+          python scripts/verify/test-production-compose-smoke.py --image-project supportflow-ci --mail-channel
+          --output .local/verification/production-compose-mail.json
       - name: Verify signed sandbox payments and reconciled plan activation
         run: >-
           python scripts/verify/test-alipay-sandbox-compose.py
