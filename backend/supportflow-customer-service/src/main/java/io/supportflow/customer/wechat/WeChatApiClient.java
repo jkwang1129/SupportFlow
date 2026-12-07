@@ -1,6 +1,7 @@
 package io.supportflow.customer.wechat;
 
 import io.supportflow.common.exception.BizException;
+import io.supportflow.common.logging.LogSanitizer;
 import io.supportflow.customer.dto.wechat.TokenResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -11,6 +12,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
+import java.io.IOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -73,7 +75,7 @@ public class WeChatApiClient {
         body.putObject("text").put("content", content);
         JsonNode node = read(transport.post(base + "/cgi-bin/message/custom/send?access_token=" + accessToken,
                 body.toString()), "发送客服消息");
-        log.info("微信客服消息已发送 openid={} 长度={}", openid, content == null ? 0 : content.length());
+        log.info("微信客服消息已发送 openid={} 长度={}", LogSanitizer.maskId(openid), content == null ? 0 : content.length());
         if (node.has("msgid")) {
             log.debug("微信客服消息 msgid={}", node.path("msgid").asText());
         }
@@ -110,7 +112,7 @@ public class WeChatApiClient {
         JsonNode node = read(transport.post(
                 base + "/cgi-bin/message/subscribe/send?access_token=" + accessToken,
                 payload.toString()), "发送订阅消息");
-        log.info("小程序订阅消息已发送 openid={} templateId={}", openid, templateId);
+        log.info("小程序订阅消息已发送 openid={} templateId={}", LogSanitizer.maskId(openid), templateId);
         if (node.has("msgid")) {
             log.debug("小程序订阅消息 msgid={}", node.path("msgid").asText());
         }
@@ -140,21 +142,22 @@ public class WeChatApiClient {
     private JsonNode read(String response, String action) {
         try {
             JsonNode node = mapper.readTree(response == null ? "" : response);
+            if (node == null || !node.isObject()) {
+                throw new IllegalArgumentException("Expected a JSON object");
+            }
             int errcode = node.path("errcode").asInt(0);
             if (errcode != 0) {
                 // 常见错误码补一句"该怎么办"：订阅消息最常见的是没订阅、模板不对，
                 // 光看 errcode=43101 没人知道要做什么
                 String hint = subscribeErrorHint(errcode);
                 throw new WeChatApiException(errcode, "微信接口报错（" + action + "）：errcode=" + errcode
-                        + " errmsg=" + node.path("errmsg").asText()
                         + (hint == null ? "" : "；" + hint));
             }
             return node;
         } catch (BizException e) {
             throw e;
         } catch (Exception e) {
-            throw new BizException(50002, "微信接口返回无法解析（" + action + "）："
-                    + String.valueOf(response).substring(0, Math.min(120, String.valueOf(response).length())));
+            throw new BizException(50002, "微信接口返回无法解析（" + action + "）");
         }
     }
 
@@ -166,23 +169,34 @@ public class WeChatApiClient {
 
         @Override
         public String get(String url) {
-            return send(HttpRequest.newBuilder(URI.create(url)).GET().build());
+            return send(request(url).GET().build());
         }
 
         @Override
         public String post(String url, String jsonBody) {
-            return send(HttpRequest.newBuilder(URI.create(url))
+            return send(request(url)
                     .header("Content-Type", "application/json; charset=utf-8")
                     .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
                     .build());
+        }
+
+        private static HttpRequest.Builder request(String url) {
+            try {
+                return HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(5));
+            } catch (IllegalArgumentException e) {
+                throw new BizException(50002, "微信接口请求地址无效");
+            }
         }
 
         private String send(HttpRequest request) {
             try {
                 HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
                 return response.body();
-            } catch (Exception e) {
-                throw new BizException(50002, "调用微信接口失败：" + e.getMessage());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new BizException(50002, "调用微信接口被中断");
+            } catch (IOException e) {
+                throw new BizException(50002, "调用微信接口失败（" + e.getClass().getSimpleName() + "）");
             }
         }
     }
