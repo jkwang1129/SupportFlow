@@ -37,6 +37,8 @@
 
 ## 2.1 监控与告警投递
 
+Runtime Trace 中的 `agent.run` 记录每次领取的父节点以及 Run、attempt 和 Fence。Worker 在执行步骤前就提交该节点，已经导出的步骤在 Worker 异常退出后仍可追溯。执行耗时与退出时数据库状态见 `agent.run.result` 的 `agent.execution_ms` 和 `agent.state`。审批和取消请求保留各自的 Trace，并通过 Span Link 关联原 Run 的 Java Outbox 父节点。结合 Runtime 事件表核对强杀和接管的实际状态。
+
 在生产 Compose 叠加 `compose.monitoring.yaml` 后启用 `monitoring` Profile。Prometheus 在内部网络采集 Java 的 Actuator 和经签名代理转发的 AI 指标。默认 Alertmanager 配置供内部查看。部署时由运维通过 `SUPPORTFLOW_ALERTMANAGER_CONFIG` 挂载含实际接收器的配置。
 
 切换接收器后，在隔离环境观察 `SupportFlowTargetDown` 进入 firing，复核接收方收到通知，再恢复服务并复核 resolved。观察窗口、探测起止时间、实际接收渠道和确认人随发布记录保留。
