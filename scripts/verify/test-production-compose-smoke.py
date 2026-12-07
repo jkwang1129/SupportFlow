@@ -419,7 +419,8 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
                    billing_schedule: bool, rollback_project: str | None, realtime_feed: bool,
                    ops_schedule: bool, agent_routing: bool, session_state: bool, worker_recovery: bool,
                    side_effect_recovery: bool, model_failure: bool, api_model_failure: bool,
-                   security_isolation: bool, cost_governance: bool, runtime_lifecycle: bool) -> None:
+                   security_isolation: bool, cost_governance: bool, runtime_lifecycle: bool,
+                   wechat_channel: bool = False) -> None:
     model_script = '/app/scripts/verify/smoke.py'
     services = {
         'postgres': {'ports': ['127.0.0.1::5432'], 'networks': ['supportflow-internal', 'smoke-edge']},
@@ -440,6 +441,22 @@ def write_override(path: Path, project: str, image_project: str | None, monitori
         for name in (*SERVICES, 'db-migrate', 'ai-worker', 'ai-approval-worker'):
             image_service = 'ai-service' if name.endswith('worker') else name
             services.setdefault(name, {})['image'] = f'{image_project}-{image_service}'
+    if wechat_channel:
+        fixture_script = '/app/scripts/verify/wechat-fixture.py'
+        services['synthetic-wechat'] = {
+            'image': f'{image_project or project}-ai-service',
+            'healthcheck': {'test': ['CMD', 'python', '-c',
+                                     'import urllib.request; urllib.request.urlopen("http://127.0.0.1:9089/observed", timeout=1)'],
+                            'interval': '2s', 'timeout': '2s', 'retries': 5},
+            'command': ['python', fixture_script],
+            'environment': {'SUPPORTFLOW_SMOKE_WECHAT_APP_SECRET': '${SUPPORTFLOW_SMOKE_WECHAT_APP_SECRET:?}'},
+            'ports': ['127.0.0.1::9089'],
+            'volumes': [{'type': 'bind', 'source': str(Path(__file__).resolve().parent / 'fixtures/compose_wechat_fixture.py'),
+                         'target': fixture_script, 'read_only': True}],
+            'networks': ['supportflow-internal', 'smoke-edge'],
+        }
+        services.setdefault('customer-service', {}).setdefault('environment', {})[
+            'SUPPORTFLOW_WECHAT_API_BASE'] = 'http://synthetic-wechat:9089'
     if monitoring:
         services['prometheus'] = {'ports': ['127.0.0.1::9090'], 'networks': ['supportflow-internal', 'smoke-edge']}
     if (monitoring or worker_recovery or model_failure or api_model_failure or security_isolation or cost_governance
@@ -519,15 +536,18 @@ def run(project: str, directory: Path, image_project: str | None,
         rollback_project: str | None, customer_schedule: bool, realtime_feed: bool, ops_schedule: bool,
         agent_routing: bool, session_state: bool, knowledge_release: bool, agent_loop: bool,
         hitl: bool, worker_recovery: bool, side_effect_recovery: bool, model_failure: bool,
-        api_model_failure: bool, security_isolation: bool, cost_governance: bool, runtime_lifecycle: bool) -> dict:
+        api_model_failure: bool, security_isolation: bool, cost_governance: bool, runtime_lifecycle: bool,
+        wechat_channel: bool = False) -> dict:
     # Values are passed by environment. Compose never reads the workspace's .env.
     env_file = directory / 'empty.env'
     env_file.touch()
     override = directory / 'override.json'
     write_override(override, project, image_project, monitoring, coordination, billing_schedule, rollback_project,
                    realtime_feed, ops_schedule, agent_routing, session_state, worker_recovery, side_effect_recovery,
-                   model_failure, api_model_failure, security_isolation, cost_governance, runtime_lifecycle)
+                   model_failure, api_model_failure, security_isolation, cost_governance, runtime_lifecycle, wechat_channel)
     environment = test_environment()
+    if wechat_channel:
+        environment['SUPPORTFLOW_SMOKE_WECHAT_APP_SECRET'] = secrets.token_hex(24)
     if security_isolation or cost_governance:
         environment.update(LANGFUSE_BASE_URL='http://synthetic-model:9088',
                            LANGFUSE_PUBLIC_KEY=secrets.token_hex(24), LANGFUSE_SECRET_KEY=secrets.token_hex(24))
@@ -678,6 +698,11 @@ def run(project: str, directory: Path, image_project: str | None,
             durable = ask(tenant_channel, "你好")
             handoff = ask(tenant_channel, "请转人工客服")
             excluded = ask(control_channel, "你好")
+            if wechat_channel:
+                from fixtures.compose_wechat_fixture import verify_wechat_channels
+                wechat_evidence = verify_wechat_channels(
+                    client, dsn, port('synthetic-wechat', 9089), environment['SUPPORTFLOW_SMOKE_WECHAT_APP_SECRET'],
+                    tenant, tenant_code, control, control_code)
             with psycopg.connect(dbname='customer_db', **dsn) as customer:
                 rows = customer.execute(
                     'SELECT session_no, run_id FROM agent_event_outbox WHERE tenant_code=%s AND session_no IN (%s, %s)',
@@ -899,6 +924,8 @@ def run(project: str, directory: Path, image_project: str | None,
             result['run_branch_traces'] = branch_evidence
         if runtime_lifecycle:
             result['runtime_lifecycle'] = lifecycle_evidence
+        if wechat_channel:
+            result['wechat_channels'] = wechat_evidence
         if coordination:
             result['java_login_coordination'] = coordination_evidence
         if monitoring:
@@ -950,6 +977,7 @@ def main():
     parser.add_argument('--security-isolation', action='store_true', help='Correlate tenant isolation across live services')
     parser.add_argument('--cost-governance', action='store_true', help='Reconcile live model reservations, costs and trace')
     parser.add_argument('--runtime-lifecycle', action='store_true', help='Verify runtime deadlines and operator dead-letter recovery')
+    parser.add_argument('--wechat-channel', action='store_true', help='Verify callback-to-reply through a local WeChat protocol fixture')
     parser.add_argument('--rollback-image-project', help='Replace select candidate images with artifacts from a previous build')
     options = parser.parse_args()
     for project in (options.image_project, options.rollback_image_project):
@@ -964,7 +992,7 @@ def main():
                      options.ops_schedule, options.agent_routing, options.session_state, options.knowledge_release,
                      options.agent_loop, options.hitl, options.worker_recovery, options.side_effect_recovery,
                      options.model_failure, options.api_model_failure, options.security_isolation,
-                     options.cost_governance, options.runtime_lifecycle)
+                     options.cost_governance, options.runtime_lifecycle, options.wechat_channel)
     report = json.dumps(result, indent=2) + '\n'
     if options.output:
         options.output.parent.mkdir(parents=True, exist_ok=True)

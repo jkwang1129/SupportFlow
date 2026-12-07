@@ -148,6 +148,10 @@ jobs:
           --knowledge-release --agent-loop --hitl --worker-recovery --side-effect-recovery --model-failure --api-model-failure
           --security-isolation --cost-governance --runtime-lifecycle
           --output .local/verification/production-compose-smoke.json
+      - name: Verify WeChat callbacks and outbound replies without external credentials
+        run: >-
+          python scripts/verify/test-production-compose-smoke.py --image-project supportflow-ci --wechat-channel
+          --output .local/verification/production-compose-wechat.json
       - name: Verify signed sandbox payments and reconciled plan activation
         run: >-
           python scripts/verify/test-alipay-sandbox-compose.py

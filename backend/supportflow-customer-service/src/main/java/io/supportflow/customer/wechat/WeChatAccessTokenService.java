@@ -56,9 +56,9 @@ public class WeChatAccessTokenService {
         }
     }
 
-    /** 微信报 40001/42001（token 失效）时，主动清缓存，下次调用会重新获取 */
-    public void invalidate(String appId) {
-        cache.remove(appId);
+    /** 清除被拒绝的凭据，保留其他线程刚完成刷新的凭据。 */
+    void invalidate(String appId, String rejectedToken) {
+        cache.computeIfPresent(appId, (key, cached) -> cached.token().equals(rejectedToken) ? null : cached);
     }
 
     private record Cached(String token, Instant expireAt) {

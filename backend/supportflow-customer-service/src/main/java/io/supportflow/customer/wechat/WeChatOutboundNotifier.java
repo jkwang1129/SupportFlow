@@ -12,7 +12,8 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.event.TransactionPhase;
 import org.springframework.transaction.event.TransactionalEventListener;
-import io.supportflow.customer.service.session.SessionService;
+
+import java.util.Objects;
 
 /**
  * 把机器人 / 坐席的回复推回客户微信（公众号客服消息）。
@@ -59,12 +60,13 @@ public class WeChatOutboundNotifier {
                     .eq(Session::getTenantCode, event.tenantCode())
                     .eq(Session::getSessionNo, event.sessionNo())
                     .last("LIMIT 1"));
-            if (session == null || session.getCustomerId() == null) {
+            if (session == null || session.getCustomerId() == null || session.getChannelId() == null) {
                 return;
             }
             WeChatCustomerBind bind = bindMapper.selectOne(Wrappers.<WeChatCustomerBind>lambdaQuery()
                     .eq(WeChatCustomerBind::getTenantCode, event.tenantCode())
                     .eq(WeChatCustomerBind::getCustomerId, session.getCustomerId())
+                    .eq(WeChatCustomerBind::getSessionNo, event.sessionNo())
                     .eq(WeChatCustomerBind::getDeleted, false)
                     .orderByDesc(WeChatCustomerBind::getId)
                     .last("LIMIT 1"));
@@ -76,14 +78,29 @@ public class WeChatOutboundNotifier {
                 return;
             }
             WeChatChannelConfig config = configService.byAppId(bind.getAppId());
-            if (config == null) {
+            if (config == null || !event.tenantCode().equals(config.getTenantCode())
+                    || !Objects.equals(session.getChannelId(), config.getChannelId())) {
                 return;
             }
-            apiClient.sendCustomText(tokenService.token(config), bind.getOpenid(), event.content());
+            send(config, bind.getOpenid(), event.content());
         } catch (Exception e) {
             // 推不出去不影响会话本身；平台侧看这条日志就知道是微信接口的问题
-            log.warn("微信回复推送失败 tenant={} sessionNo={} error={}",
-                    event.tenantCode(), event.sessionNo(), e.getMessage());
+            log.warn("微信回复推送失败 tenant={} sessionNo={} errorType={} providerCode={}",
+                    event.tenantCode(), event.sessionNo(), e.getClass().getSimpleName(),
+                    e instanceof WeChatApiException upstream ? upstream.getErrcode() : null);
+        }
+    }
+
+    private void send(WeChatChannelConfig config, String openId, String content) {
+        String token = tokenService.token(config);
+        try {
+            apiClient.sendCustomText(token, openId, content);
+        } catch (WeChatApiException e) {
+            if (e.getErrcode() != 40001 && e.getErrcode() != 40014 && e.getErrcode() != 42001) {
+                throw e;
+            }
+            tokenService.invalidate(config.getAppId(), token);
+            apiClient.sendCustomText(tokenService.token(config), openId, content);
         }
     }
 
