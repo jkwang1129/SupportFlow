@@ -1,6 +1,6 @@
 # SupportFlow 生产级改造实施进度追踪
 
-验收分支的实施结果、34 项状态和预生产依赖见 [生产验收记录](production-hardening-final-report.md)。下方为工作包记录。
+验收分支的实施结果、34 项状态和预生产依赖见 [生产验收记录](../production-hardening-final-report.md)。下方为工作包记录。
 
 | 验收分支工作包 | 提交 | 证据与状态 |
 | --- | --- | --- |

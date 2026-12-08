@@ -15,7 +15,7 @@
 
 - Java (`mvn -B -f backend/pom.xml verify`):
 - Python (`pytest ai-service/tests/unit -q`):
-- Frontend (`npm --prefix frontend run test` / `build`):
+- Frontend (`npm --prefix frontend run test:browser` / `build`):
 - 安全基线 (`python scripts/ci/check_security_hygiene.py`):
 
 ## 安全与迁移检查清单 (Checklist)

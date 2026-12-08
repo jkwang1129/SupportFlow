@@ -1,6 +1,6 @@
 # SupportFlow 生产级改造验证台账（Verification Ledger）
 
-截至 2026 年 12 月 7 日，本地复验覆盖生产 Compose、真实 PostgreSQL、独立告警投递与离线评测。原始 JSON 与日志保存在 `.local/verification/`，项目级验收状态见 [生产验收记录](production-hardening-final-report.md)。
+截至 2026 年 12 月 7 日，本地复验覆盖生产 Compose、真实 PostgreSQL、独立告警投递与离线评测。原始 JSON 与日志保存在 `.local/verification/`，项目级验收状态见 [生产验收记录](../production-hardening-final-report.md)。
 
 | 门禁 | 命令 | 实测与原始报告 |
 | --- | --- | --- |
