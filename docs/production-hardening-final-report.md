@@ -2,7 +2,7 @@
 
 截至 2026 年 12 月 7 日，分支 `codex/supportflow-acceptance`。从本地 `4addbc7` 创建验收分支，并合入当时远端主干 `de61597`。最终签收环境为与生产同拓扑的预生产，恢复目标为 RTO ≤ 30 分钟、RPO ≤ 5 分钟。
 
-本轮交付以本地工程回归、授权实模和验收分支的远端 CI 为收口范围。独立预生产、供应商实连及生产数据量演练保留上线门禁。远端执行以本分支 `Verification` 对应提交的作业状态和报告为准。[GitHub Actions 验收分支](https://github.com/jkwang1129/SupportFlow/actions/workflows/verification.yml?query=branch%3Acodex%2Fsupportflow-acceptance)
+本轮交付以本地工程回归、授权实模和远端 CI 为收口范围。独立预生产、供应商实连及生产数据量演练保留上线门禁。远端执行以主干 `Verification` 对应提交的作业状态和报告为准。[GitHub Actions 主干验证](https://github.com/jkwang1129/SupportFlow/actions/workflows/verification.yml?query=branch%3Amain)
 
 ## 本地证据
 
